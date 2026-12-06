@@ -1,8 +1,16 @@
-//! Provider `nextcloud`: config and its validation. Folder mappings pair a Nextcloud folder with
-//! an rmshelf folder; the tablet will see each mapping's `remotePath` as a top-level folder.
+//! Provider `nextcloud`: config, its validation, and tablet file access over WebDAV. Folder
+//! mappings pair a Nextcloud folder with an rmshelf folder. The tablet sees each mapping's
+//! `remotePath` as a top-level folder; ids encode the real Nextcloud path, nothing outside the
+//! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
+use super::localfs::{spool, TmpFile};
+use super::{mime, nf, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
 use crate::util::*;
-use crate::webdav::{Dav, DavError};
+use crate::webdav::{Dav, DavError, Entry, Put};
+use crate::St;
+use async_trait::async_trait;
 use axum::response::Response;
+use futures::future::BoxFuture;
+use futures::StreamExt;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -143,6 +151,139 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     Ok(c)
 }
 
+/// Fixed texts only: nothing the server sent reaches the tablet.
+fn up(e: DavError) -> Response {
+    match e {
+        DavError::NotFound => nf(),
+        DavError::Other(_) => err_json(502, "Nextcloud is unreachable"),
+        e => err_json(502, e),
+    }
+}
+
+fn base(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn file(e: &Entry) -> FileMeta {
+    FileMeta {
+        rel: format!("/{}", e.path),
+        name: base(&e.path).into(),
+        size: e.size,
+        modified: e.modified.unwrap_or_default(),
+    }
+}
+
+pub struct Nextcloud {
+    dav: Dav,
+    roots: Vec<String>,
+    tmp: std::path::PathBuf,
+}
+
+impl Nextcloud {
+    pub fn new(st: &St, cfg: &Value) -> Result<Self, Response> {
+        let c: Cfg = serde_json::from_value(cfg.clone()).map_err(e500)?;
+        let dav = Dav::new(&c.url, &c.user_id, &c.app_password).map_err(up)?;
+        let roots = c.mappings.into_iter().map(|m| m.remote_path).collect();
+        let tmp = st.cfg.datadir.join("tmp");
+        Ok(Nextcloud { dav, roots, tmp })
+    }
+
+    fn check(&self, rel: &str) -> Result<(), Response> {
+        let inside = |r: &String| rel == r || rel.starts_with(&format!("{r}/"));
+        self.roots.iter().any(inside).then_some(()).ok_or_else(nf)
+    }
+
+    /// `rel` and `depth` (≥ 1) levels below it, like localfs `visit`.
+    fn walk<'a>(&'a self, rel: &'a str, depth: u32) -> BoxFuture<'a, R<Folder>> {
+        Box::pin(async move {
+            let v = self.dav.list(rel, 1).await.map_err(up)?;
+            if !v[0].dir {
+                return Err(nf());
+            }
+            let mut out = Folder::new(&format!("/{rel}"), base(rel));
+            for e in &v[1..] {
+                if base(&e.path).starts_with('.') {
+                    continue;
+                } else if !e.dir && mime(base(&e.path)).is_some() {
+                    out.files.push(file(e));
+                } else if e.dir && depth > 1 {
+                    out.folders.push(self.walk(&e.path, depth - 1).await?);
+                } else if e.dir {
+                    out.folders
+                        .push(Folder::new(&format!("/{}", e.path), base(&e.path)));
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[async_trait]
+impl Provider for Nextcloud {
+    async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
+        if !rel.is_empty() {
+            self.check(rel)?;
+            return self.walk(rel, depth.max(1)).await;
+        }
+        let mut out = Folder::new("/", "");
+        for r in &self.roots {
+            // a mapped folder deleted on Nextcloud must not hide the others
+            match depth {
+                0 | 1 => out.folders.push(Folder::new(&format!("/{r}"), base(r))),
+                _ => match self.walk(r, depth - 1).await {
+                    Ok(f) => out.folders.push(f),
+                    Err(e) if e.status() == 404 => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    async fn meta(&self, rel: &str) -> R<FileMeta> {
+        self.check(rel)?;
+        let v = self.dav.list(rel, 0).await.map_err(up)?;
+        (!v[0].dir).then(|| file(&v[0])).ok_or_else(nf)
+    }
+
+    async fn open(&self, rel: &str) -> R<(u64, ByteStream)> {
+        let size = self.meta(rel).await?.size;
+        let (len, s) = self.dav.get(rel).await.map_err(up)?;
+        Ok((len.unwrap_or(size), s.boxed()))
+    }
+
+    async fn put_new(
+        &self,
+        dir: &str,
+        stem: &str,
+        ext: &str,
+        body: UploadStream,
+    ) -> R<(String, u64)> {
+        let first = self.roots.first().ok_or_else(nf)?;
+        let dir = if dir.is_empty() { first } else { dir };
+        self.check(dir)?;
+        // WebDAV needs the length up front (see `Dav::put`), so the body is spooled first
+        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
+        let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
+        let size = spool(&tmp.0, body).await?;
+        for n in 1..1000 {
+            let name = if n == 1 {
+                format!("{stem}.{ext}")
+            } else {
+                format!("{stem} ({n}).{ext}")
+            };
+            let path = format!("{dir}/{name}");
+            let f = tokio::fs::File::open(&tmp.0).await.map_err(e500)?;
+            match self.dav.put(&path, Put::New, size, f.into()).await {
+                Ok(_) => return Ok((format!("/{path}"), size)),
+                Err(DavError::Precondition) => continue,
+                Err(e) => return Err(up(e)),
+            }
+        }
+        Err(err_json(409, "too many files with this name"))
+    }
+}
+
 #[test]
 fn clear_text_only_to_local_hosts() {
     let local = |u: &str| local_host(&Url::parse(&format!("http://{u}/")).unwrap());
@@ -151,4 +292,17 @@ fn clear_text_only_to_local_hosts() {
     assert!(yes.split(' ').all(local), "{yes}");
     let no = "cloud.example.com 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
     assert!(!no.split(' ').any(local), "{no}");
+}
+
+#[tokio::test]
+async fn upstream_errors_are_fixed_texts() {
+    let body = |e| async move {
+        let r = up(e);
+        let b = axum::body::to_bytes(r.into_body(), 1 << 10).await.unwrap();
+        String::from_utf8(b.to_vec()).unwrap()
+    };
+    let leak = DavError::Other("connect to 10.1.2.3:8443: refused".into());
+    assert_eq!(body(leak).await, r#"{"error":"Nextcloud is unreachable"}"#);
+    assert_eq!(up(DavError::NotFound).status(), 404);
+    assert_eq!(up(DavError::Auth).status(), 502);
 }

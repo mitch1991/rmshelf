@@ -1,6 +1,8 @@
 //! Nextcloud integrations through the real router, against the fake server in webdav_fake.rs.
 use crate::test_util_ui::*;
 use crate::webdav_fake::{Fake, PASS};
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine;
 use serde_json::{json, Value};
 
 fn cfg(url: &str, pass: &str, maps: Value) -> Value {
@@ -133,4 +135,123 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
     ] {
         assert!(!s.contains(PASS), "secret leaked: {s}");
     }
+}
+
+/// Pairs a tablet for `uid` and returns its user token (as in integrations_tests.rs).
+async fn tablet(u: &Ui, uid: &str) -> String {
+    let code = crate::codes::new_code(&u.st.db, uid).unwrap();
+    let b = json!({"code": code, "deviceDesc": "remarkable", "deviceID": "RM-1"}).to_string();
+    let d = u.req("POST", "/token/json/2/device/new", "", &b).await;
+    let h = format!("Bearer {}", d.body);
+    let hs = [("authorization", h.as_str())];
+    let r = u
+        .call("POST", "/token/json/2/user/new", &ip(), &hs, "")
+        .await;
+    r.body
+}
+
+#[tokio::test]
+async fn nextcloud_tablet_browse_download_upload() {
+    let f = Fake::start().await;
+    {
+        let mut fs = f.fs.lock().unwrap();
+        for d in ["Books", "Books/Deep", "Papers", "Private"] {
+            fs.put(d, None);
+        }
+        for (p, b) in [
+            ("Books/a.pdf", "%PDF a"),
+            ("Books/.h.pdf", "x"),
+            ("Books/n.txt", "x"),
+            ("Books/Deep/c.epub", "PK"),
+            ("Private/s.pdf", "secret"),
+        ] {
+            fs.put(p, Some(b.as_bytes()));
+        }
+    }
+    let u = ui();
+    u.register("admin@x", "pw").await;
+    let admin = u.session("admin@x", "pw").await;
+    let ok = maps(&[("Books", "f-1"), ("Papers", "f-2"), ("Gone", "f-3")]);
+    let body = cfg(&f.url, PASS, ok).to_string();
+    let r = u.req("POST", "/ui/api/integrations", &admin, &body).await;
+    let iid = r.json()["ID"].as_str().unwrap().to_string();
+    let tok = tablet(&u, "admin@x").await;
+    let auth = format!("Bearer {tok}");
+    let dev = |m: &'static str, p: String, h: &'static str, b: &'static str| {
+        let (u, auth) = (&u, auth.clone());
+        async move {
+            u.call(
+                m,
+                &p,
+                &ip(),
+                &[("authorization", &auth), ("content-length", h)],
+                b,
+            )
+            .await
+        }
+    };
+    let get = |p: String| dev("GET", p, "0", "");
+    let id = |p: &str| URL_SAFE.encode(p);
+
+    // tablets only know localfs
+    let v = get("/integrations/v1/".into()).await.json();
+    assert_eq!(v["integrations"][0]["providerType"], "localfs");
+
+    // the root lists the mapped folders (a missing one is skipped), never the rest of the account
+    let r = get(format!("/integrations/v1/{iid}/folders/root?folderDepth=3")).await;
+    let v = r.json();
+    assert_eq!(v["name"], "Nextcloud");
+    let subs: Vec<_> = v["subFolders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].clone())
+        .collect();
+    assert_eq!(subs, [json!("Books"), json!("Papers")]);
+    let books = &v["subFolders"][0];
+    assert_eq!(
+        books["files"].as_array().unwrap().len(),
+        1,
+        "pdf/epub only, no dot files"
+    );
+    assert_eq!(
+        (&books["files"][0]["id"], &books["files"][0]["size"]),
+        (&json!(id("/Books/a.pdf")), &json!(6))
+    );
+    assert_eq!(books["subFolders"][0]["files"][0]["name"], "c");
+    for p in ["/Private", "/Private/s.pdf", "/Book", "/Gone"] {
+        let r = get(format!("/integrations/v1/{iid}/folders/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+        let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+    }
+
+    let a = id("/Books/a.pdf");
+    let r = get(format!("/integrations/v1/{iid}/files/{a}/metadata")).await;
+    assert_eq!(
+        (&r.json()["name"], &r.json()["fileType"]),
+        (&json!("a.pdf"), &json!("pdf"))
+    );
+    let r = get(format!("/integrations/v1/{iid}/files/{a}")).await;
+    assert_eq!((r.body.as_str(), r.hdr("content-length")), ("%PDF a", "6"));
+
+    // upload: never overwrites (412 → "x (2).pdf"), top level goes to the first mapping
+    let up = |folder: &str| format!("/integrations/v1/{iid}/files/{folder}?name=a&fileType=pdf");
+    let r = dev("POST", up(&id("/Books")), "3", "new").await;
+    assert_eq!(r.json(), json!({"id": id("/Books/a (2).pdf")}));
+    assert_eq!(f.get("Books/a.pdf").unwrap().data.unwrap(), b"%PDF a");
+    let r = dev("POST", up("root"), "3", "top").await;
+    assert_eq!(r.json(), json!({"id": id("/Books/a (3).pdf")}));
+    assert_eq!(dev("POST", up(&id("/Private")), "1", "x").await.status, 404);
+    // the size cap is the shared handler's: a declared length over it is refused before upload
+    assert_eq!(
+        dev("POST", up("root"), "999999999999", "x").await.status,
+        413
+    );
+    assert!(f.get("Books/a (4).pdf").is_none());
+
+    // a file deleted on Nextcloud is a plain 404 for the tablet
+    f.fs.lock().unwrap().nodes.clear();
+    let r = get(format!("/integrations/v1/{iid}/files/{a}")).await;
+    assert_eq!(r.status, 404);
 }

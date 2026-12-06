@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 mod localfs;
 mod nextcloud;
 use localfs::LocalFs;
+use nextcloud::Nextcloud;
 
 type R<T = Response> = Result<T, Response>;
 
@@ -218,6 +219,7 @@ fn provider(st: &St, uid: &str, int: &str) -> R<(Integ, Box<dyn Provider>)> {
     let i = one(st, uid, int)?;
     let p: Box<dyn Provider> = match i.provider.as_str() {
         LOCALFS => Box::new(LocalFs::new(st, &i.path)?),
+        NEXTCLOUD => Box::new(Nextcloud::new(st, &i.cfg)?),
         _ => return Err(err_json(501, "provider not supported")),
     };
     Ok((i, p))
@@ -463,8 +465,6 @@ async fn remove(
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
-        // hidden until the nextcloud Provider serves browse/download/upload (next PR)
-        .filter(|i| i.provider == LOCALFS)
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,
@@ -551,7 +551,7 @@ async fn browse(
     P((int, id)): P<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> R {
-    let (_, p) = provider(&st, &d.uid, &int)?;
+    let (i, p) = provider(&st, &d.uid, &int)?;
     let rel = dec(&id).ok_or_else(nf)?;
     let depth = q
         .get("folderDepth")
@@ -559,7 +559,9 @@ async fn browse(
         .unwrap_or(1)
         .clamp(1, MAX_DEPTH);
     let f = p.tree(&rel, depth).await?;
-    let name = if id == ROOT_ID {
+    let name = if id == ROOT_ID && i.provider == NEXTCLOUD {
+        "Nextcloud"
+    } else if id == ROOT_ID {
         "LocalFS root"
     } else {
         f.name.as_str()

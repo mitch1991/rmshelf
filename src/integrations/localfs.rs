@@ -44,7 +44,7 @@ impl LocalFs {
 
 /// Removed on drop, so a client that disconnects mid-upload (the handler future is dropped at an
 /// `.await`) leaves no temp file. NotFound after `place` renamed it is expected.
-struct TmpFile(PathBuf);
+pub struct TmpFile(pub PathBuf);
 
 impl Drop for TmpFile {
     fn drop(&mut self) {
@@ -97,32 +97,33 @@ impl Provider for LocalFs {
         dir: &str,
         stem: &str,
         ext: &str,
-        mut body: UploadStream,
+        body: UploadStream,
     ) -> R<(String, u64)> {
         let (folder, _) = self.find(dir, true)?;
         // stream to a temp file next to the target, then link it in under a free name
         let tmp = TmpFile(folder.join(format!(".upload-{}.tmp", uuid())));
-        let mut f = tokio::fs::File::create(&tmp.0).await.map_err(e500)?;
-        let mut size = 0u64;
-        let res = async {
-            while let Some(c) = body.next().await {
-                let c = c?;
-                size += c.len() as u64;
-                f.write_all(&c).await.map_err(e500)?;
-            }
-            f.sync_all().await.map_err(e500)
-        }
-        .await;
-        drop(f);
-        let placed = match res {
-            Ok(()) => place(&tmp.0, &folder, stem, ext),
+        let placed = match spool(&tmp.0, body).await {
+            Ok(n) => place(&tmp.0, &folder, stem, ext).map(|t| (t, n)),
             Err(r) => Err(r),
         };
         drop(tmp);
-        let target = placed?;
+        let (target, size) = placed?;
         let rel = target.strip_prefix(&self.base).map_err(e500)?;
         Ok((format!("/{}", rel.display()), size))
     }
+}
+
+/// Writes `body` to `p` and returns its size; the caller's `TmpFile` removes it on any failure.
+pub async fn spool(p: &std::path::Path, mut body: UploadStream) -> R<u64> {
+    let mut f = tokio::fs::File::create(p).await.map_err(e500)?;
+    let mut size = 0u64;
+    while let Some(c) = body.next().await {
+        let c = c?;
+        size += c.len() as u64;
+        f.write_all(&c).await.map_err(e500)?;
+    }
+    f.sync_all().await.map_err(e500)?;
+    Ok(size)
 }
 
 #[cfg(test)]
