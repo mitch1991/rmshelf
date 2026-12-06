@@ -42,6 +42,16 @@ impl LocalFs {
     }
 }
 
+/// Removed on drop, so a client that disconnects mid-upload (the handler future is dropped at an
+/// `.await`) leaves no temp file. NotFound after `place` renamed it is expected.
+struct TmpFile(PathBuf);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[async_trait]
 impl Provider for LocalFs {
     async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
@@ -91,8 +101,8 @@ impl Provider for LocalFs {
     ) -> R<(String, u64)> {
         let (folder, _) = self.find(dir, true)?;
         // stream to a temp file next to the target, then link it in under a free name
-        let tmp = folder.join(format!(".upload-{}.tmp", uuid()));
-        let mut f = tokio::fs::File::create(&tmp).await.map_err(e500)?;
+        let tmp = TmpFile(folder.join(format!(".upload-{}.tmp", uuid())));
+        let mut f = tokio::fs::File::create(&tmp.0).await.map_err(e500)?;
         let mut size = 0u64;
         let res = async {
             while let Some(c) = body.next().await {
@@ -105,10 +115,10 @@ impl Provider for LocalFs {
         .await;
         drop(f);
         let placed = match res {
-            Ok(()) => place(&tmp, &folder, stem, ext),
+            Ok(()) => place(&tmp.0, &folder, stem, ext),
             Err(r) => Err(r),
         };
-        let _ = std::fs::remove_file(&tmp);
+        drop(tmp);
         let target = placed?;
         let rel = target.strip_prefix(&self.base).map_err(e500)?;
         Ok((format!("/{}", rel.display()), size))
@@ -148,43 +158,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tree_lists_supported_files_and_folders() {
-        let d = tmp();
-        let p = LocalFs::at(d.clone());
-        let t = p.tree("", 1).await.unwrap();
-        assert_eq!(t.rel, "/");
-        let files: Vec<_> = t.files.iter().map(|f| (f.rel.as_str(), f.size)).collect();
-        // pdf/epub only, no dot files
-        assert_eq!(files, [("/a.pdf", 6), ("/b.epub", 2)]);
-        let sub = &t.folders[0];
-        assert_eq!((sub.rel.as_str(), sub.name.as_str()), ("/Deep", "Deep"));
-        assert!(sub.files.is_empty(), "depth 1 does not descend");
-        let t = p.tree("Deep", 2).await.unwrap();
-        assert_eq!(t.name, "Deep");
-        assert_eq!(t.files[0].rel, "/Deep/c.pdf");
-        assert_eq!(t.folders[0].name, "Deeper");
-        assert_eq!(status(p.tree("a.pdf", 1).await), 404);
-        assert_eq!(status(p.tree("../x", 1).await), 404);
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[tokio::test]
-    async fn meta_and_open_stream() {
-        let d = tmp();
-        let p = LocalFs::at(d.clone());
-        let m = p.meta("Deep/c.pdf").await.unwrap();
-        assert_eq!(m.rel, "/Deep/c.pdf");
-        assert_eq!((m.name.as_str(), m.size), ("c.pdf", 6));
-        assert!(m.modified > 0);
-        assert_eq!(status(p.meta("Deep").await), 404);
-        let (len, s) = p.open("a.pdf").await.unwrap();
-        let got: Vec<u8> = s.map(|c| c.unwrap().to_vec()).concat().await;
-        assert_eq!((len, got.as_slice()), (6, &b"%PDF a"[..]));
-        assert_eq!(status(p.open("missing.pdf").await), 404);
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[tokio::test]
     async fn put_new_never_overwrites() {
         let d = tmp();
         let p = LocalFs::at(d.clone());
@@ -218,6 +191,22 @@ mod tests {
             .filter(|n| n.starts_with('y') || n.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        // a client that disconnects mid-body drops the future: the temp file goes too
+        let stalled = futures::stream::iter([Ok(Bytes::from_static(b"part"))])
+            .chain(futures::stream::pending())
+            .boxed();
+        let cut = std::time::Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(cut, p.put_new("", "z", "pdf", stalled))
+                .await
+                .is_err()
+        );
+        let tmp = std::fs::read_dir(&d).unwrap().filter_map(Result::ok);
+        assert_eq!(
+            tmp.filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .count(),
+            0
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

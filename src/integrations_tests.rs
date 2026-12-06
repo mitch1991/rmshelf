@@ -543,3 +543,29 @@ async fn upload_size_cap() {
     let r = t.dev(&tok, "POST", &path, vec![0u8; 1 << 20]).await;
     assert_eq!(r.status, 200, "{}", r.body);
 }
+
+#[tokio::test]
+async fn unknown_provider_is_501() {
+    let t = setup().await;
+    std::fs::create_dir_all(t.root().join("lib")).unwrap();
+    let r = t
+        .create(
+            &t.admin,
+            json!({"name": "L", "provider": "localfs", "path": "lib"}),
+        )
+        .await;
+    let iid = r.json()["ID"].as_str().unwrap().to_string();
+    // a provider this build does not know (e.g. a row written by a newer version)
+    let sql = "UPDATE integrations SET provider = 'other' WHERE id = ?1";
+    t.u.st.db.c().execute(sql, [&iid]).unwrap();
+    let tok = t.tablet("admin@x").await;
+    let r = t
+        .dev(
+            &tok,
+            "GET",
+            &format!("/integrations/v1/{iid}/folders/root"),
+            "",
+        )
+        .await;
+    err(&r, 501);
+}

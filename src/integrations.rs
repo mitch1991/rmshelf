@@ -106,13 +106,19 @@ fn enc(rel: &str) -> String {
     URL_SAFE.encode(rel)
 }
 
-/// Tablet id → path relative to the integration folder (`root` = `""`). The provider validates it.
+/// Tablet id → clean `a/b` path relative to the integration folder (`root` = `""`). `..`, a second
+/// root, `\` and NUL are refused here, so no provider ever sees a path that could leave its folder.
 fn dec(id: &str) -> Option<String> {
     if id == ROOT_ID {
         return Some(String::new());
     }
     let s = String::from_utf8(URL_SAFE.decode(id).ok()?).ok()?;
-    Some(s.strip_prefix('/').unwrap_or(&s).to_string())
+    let s = s.strip_prefix('/').unwrap_or(&s);
+    let bad = |c: Component| !matches!(c, Component::Normal(_) | Component::CurDir);
+    if s.contains(['\\', '\0']) || Path::new(s).components().any(bad) {
+        return None;
+    }
+    Some(clean(s))
 }
 
 fn mime(name: &str) -> Option<(&str, &str, &'static str)> {
@@ -184,8 +190,8 @@ pub type ByteStream = BoxStream<'static, std::io::Result<Bytes>>;
 /// Upload body; an `Err` (bad body, size cap) aborts the upload with that response.
 pub type UploadStream = BoxStream<'static, Result<Bytes, Response>>;
 
-/// File access of one integration. `rel` is relative to the integration folder (`""` = the folder);
-/// a provider refuses anything outside it with 404. Errors are ready-to-send responses.
+/// File access of one integration. `rel` is a clean path from `dec` (`""` = the folder); a provider
+/// still refuses anything outside it with 404. Errors are ready-to-send responses.
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// `rel` and `depth` levels below it; only PDF/EPUB files, no dot files.
@@ -570,9 +576,9 @@ async fn upload(
             Ok(c)
         })
         .boxed();
-    let (rel, size) = p.put_new(&dir, &stem, &ext, s).await?;
+    let (rel, stored) = p.put_new(&dir, &stem, &ext, s).await?;
 
-    let detail = format!("{:?} {:?} {size} bytes", i.name, rel);
+    let detail = format!("{:?} {:?} {stored} bytes", i.name, rel);
     audit::log(&st.db, &d.uid, &ip(peer, &h), "integration.upload", &detail);
     Ok(Json(json!({ "id": enc(&rel) })).into_response())
 }
@@ -666,5 +672,10 @@ mod tests {
     fn ids_are_go_url_base64() {
         assert_eq!(enc("/Books/a.pdf"), "L0Jvb2tzL2EucGRm");
         assert_eq!(enc("/a"), "L2E=", "padded");
+        assert_eq!(dec(&enc("/Books/./a.pdf")).as_deref(), Some("Books/a.pdf"));
+        assert_eq!(dec(&enc("/")).as_deref(), Some(""));
+        for bad in ["/../x", "/a/../../x", "//etc", "/a\\..\\b", "/a\0b"] {
+            assert_eq!(dec(&enc(bad)), None, "{bad:?}");
+        }
     }
 }
