@@ -73,11 +73,11 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
 ## Security
 
 - **Rate limit.** `POST /ui/api/login`, `POST /ui/api/register` and `POST /token/json/2/device/new` share one token bucket per client IP: `RATE_LIMIT_PER_MIN` attempts (default 5) as a burst, refilled at the same rate. Over the limit the server returns `429` with `Retry-After` (seconds) and `{"error": ...}`. The buckets live in memory, and idle ones are dropped after a minute.
-- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`.
+- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text.
 - **Client IP.** The TCP peer address. Behind a reverse proxy, set `TRUSTED_PROXY=true` so the limit uses the last `X-Forwarded-For` entry (the one your proxy adds). Only set it when a proxy is always in front, or clients can forge the header. Register still refuses any request with forwarded headers.
 - **Headers.** Every response has `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy` that blocks camera, microphone and geolocation. HTML responses add a strict `Content-Security-Policy` (`'self'` only; the inline theme script is allowed by its SHA-256, computed at startup).
 - **HSTS.** `Strict-Transport-Security: max-age=31536000` only with `PUBLIC_TLS=true`. rM Shelf speaks plain HTTP, so TLS comes from your proxy.
-- **Audit log.** Admin > Activity (`GET /ui/api/audit`, admin only) lists sign-ins (success and failure; a failure records the attempted email, never the password), new users, paired and removed tablets, documents deleted from the web UI, and 2FA changes, each with time and client IP (same rule as the rate limit). Deletes made on the tablet are not logged. Entries older than 180 days are removed at startup.
+- **Audit log.** Admin > Activity (`GET /ui/api/audit`, admin only) lists sign-ins (success and failure; a failure records the attempted email, never the password), new users, paired and removed tablets, documents deleted from the web UI, 2FA changes, and integration changes and Nextcloud sync runs (`integration.*`, counts only), each with time and client IP (same rule as the rate limit). Deletes made on the tablet are not logged. Entries older than 180 days are removed at startup.
 
 - **Two-factor authentication (TOTP).** Opt-in per user, for web sign-in only. Tablets and paired devices are not affected. RFC 6238: SHA1, 6 digits, 30 s, ±1 step. A code works once (replay is refused).
   - Set up: Profile > Two-factor authentication > Set up. Scan the QR code (or type the key) in an authenticator app, then enter the 6-digit code.
@@ -167,7 +167,34 @@ non-zero when any copy failed. It never deletes local files and is safe to run a
 in Settings > Storage (or choose This server's disk) and restart: sign-in and the admin pages do not need the bucket.
 
 Tests: `cargo test`, `scripts/audit-check.sh`, `scripts/totp-check.sh`, `scripts/sync-walk.sh` (against a running server), `BIN=target/debug/rmshelf scripts/conformance.sh`,
-`scripts/s3-test.sh` (S3 backend against a throwaway MinIO container, needs Docker).
+`scripts/s3-test.sh` (S3 backend against a throwaway MinIO container, needs Docker),
+`scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker).
+
+## Nextcloud folder sync
+
+> **Experimental.** The Nextcloud app password is stored in plain text (see Security below). Encrypting it at rest with `src/encryption.rs` is needed before this is production-ready.
+
+Settings > Integrations > Nextcloud pairs Nextcloud folders with rM Shelf folders and keeps them in step. The same integration also lets a tablet browse, download and upload files in those Nextcloud folders (it sees the integration as a `localfs` one, so no tablet change is needed).
+
+**Setup**
+1. In Nextcloud: Personal settings > Security > Devices & sessions > create an **app password**. Use it, never the account password.
+2. Turn on the **Deleted files** app in Nextcloud. Sync only deletes through the trash bin; without it, deletes are held (nothing is removed) and Test connection says so.
+3. In rM Shelf: add a Nextcloud integration with the server URL, user name, app password and at least one **mapping** (Nextcloud folder such as `Books/Shelf`, and an rM Shelf folder or "All files"). Mappings may not overlap, and "All files" only works alone. Press **Test connection**: it signs in, checks the trash bin, and writes and removes a `.rmshelf-probe-<uuid>` file in each mapped folder.
+4. Pick a **direction** (`both`, Nextcloud to rM Shelf, rM Shelf to Nextcloud, or off), the check interval (default 15 min), the edit delay (default 10 min) and how many versions to keep (default 0 = all). **Sync now**, **Pause** and **Resume** are on the integration row; conflicts and history have their own tabs.
+
+**Rules**
+- Files are matched by Nextcloud file id, so renames and moves follow on both sides. Only PDF and EPUB files sync.
+- Nothing is ever overwritten. A change on one side becomes a **new version** next to the old one, named `Name (Nextcloud 2025-01-31 14.05 UTC)` in rM Shelf (a document name has no extension) or `Name (rmshelf 2025-01-31 14.05 UTC).pdf` in Nextcloud. A change on both sides is not merged: the Nextcloud edit is imported into rM Shelf as a `(Nextcloud ...)` version and the rM Shelf edit is exported to Nextcloud as a `(rmshelf ...).pdf` version, so each side ends up with both edits and the original untouched. Versions do not stack suffixes.
+- A local edit is exported only after its content stayed unchanged for the edit delay (debounce). With `keepVersions` set to N, older versions of one document beyond N are removed.
+- Deletes and trashing follow across when the Nextcloud trash bin is on; a document you trash in rM Shelf goes to the Nextcloud trash bin.
+- Notebooks are exported as rendered PDFs and annotated PDFs as PDFs with the ink drawn on. EPUB annotations are not rendered. The render is an approximation of the tablet's own, so expect small differences.
+- Nextcloud is polled every interval; `notify_push` is not used.
+
+**Security**
+- The **app password is stored in plain text** in `DATADIR/rmshelf.db` and so in every backup of it, the same as the S3 secret. It is never sent to the browser (the API only says `secretSet`), never logged, and scrubbed from error messages. Protect `DATADIR` and its backups, and revoke the app password in Nextcloud if they leak.
+- The URL is chosen by an admin and the server calls it, so it can reach internal hosts (SSRF). Only admins can set it. Redirects are **not followed**, so credentials are never forwarded elsewhere.
+- Clear-text `http://` is refused, except for localhost and private network addresses (not link-local, e.g. `169.254.169.254`; judged by the literal host in the URL, never a resolved address), unless the integration sets `allowInsecureHttp`. Leaving the app password blank when editing keeps the saved one only for the same URL and user name.
+- Tablet uploads to Nextcloud never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
 ## License
 

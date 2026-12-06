@@ -21,6 +21,23 @@ const PATHS: &[(&str, &str)] = &[
     ("POST", "/ui/api/storage/migration/cancel"),
 ];
 
+/// The Nextcloud integration endpoints sign in to an admin-chosen URL (a probe and a password
+/// oracle), so they share the bucket: create, edit, and both test endpoints.
+fn limited(method: &str, path: &str) -> bool {
+    if PATHS.contains(&(method, path)) {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/ui/api/integrations") else {
+        return false;
+    };
+    let segs: Vec<_> = rest.split('/').skip(1).collect();
+    match (method, segs.as_slice()) {
+        ("POST", [] | [""] | ["test"]) => true,
+        ("PUT", [id]) | ("POST", [id, "test"]) => !id.is_empty() && *id != "root",
+        _ => false,
+    }
+}
+
 type Buckets = (HashMap<IpAddr, (f64, Instant)>, Instant);
 
 pub struct Limiter {
@@ -97,7 +114,7 @@ fn client_ip(req: &Request) -> Option<IpAddr> {
 
 pub async fn layer(req: Request, next: Next) -> Response {
     if let Some(l) = LIMITER.as_ref() {
-        if PATHS.contains(&(req.method().as_str(), req.uri().path())) {
+        if limited(req.method().as_str(), req.uri().path()) {
             if let Some(Err(secs)) = client_ip(&req).map(|ip| l.check(ip, Instant::now())) {
                 let mut r = err_json(429, "Too many attempts, try again later");
                 r.headers_mut()
@@ -111,6 +128,27 @@ pub async fn layer(req: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nextcloud_endpoints_are_limited() {
+        use super::limited;
+        for (m, p) in [
+            ("POST", "/ui/api/integrations"),
+            ("POST", "/ui/api/integrations/test"),
+            ("PUT", "/ui/api/integrations/abc"),
+            ("POST", "/ui/api/integrations/abc/test"),
+        ] {
+            assert!(limited(m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            ("GET", "/ui/api/integrations"),
+            ("GET", "/ui/api/integrations/root"),
+            ("DELETE", "/ui/api/integrations/abc"),
+            ("POST", "/ui/api/integrations/abc/sync/now"),
+        ] {
+            assert!(!limited(m, p), "{m} {p}");
+        }
+    }
+
     use super::*;
 
     #[test]
