@@ -3,12 +3,14 @@
 //! stream drawing the ink is appended. Pages follow the tablet's order, so pages inserted on the
 //! tablet appear and pages deleted there are left out.
 //! shortcut: the tablet shows a page fitted inside the screen, centred, top-aligned; user zoom and
-//! scroll offsets (`.content` zoomMode/customZoom*) are ignored.
+//! scroll offsets (`.content` zoomMode/customZoom*) are ignored. A page deleted on the tablet
+//! that outlines, destinations, links or the structure tree still point to stays in the file (as
+//! an object no page list reaches), and so do those pointers.
 
 use crate::notebook::{self, Page, H, W};
 use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// Inheritable page attributes (PDF 32000 7.7.3.4), copied onto each page as the tree is flattened.
 const INHERITED: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Rotate", b"Resources"];
@@ -20,8 +22,9 @@ const FONT: &str = "RmshelfF";
 /// streams; a signature does not survive). `pages`: the visible tablet pages in order, each with
 /// the 0-based original page it shows (`None`: inserted on the tablet) and its ink; `landscape`:
 /// the tablet shows the document turned. The output has the tablet's pages in its order: original
-/// pages it does not show are left out, a page it shows twice is kept once (the first, as one
-/// page object cannot carry two inks). `Ok(None)`: no ink drawn, so the original stays as is.
+/// pages it does not show are left out, a page it shows twice appears twice. `Ok(None)`: no ink
+/// drawn, so the original stays as is, even if the tablet reordered or deleted pages: only ink
+/// makes an annotated version.
 pub fn annotate_pdf(
     original: &[u8],
     pages: &[(Option<usize>, Option<Page>)],
@@ -36,23 +39,39 @@ pub fn annotate_pdf(
     let mut doc = Document::load_mem(original)?;
     let src: Vec<ObjectId> = doc.page_iter().collect();
     let root = doc.catalog()?.get(b"Pages")?.as_reference()?;
-    let (mut kids, mut used, mut drawn) = (vec![], HashSet::new(), false);
+    let (mut kids, mut drawn) = (vec![], false);
+    // per original page: its flattened dictionary before any ink, to copy for a repeated showing
+    let mut first: HashMap<ObjectId, Dictionary> = HashMap::new();
+    let mut c = Cache {
+        landscape,
+        ..Default::default()
+    };
     // an inserted page takes the size (as shown) of the page before it, the first page's if none
     let size = |doc: &Document, id| {
         let (rotate, [x0, y0, x1, y1]) = shown(doc, id);
-        let (w, h) = if rotate % 180 == 0 {
-            (x1 - x0, y1 - y0)
-        } else {
-            (y1 - y0, x1 - x0)
-        };
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (w, h) = if rotate % 180 == 0 { (w, h) } else { (h, w) };
         Object::from([0.0, 0.0, w, h].map(Object::from).to_vec())
     };
     let mut last = src.first().map(|&id| size(&doc, id));
     for (redir, p) in pages {
         let id = match redir {
             Some(i) => match src.get(*i) {
-                Some(&id) if used.insert(id) => flatten(&mut doc, id, root).map(|_| id)?,
-                _ => continue, // shown before, or past the last page
+                None => continue, // past the last page
+                Some(&id) => match first.get(&id) {
+                    // shown again: a copy sharing its content, which can carry its own ink; an
+                    // annotation may belong to one page only, so the copy has none
+                    Some(d) => {
+                        let mut d = d.clone();
+                        d.remove(b"Annots");
+                        doc.add_object(d)
+                    }
+                    None => {
+                        flatten(&mut doc, id, root, &mut c)?;
+                        first.insert(id, doc.get_dictionary(id)?.clone());
+                        id
+                    }
+                },
             },
             None => {
                 let media = last
@@ -65,13 +84,13 @@ pub fn annotate_pdf(
         };
         last = Some(size(&doc, id));
         if let Some(p) = inked(p) {
-            draw(&mut doc, id, p, landscape)?;
+            draw(&mut doc, id, p, &mut c)?;
             drawn = true;
         }
         kids.push(Object::from(id));
     }
     if !drawn {
-        return Ok(None); // ink only on pages the output leaves out
+        return Ok(None); // ink only past the last page
     }
     let tree = doc.get_dictionary_mut(root)?;
     tree.set("Count", kids.len() as i64);
@@ -85,32 +104,54 @@ pub fn annotate_pdf(
     Ok(Some(out))
 }
 
-/// Page `id`'s attribute `key`, from the page or the nearest page tree node that has it; a
-/// reference stays one (`deref` follows it).
-fn inherited(doc: &Document, id: ObjectId, key: &[u8]) -> Option<Object> {
-    let mut d = doc.get_dictionary(id).ok()?;
+/// What one `annotate_pdf` run reuses: inherited dictionaries made objects, per tree node and key
+/// (see `flatten`), and each content stream's `depth`, as pages may share streams.
+#[derive(Default)]
+struct Cache {
+    landscape: bool,
+    shared: HashMap<(ObjectId, &'static [u8]), Object>,
+    depths: HashMap<ObjectId, Option<(i64, i64)>>,
+}
+
+/// Page `id`'s attribute `key`, from the page or the nearest page tree node that has it, with
+/// that node; a reference stays one (`deref` follows it).
+fn inherited_at(doc: &Document, id: ObjectId, key: &[u8]) -> Option<(ObjectId, Object)> {
+    let mut at = id;
     for _ in 0..64 {
+        let d = doc.get_dictionary(at).ok()?;
         if let Ok(v) = d.get(key) {
-            return Some(v.clone());
+            return Some((at, v.clone()));
         }
-        let parent = d.get(b"Parent").ok()?.as_reference().ok()?;
-        d = doc.get_dictionary(parent).ok()?;
+        at = d.get(b"Parent").ok()?.as_reference().ok()?;
     }
     None
+}
+
+fn inherited(doc: &Document, id: ObjectId, key: &[u8]) -> Option<Object> {
+    inherited_at(doc, id, key).map(|v| v.1)
 }
 
 fn deref(doc: &Document, o: Object) -> Option<Object> {
     Some(doc.dereference(&o).ok()?.1.clone())
 }
 
-/// Makes page `id` a direct child of `root`, keeping what it inherited from the old tree.
-fn flatten(doc: &mut Document, id: ObjectId, root: ObjectId) -> lopdf::Result<()> {
-    let vals = INHERITED.map(|k| (k, inherited(doc, id, k)));
+/// Makes page `id` a direct child of `root`, keeping what it inherited from the old tree. A
+/// dictionary a tree node held directly becomes one object its pages refer to, not a copy on each.
+fn flatten(doc: &mut Document, id: ObjectId, root: ObjectId, c: &mut Cache) -> lopdf::Result<()> {
+    let mut vals = vec![];
+    for k in INHERITED {
+        match inherited_at(doc, id, k) {
+            Some((at, v @ Object::Dictionary(_))) if at != id => {
+                let e = c.shared.entry((at, k));
+                vals.push((k, e.or_insert_with(|| doc.add_object(v).into()).clone()));
+            }
+            Some((at, v)) if at != id => vals.push((k, v)),
+            _ => {}
+        }
+    }
     let page = doc.get_dictionary_mut(id)?;
     for (k, v) in vals {
-        if let Some(v) = v {
-            page.set(k, v);
-        }
+        page.set(k, v);
     }
     page.set("Parent", root);
     Ok(())
@@ -156,26 +197,46 @@ fn matrix(rotate: i64, crop: [f32; 4], landscape: bool) -> [f32; 6] {
     }
 }
 
-/// How many `q` page `id`'s content leaves unclosed (counted up to the first operator it cannot
-/// parse, as viewers draw no further either).
-fn unclosed(doc: &Document, id: ObjectId) -> lopdf::Result<usize> {
-    let data = doc.get_page_content_with_limit(id, lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE)?;
+/// The `q`/`Q` balance of content stream `id` and the lowest it reaches on the way (negative: it
+/// restores a state saved before it), counted up to the first operator it cannot parse, as viewers
+/// draw no further either; None if it cannot be read.
+fn depth(doc: &Document, id: ObjectId) -> Option<(i64, i64)> {
+    let s = doc.get_object(id).ok()?.as_stream().ok()?;
+    let data = match s.decompressed_content_with_limit(lopdf::DEFAULT_MAX_DECOMPRESSED_SIZE) {
+        Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => None?,
+        Err(_) => s.content.clone(), // as `Document::get_page_content` reads it
+        Ok(d) => d,
+    };
     let ops = Content::decode_iter(&data).map_while(Result::ok);
-    Ok(ops.fold(0, |n: usize, op| match op.operator.as_str() {
-        "q" => n + 1,
-        "Q" => n.saturating_sub(1),
-        _ => n,
+    Some(ops.fold((0, 0), |(d, m), op| match op.operator.as_str() {
+        "q" => (d + 1, m),
+        "Q" => (d - 1, m.min(d - 1)),
+        _ => (d, m),
     }))
 }
 
-/// Appends the ink of `p` to page `id`. Its own content is fenced in `q`/`Q`, and the ink first
-/// closes every `q` it left open, so a graphics state it leaves changed cannot move the ink; its
-/// resources gain the ink's font and ExtGState.
-fn draw(doc: &mut Document, id: ObjectId, p: &Page, landscape: bool) -> lopdf::Result<()> {
+/// Appends the ink of `p` to page `id`. Its own content is fenced in `q`s (one more for every
+/// `Q` it has too many) and the ink first restores every state it left saved, so a graphics state
+/// it leaves changed cannot move the ink; its resources gain the ink's font and ExtGState.
+fn draw(doc: &mut Document, id: ObjectId, p: &Page, c: &mut Cache) -> lopdf::Result<()> {
+    let streams = doc.get_page_contents(id);
+    let (mut d, mut low) = (Some(0), 0);
+    for &s in &streams {
+        let sd = *c.depths.entry(s).or_insert_with(|| depth(doc, s));
+        d = d.zip(sd).map(|(d, (cd, cm))| {
+            low = low.min(d + cm);
+            d + cd
+        });
+    }
+    // an unreadable stream: fence once, as if balanced (what a viewer draws of it is unknown too)
+    if d.is_none() {
+        tracing::warn!("page content unreadable: ink fenced as if it were balanced");
+    }
+    let (extra, d) = d.map_or((0, 0), |d| (-low as usize, d));
     let (rotate, crop) = shown(doc, id);
-    let [a, b, c, d, e, f] = matrix(rotate, crop, landscape);
-    let mut s = "Q ".repeat(unclosed(doc, id)? + 1);
-    s += &format!("q {a} {b} {c} {d} {e} {f} cm 1 J 1 j\n");
+    let [a, b, cc, e, f, g] = matrix(rotate, crop, c.landscape);
+    let mut s = "Q ".repeat((1 + extra as i64 + d) as usize);
+    s += &format!("q {a} {b} {cc} {e} {f} {g} cm 1 J 1 j\n");
     notebook::ink(&mut s, p, &p.lines(), GS, FONT);
     let mut ink = Stream::new(Dictionary::new(), s.into_bytes());
     ink.compress()?;
@@ -196,9 +257,9 @@ fn draw(doc: &mut Document, id: ObjectId, p: &Page, landscape: bool) -> lopdf::R
         sub.set(name, v);
         res.set(cat, sub);
     }
-    let q = Stream::new(Dictionary::new(), b"q\n".to_vec());
+    let q = Stream::new(Dictionary::new(), "q\n".repeat(1 + extra).into_bytes());
     let mut contents = vec![Object::from(doc.add_object(q))];
-    contents.extend(doc.get_page_contents(id).into_iter().map(Object::from));
+    contents.extend(streams.into_iter().map(Object::from));
     contents.push(doc.add_object(ink).into());
     let page = doc.get_dictionary_mut(id)?;
     page.set("Contents", contents);
@@ -289,19 +350,13 @@ mod tests {
     fn draws_ink_on_the_tablets_pages_in_its_order() {
         let (a4, c) = ([0.0, 0.0, 842.0, 595.0], [100.0, 100.0, 700.0, 500.0]); // beyond Letter
         let (n, cut) = (None, [100.0, 100.0, 612.0, 500.0]);
-        let pdf = pdf(&[
-            (n, n, 0),
-            (Some(a4), n, 0),
-            (n, n, 90),
-            (n, Some(c), 0),
-            (n, n, 0),
-        ]);
-        // nothing written, an empty page file, or ink only past the last page or on a page shown
-        // before: no new version
+        let head = [(n, n, 0), (Some(a4), n, 0), (n, n, 90)];
+        let pdf = pdf(&[&head[..], &[(n, Some(c), 0), (n, n, 0)]].concat());
+        // nothing written, an empty page file, or ink only past the last page: no new version
         let none = |p: &[_]| annotate_pdf(&pdf, p, false).unwrap().is_none();
         assert!(none(&[(Some(0), None), (Some(1), Some(Page::default()))]));
-        assert!(none(&[(Some(0), None), (Some(5), ink()), (Some(0), ink())]));
-        // page 1 moved first, page 0 unwritten, a page inserted, page 4 deleted, page 1 again
+        assert!(none(&[(Some(0), None), (Some(5), ink()), (Some(0), None)]));
+        // page 1 first, page 0 unwritten, a page inserted, page 4 deleted, page 1 again inked
         let tablet = [
             (Some(1), ink()),
             (Some(0), None),
@@ -315,17 +370,16 @@ mod tests {
         let out = Document::load_mem(&out).unwrap();
         let root = out.catalog().unwrap().get(b"Pages").unwrap().clone();
         let ids: Vec<_> = out.page_iter().collect();
-        // (original page shown, rotation and box shown); the inserted page is sized like page 0
-        let want = [
-            (Some(1), (0, a4)),
-            (Some(0), (0, LETTER)),
-            (None, (0, LETTER)),
-        ];
-        let want = want
-            .into_iter()
-            .chain([(Some(2), (90, LETTER)), (Some(3), (0, cut))]);
-        assert_eq!(ids.len(), 5);
-        for (i, (&id, (orig, shows))) in ids.iter().zip(want).enumerate() {
+        // the original page each shows; the inserted page is sized like page 0
+        let want = [Some(1), Some(0), None, Some(2), Some(3), Some(1)];
+        assert_eq!(ids.len(), 6);
+        for (i, (&id, orig)) in ids.iter().zip(want).enumerate() {
+            let shows = match orig {
+                Some(1) => (0, a4),
+                Some(2) => (90, LETTER),
+                Some(3) => (0, cut),
+                _ => (0, LETTER),
+            };
             let s = streams(&out, id);
             let inked = tablet[i].1.is_some();
             match orig {
@@ -346,9 +400,11 @@ mod tests {
             // a flat tree: each page keeps what it inherited, with the ink's resources added
             let page = out.get_dictionary(id).unwrap();
             assert_eq!(page.get(b"Parent").unwrap(), &root);
-            let font = page
-                .get(b"Resources")
-                .and_then(|r| r.as_dict()?.get(b"Font")?.as_dict());
+            // an inherited dictionary is one object the pages without ink share
+            let res = page.get(b"Resources").unwrap();
+            assert_eq!(matches!(res, Object::Reference(_)), !inked, "page {i}");
+            let res = out.dereference(res).unwrap().1;
+            let font = res.as_dict().and_then(|r| r.get(b"Font")?.as_dict());
             let font = font.map(|f| (f.has(b"F1"), f.has(FONT.as_bytes())));
             assert_eq!(font.unwrap(), (orig.is_some(), inked), "page {i}");
         }
@@ -357,10 +413,10 @@ mod tests {
             .objects
             .values()
             .filter_map(|o| o.as_dict().ok()?.get_type().ok());
-        let types: Vec<_> = types
+        let pages = types
             .filter(|t| [&b"Page"[..], b"Pages"].contains(t))
-            .collect();
-        assert_eq!(types.len(), 6);
+            .count();
+        assert_eq!(pages, 7);
     }
 
     #[test]
@@ -368,7 +424,7 @@ mod tests {
         let mut doc = Document::load_mem(&pdf(&[(None, None, 0)])).unwrap();
         let id = doc.page_iter().next().unwrap();
         let c = doc.get_page_contents(id)[0];
-        // two q left open, a stray Q before them, then an operator that does not parse
+        // a stray Q, two q left open, then an operator that does not parse
         let body = b"Q q 2 0 0 2 0 0 cm q q Q 1 0 0 1 9 9 cm ) q".to_vec();
         doc.objects
             .insert(c, Stream::new(Dictionary::new(), body).into());
@@ -382,16 +438,31 @@ mod tests {
             .unwrap();
         let out = Document::load_mem(&out).unwrap();
         let id = out.page_iter().next().unwrap();
-        assert!(streams(&out, id)[2].starts_with("Q Q Q q "));
+        // one more q for the stray Q, and all of them restored before the ink
+        let s = streams(&out, id);
+        assert_eq!(s[0], "q\nq\n");
+        assert!(s[2].starts_with("Q Q Q q "));
         let res = out.get_dictionary(id).unwrap().get(b"Resources").unwrap();
-        assert!(res
-            .as_dict()
-            .unwrap()
-            .get(b"Font")
-            .unwrap()
-            .as_dict()
-            .unwrap()
-            .has(FONT.as_bytes()));
+        let font = res.as_dict().and_then(|r| r.get(b"Font")?.as_dict());
+        assert!(font.unwrap().has(FONT.as_bytes()));
+    }
+
+    #[test]
+    fn an_unreadable_content_stream_still_gets_its_ink() {
+        let mut doc = Document::load_mem(&pdf(&[(None, None, 0)])).unwrap();
+        let id = doc.page_iter().next().unwrap();
+        let c = doc.get_page_contents(id)[0];
+        let gone = doc.new_object_id(); // a dangling reference
+        let page = doc.get_dictionary_mut(id).unwrap();
+        page.set("Contents", vec![Object::from(c), gone.into()]);
+        let mut pdf = vec![];
+        doc.save_to(&mut pdf).unwrap();
+        let out = annotate_pdf(&pdf, &[(Some(0), ink())], false).unwrap();
+        let out = Document::load_mem(&out.unwrap()).unwrap();
+        let id = out.page_iter().next().unwrap();
+        let ink = *out.get_page_contents(id).last().unwrap();
+        let ink = out.get_object(ink).and_then(Object::as_stream).unwrap();
+        assert!(ink.decompressed_content().unwrap().starts_with(b"Q q "));
     }
 
     #[test]

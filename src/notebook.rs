@@ -564,20 +564,18 @@ pub fn pdf_page_ids(content: &[u8]) -> (Vec<(String, Option<usize>)>, bool) {
     if let Some(ps) = c_pages(&v) {
         let redir = ps.iter().any(|p| p["redir"]["value"].is_i64());
         let ids = ps.iter().enumerate().map(|(i, p)| {
-            (
-                s(&p["id"]),
-                if redir {
-                    idx(&p["redir"]["value"])
-                } else {
-                    Some(i)
-                },
-            )
+            let r = redir.then(|| idx(&p["redir"]["value"]));
+            (s(&p["id"]), r.unwrap_or(Some(i)))
         });
         return (ids.collect(), landscape);
     }
     let map = v["redirectionPageMap"].as_array();
     let ids = v["pages"].as_array().into_iter().flatten().enumerate();
-    let ids = ids.map(|(i, p)| (s(p), map.map_or(Some(i), |m| idx(m.get(i)?))));
+    // an entry missing or not a number: page i shows page i; only a negative one means inserted
+    let ids = ids.map(|(i, p)| {
+        let r = map.and_then(|m| m.get(i)?.as_i64());
+        (s(p), r.map_or(Some(i), |r| usize::try_from(r).ok()))
+    });
     (ids.collect(), landscape)
 }
 
@@ -745,32 +743,33 @@ pub mod tests {
 
     #[test]
     fn maps_tablet_pages_to_the_pdf_pages_they_show() {
-        let pdf_ids = |c: &str| pdf_page_ids(c.as_bytes());
-        let ids =
-            |v: &[(&str, Option<usize>)]| v.iter().map(|(p, i)| (p.to_string(), *i)).collect();
+        // "<page id><original page shown, - if inserted>", then L if in landscape
+        let got = |c: &str| {
+            let (ps, land) = pdf_page_ids(c.as_bytes());
+            let ps = ps
+                .into_iter()
+                .map(|(p, i)| p + &i.map_or("-".into(), |i| i.to_string()));
+            ps.chain(land.then(|| "L".into()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         // cPages: `redir` per page, ordered by idx; one without `redir` was inserted on the tablet
         let c = r#"{"orientation":"landscape","cPages":{"pages":[
             {"id":"c","idx":{"value":"c"},"redir":{"value":0}},
             {"id":"x","idx":{"value":"b"},"redir":{"value":1},"deleted":{"value":1}},
             {"id":"a","idx":{"value":"a"},"redir":{"value":2}},
             {"id":"n","idx":{"value":"b"}}]}}"#;
-        assert_eq!(
-            pdf_ids(c),
-            (ids(&[("a", Some(2)), ("n", None), ("c", Some(0))]), true)
-        );
+        assert_eq!(got(c), "a2 n- c0 L");
         // no `redir` anywhere: page i shows page i
         let c = r#"{"cPages":{"pages":[{"id":"b","idx":{"value":"b"}},{"id":"a","idx":{"value":"a"}}]}}"#;
-        assert_eq!(pdf_ids(c), (ids(&[("a", Some(0)), ("b", Some(1))]), false));
-        // older files: `pages` and `redirectionPageMap`, -1 for an inserted page
+        assert_eq!(got(c), "a0 b1");
+        // older files: `pages` and `redirectionPageMap`, -1 for an inserted page; an entry missing
+        // or not a number shows its own page
         let c = r#"{"orientation":"portrait","pages":["p","q","r"],"redirectionPageMap":[1,-1,0]}"#;
-        assert_eq!(
-            pdf_ids(c),
-            (ids(&[("p", Some(1)), ("q", None), ("r", Some(0))]), false)
-        );
-        assert_eq!(
-            pdf_ids(r#"{"pages":["p","q"]}"#).0,
-            ids(&[("p", Some(0)), ("q", Some(1))])
-        );
-        assert_eq!(pdf_ids("not json"), (vec![], false));
+        assert_eq!(got(c), "p1 q- r0");
+        assert_eq!(got(r#"{"pages":["p","q"]}"#), "p0 q1");
+        let c = r#"{"pages":["p","q","r"],"redirectionPageMap":[-1,"x"]}"#;
+        assert_eq!(got(c), "p- q1 r2");
+        assert_eq!(got("not json"), "");
     }
 }
