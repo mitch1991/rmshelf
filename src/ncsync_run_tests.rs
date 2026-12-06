@@ -477,3 +477,110 @@ async fn one_way_a_version_lands_beside_the_renamed_nextcloud_file() {
     assert_eq!(data(&f, &v.expect("beside Sub/a2.pdf")), b"%PDF a, mine");
     assert_eq!(data(&f, "Sub/a2.pdf"), b"%PDF a");
 }
+
+#[tokio::test]
+async fn renames_and_moves_here_are_moved_on_nextcloud() {
+    let (u, f) = imported().await;
+    let d = docs(&u).await;
+    let (a, sub) = (d["a"].0.clone(), d["Sub"].0.clone());
+    doc(&u, &a, "a2", Some(b"%PDF a"), &sub).await;
+    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(names(&f), ["Sub", "Sub/a2.pdf", "Sub/b.epub", "notes.txt"]);
+    assert_eq!(data(&f, "Sub/a2.pdf"), b"%PDF a", "the same file, moved");
+    assert_eq!(run(&u, &f).await, QUIET, "the move was recorded");
+
+    // a folder renamed here: what is in it follows on both sides
+    doc(&u, &sub, "Sub2", None, "").await;
+    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(
+        names(&f),
+        ["Sub2", "Sub2/a2.pdf", "Sub2/b.epub", "notes.txt"]
+    );
+    assert_eq!(run(&u, &f).await, QUIET);
+
+    // one-way: a rename there is masked, the move here starts from where the file is now
+    f.dav()
+        .mv("Books/Sub2/a2.pdf", "Books/x.pdf", None)
+        .await
+        .unwrap();
+    doc(&u, &a, "a3", Some(b"%PDF a"), &sub).await;
+    let r = run_with(&u, &f, json!({"direction": "rm_to_nc"})).await;
+    assert_eq!((r.moved, r.failed), (1, 0));
+    assert!(names(&f).contains(&"Sub2/a3.pdf".to_string()));
+}
+
+#[tokio::test]
+async fn trashed_here_is_deleted_there_only_into_the_trash_bin() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    let status = format!("SELECT status FROM nc_sync WHERE doc_id = '{a}'");
+    let trash_ok = "SELECT trash_ok FROM nc_sync_runs";
+    f.fs.lock().unwrap().trash = None;
+    doc(&u, &a, "a", Some(b"%PDF a"), "trash").await;
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.held, r.trashed, r.failed), (1, 0, 0));
+    assert!(f.get("Books/a.pdf").is_some(), "never deleted for good");
+    assert_eq!(one::<String>(&u, &status), "held");
+    assert_eq!(one::<i64>(&u, trash_ok), 0);
+
+    // restored here: no longer held
+    doc(&u, &a, "a", Some(b"%PDF a"), "").await;
+    assert_eq!(run_with(&u, &f, json!({})).await.held, 0);
+    assert_eq!(one::<String>(&u, &status), "ok");
+
+    // held again, then the trash bin is turned on
+    doc(&u, &a, "a", Some(b"%PDF a"), "trash").await;
+    assert_eq!(run_with(&u, &f, json!({})).await.held, 1);
+    f.fs.lock().unwrap().trash = Some(vec![]);
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.held, r.trashed, r.failed), (0, 1, 0));
+    assert!(f.get("Books/a.pdf").is_none());
+    let t = f.fs.lock().unwrap().trash.clone().unwrap();
+    assert_eq!(
+        t.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
+        ["Books/a.pdf"]
+    );
+    assert_eq!(one::<i64>(&u, trash_ok), 1);
+    assert_eq!(run(&u, &f).await, QUIET);
+    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 2, "dropped");
+}
+
+#[tokio::test]
+async fn an_edit_there_during_a_move_is_a_conflict_not_lost() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    doc(&u, &a, "a2", Some(b"%PDF a"), "").await;
+    f.fs.lock().unwrap().before = Some(("MOVE", |fs| fs.put("Books/a.pdf", Some(b"%PDF theirs"))));
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 0, 1]);
+    assert_eq!(data(&f, "a.pdf"), b"%PDF theirs", "not moved");
+    let q = format!("SELECT status FROM nc_sync WHERE doc_id = '{a}'");
+    assert_eq!(one::<String>(&u, &q), "conflict");
+    // the edit comes in as a version; the moved doc stays where it is here
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(data(&f, "a.pdf"), b"%PDF theirs");
+    let d = docs(&u).await;
+    assert_eq!(d["a2"].0, a);
+    assert!(d.keys().any(|n| n.starts_with("a (Nextcloud ")));
+    assert_eq!(run(&u, &f).await, QUIET);
+}
+
+#[tokio::test]
+async fn an_export_cut_short_is_adopted_or_done_again() {
+    let (u, f) = (ui(), Fake::start().await);
+    f.fs.lock().unwrap().put("Books", None);
+    raw(&u, "nb", "nb", &[(".content", NOTEBOOK)]).await;
+    let once = [0, 0, 0, 0, 0, 0, 1, 0];
+    assert_eq!(run(&u, &f).await, once);
+    // uploaded, the row never finalized: the rendered PDF is found by its path and size
+    let cut = "UPDATE nc_sync SET status = 'pending', remote_fileid = NULL, remote_etag = NULL";
+    u.st.db.c().execute(cut, []).unwrap();
+    assert_eq!(run(&u, &f).await, once);
+    assert_eq!(names(&f), ["nb.pdf"], "no duplicate, nothing imported");
+    assert_eq!(run(&u, &f).await, [0; 8]);
+    // never uploaded: the intent goes, the doc is exported again
+    u.st.db.c().execute(cut, []).unwrap();
+    f.fs.lock().unwrap().nodes.remove("Books/nb.pdf");
+    assert_eq!(run(&u, &f).await, [0; 8]);
+    assert_eq!(run(&u, &f).await, once);
+    assert_eq!(names(&f), ["nb.pdf"]);
+}
