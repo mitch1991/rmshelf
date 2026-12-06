@@ -13,6 +13,9 @@ mod integrations;
 mod integrations_nc_tests;
 #[cfg(test)]
 mod integrations_tests;
+mod ncsync;
+#[cfg(test)]
+mod ncsync_tests;
 mod notebook;
 mod notifications;
 mod ratelimit;

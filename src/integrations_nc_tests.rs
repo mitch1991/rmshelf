@@ -45,6 +45,10 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
         (&json!("alice"), &json!(true))
     );
     assert_eq!(nc["mappings"][0]["remotePath"], "Books");
+    assert_eq!(
+        (&nc["direction"], &nc["debounceMin"]),
+        (&json!("both"), &json!(10))
+    );
     assert!(!nc["mappings"][0]["id"].as_str().unwrap().is_empty());
     let id = r.json()["ID"].as_str().unwrap().to_string();
     assert_eq!(post(&bob, cfg(&f.url, PASS, ok.clone())).await.status, 403);
@@ -85,6 +89,22 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
             bad("Pick an rmshelf folder."),
         ),
         (
+            {
+                let mut c = cfg(&f.url, PASS, ok.clone());
+                c["intervalMin"] = json!(0);
+                c
+            },
+            bad("The sync interval must be 1 to 1440 minutes."),
+        ),
+        (
+            {
+                let mut c = cfg(&f.url, PASS, ok.clone());
+                c["direction"] = json!("sideways");
+                c
+            },
+            bad("Sync direction must be off, nc_to_rm, rm_to_nc or both."),
+        ),
+        (
             cfg(&f.url, "wrong", ok.clone()),
             bad("Nextcloud login failed: Nextcloud refused the user name or app password"),
         ),
@@ -102,6 +122,21 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
     let keep = cfg(&f.url, "", ok.clone()).to_string();
     let r = u.req("PUT", &path, &admin, &keep).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    // ...and mappings sent without ids keep theirs (they key the sync state), as do sync
+    // settings the form leaves out
+    let ids = |r: &Res| r.json()["Nextcloud"]["mappings"].clone();
+    let before = ids(&r);
+    let mut b = cfg(&f.url, "", ok.clone());
+    b["paused"] = json!(true);
+    assert_eq!(
+        ids(&u.req("PUT", &path, &admin, &b.to_string()).await),
+        before
+    );
+    let r = u.req("PUT", &path, &admin, &keep).await;
+    assert_eq!(
+        (ids(&r), &r.json()["Nextcloud"]["paused"]),
+        (before, &json!(true))
+    );
     // an edit without `provider` stays nextcloud (an old client must not reset it to localfs)
     let mut b = cfg(&f.url, "", ok.clone());
     b.as_object_mut().unwrap().remove("provider");
@@ -125,6 +160,7 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
     assert_eq!(r.json()[0]["Nextcloud"]["secretSet"], true);
     let r2 = u.req("DELETE", &path, &admin, "").await;
     assert_eq!(r2.status, 202);
+    assert_eq!(u.req("DELETE", &path, &admin, "").await.status, 404);
     let ev = crate::audit::recent(&u.st.db, 50).unwrap();
     assert!(ev
         .iter()
