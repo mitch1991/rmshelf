@@ -3,11 +3,11 @@
 //! `object_store`'s HttpStore cannot send those, nor read `oc:fileid`, so this is hand-rolled on the
 //! reqwest/quick-xml that object_store already brings in.
 //! Paths are `a/b/c.pdf`, relative to the user's files root. Errors never contain the app password.
-// first callers: the fake-server tests and the nextcloud provider (next PRs)
+// first callers: the fake-server tests (with MOVE, DELETE, trash bin) and the nextcloud provider
 #![allow(dead_code)]
 
 use crate::storage::scrub;
-use axum::body::Bytes;
+use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
@@ -18,8 +18,6 @@ pub struct Dav {
     http: reqwest::Client,
     /// `{server}/remote.php/dav/files/{user}/`
     files: Url,
-    /// `{server}/remote.php/dav/trashbin/{user}/trash/`
-    trash: Url,
     user: String,
     pass: String,
 }
@@ -45,28 +43,27 @@ pub enum DavError {
 
 impl std::fmt::Display for DavError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            DavError::Auth => f.write_str("Nextcloud refused the user name or app password"),
-            DavError::Forbidden => f.write_str("Nextcloud denied access"),
-            DavError::NotFound => f.write_str("not found on Nextcloud"),
-            DavError::Conflict => f.write_str("the parent folder is missing on Nextcloud"),
-            DavError::Precondition => f.write_str("the file changed on Nextcloud"),
-            DavError::Redirect(s) => write!(
-                f,
-                "Nextcloud answered with a redirect ({s}); use the final URL"
-            ),
-            DavError::Tls => f.write_str("TLS certificate of the Nextcloud server is not trusted"),
-            DavError::Timeout => f.write_str("Nextcloud did not answer in time"),
-            DavError::Status(s) => write!(f, "Nextcloud answered {s}"),
-            DavError::Other(m) => f.write_str(m),
-        }
+        f.write_str(match self {
+            DavError::Auth => "Nextcloud refused the user name or app password",
+            DavError::Forbidden => "Nextcloud denied access",
+            DavError::NotFound => "not found on Nextcloud",
+            DavError::Conflict => "the parent folder is missing on Nextcloud",
+            DavError::Precondition => "the file already exists or changed on Nextcloud",
+            DavError::Redirect(s) => {
+                return write!(f, "Nextcloud redirects ({s}); use the final URL")
+            }
+            DavError::Tls => "TLS certificate of the Nextcloud server is not trusted",
+            DavError::Timeout => "Nextcloud did not answer in time",
+            DavError::Status(s) => return write!(f, "Nextcloud answered {s}"),
+            DavError::Other(m) => m,
+        })
     }
 }
 
 pub type Res<T> = Result<T, DavError>;
+type IoBytes = std::io::Result<Bytes>;
 
-/// One PROPFIND entry. `path` is relative to the files root (`""` = root); for trash entries it is
-/// the trash item's name.
+/// One PROPFIND entry. `path` is relative to the files root (`""` = root).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Entry {
     pub path: String,
@@ -74,11 +71,8 @@ pub struct Entry {
     pub fileid: Option<String>,
     pub etag: Option<String>,
     pub size: u64,
-    pub modified: i64,
-    pub permissions: Option<String>,
-    /// trash only: original location and file name
-    pub orig: Option<String>,
-    pub orig_name: Option<String>,
+    /// `None` when the server sent none or an unreadable date
+    pub modified: Option<i64>,
 }
 
 /// What a write left behind, from the response headers.
@@ -95,7 +89,7 @@ pub enum Put<'a> {
     Match(&'a str),
 }
 
-const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:permissions/><oc:size/><nc:trashbin-filename/><nc:trashbin-original-location/></d:prop></d:propfind>"#;
+const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:size/></d:prop></d:propfind>"#;
 
 impl Dav {
     pub fn new(server: &str, user: &str, pass: &str) -> Res<Dav> {
@@ -106,6 +100,10 @@ impl Dav {
         base.set_fragment(None);
         if !matches!(base.scheme(), "http" | "https") || base.host().is_none() {
             return Err(bad());
+        }
+        // the path segment is the Nextcloud user ID; `/`, `.` and `..` would point elsewhere
+        if user.is_empty() || user.contains('/') || matches!(user, "." | "..") {
+            return Err(DavError::Other(format!("invalid user {user:?}")));
         }
         let root = |kind: &str, tail: &[&str]| {
             let mut u = base.clone();
@@ -122,10 +120,9 @@ impl Dav {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
             .build()
-            .map_err(|e| DavError::Other(scrub(&e.to_string(), &[pass])))?;
+            .map_err(|e| other(&e.to_string(), pass))?;
         Ok(Dav {
             files: root("files", &[])?,
-            trash: root("trashbin", &["trash"])?,
             http,
             user: user.into(),
             pass: pass.into(),
@@ -166,6 +163,8 @@ impl Dav {
         let resp = r.send().await.map_err(|e| self.transport(e))?;
         let s = resp.status();
         match s.as_u16() {
+            // on MOVE/DELETE a 207 lists members that failed: never a full success
+            207 if m != "PROPFIND" => Err(DavError::Status(207)),
             _ if s.is_success() => Ok(resp),
             300..=399 => Err(DavError::Redirect(s.as_u16())),
             401 => Err(DavError::Auth),
@@ -190,7 +189,7 @@ impl Dav {
         if chain.contains("certificate") || chain.contains("InvalidCertificate") {
             return DavError::Tls;
         }
-        DavError::Other(scrub(chain.trim_start_matches(": "), &[&self.pass]))
+        other(chain.trim_start_matches(": "), &self.pass)
     }
 
     async fn propfind(&self, root: &Url, path: &str, depth: u8) -> Res<Vec<Entry>> {
@@ -199,8 +198,26 @@ impl Dav {
         let resp = self
             .send("PROPFIND", Self::url(root, path)?, &hs, Some(PROPS.into()))
             .await?;
-        let xml = resp.text().await.map_err(|e| self.transport(e))?;
-        parse_multistatus(&xml, root.path())
+        // a 200 page from a proxy or captive portal must not read as an empty folder
+        if resp.status().as_u16() != 207 {
+            return Err(bad_answer(&"not a multistatus"));
+        }
+        let mut xml = Vec::new();
+        let mut body = resp.bytes_stream();
+        while let Some(c) = body.next().await {
+            xml.extend_from_slice(&c.map_err(|e| self.transport(e))?);
+            if xml.len() > MAX_LISTING {
+                return Err(bad_answer(&"too large"));
+            }
+        }
+        let xml = String::from_utf8(xml).map_err(|e| bad_answer(&e))?;
+        let v = parse_multistatus(&xml, root.path())?;
+        // RFC 4918: the requested resource comes first
+        let want: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match v.first() {
+            Some(e) if e.path == want.join("/") => Ok(v),
+            _ => Err(bad_answer(&"wrong resource")),
+        }
     }
 
     /// `path` itself (first) and, with `depth` 1, its children.
@@ -209,28 +226,34 @@ impl Dav {
     }
 
     /// Length (when known) and body stream.
-    pub async fn get(
-        &self,
-        path: &str,
-    ) -> Res<(Option<u64>, impl Stream<Item = std::io::Result<Bytes>>)> {
-        let resp = self
+    pub async fn get(&self, path: &str) -> Res<(Option<u64>, impl Stream<Item = IoBytes>)> {
+        let r = self
             .send("GET", Self::url(&self.files, path)?, &[], None)
             .await?;
-        let len = resp.content_length();
+        let s = r.content_length();
         Ok((
-            len,
-            resp.bytes_stream()
-                .map(|r| r.map_err(std::io::Error::other)),
+            s,
+            r.bytes_stream().map(|c| c.map_err(std::io::Error::other)),
         ))
     }
 
-    pub async fn put(&self, path: &str, cond: Put<'_>, body: reqwest::Body) -> Res<Written> {
+    /// `len` is sent as Content-Length (and Nextcloud's OC-Total-Length): a chunked PUT can be
+    /// stored as 0 bytes behind some nginx/PHP-FPM setups while still answering 201.
+    pub async fn put(
+        &self,
+        path: &str,
+        cond: Put<'_>,
+        len: u64,
+        body: reqwest::Body,
+    ) -> Res<Written> {
         let h = match cond {
             Put::New => ("If-None-Match", "*"),
             Put::Match(e) => ("If-Match", e),
         };
+        let n = len.to_string();
+        let hs = [h, ("Content-Length", &n), ("OC-Total-Length", &n)];
         let resp = self
-            .send("PUT", Self::url(&self.files, path)?, &[h], Some(body))
+            .send("PUT", Self::url(&self.files, path)?, &hs, Some(body))
             .await?;
         Ok(written(&resp))
     }
@@ -240,92 +263,77 @@ impl Dav {
             .await
             .map(drop)
     }
-
-    /// Rename/move; never replaces an existing target.
-    pub async fn mv(&self, from: &str, to: &str, if_match: Option<&str>) -> Res<Written> {
-        let dest = Self::url(&self.files, to)?;
-        let mut hs = vec![("Destination", dest.as_str()), ("Overwrite", "F")];
-        hs.extend(if_match.map(|e| ("If-Match", e)));
-        let resp = self
-            .send("MOVE", Self::url(&self.files, from)?, &hs, None)
-            .await?;
-        Ok(written(&resp))
-    }
-
-    /// Into the Nextcloud trash bin, when it is enabled.
-    pub async fn delete(&self, path: &str, if_match: Option<&str>) -> Res<()> {
-        let hs: Vec<_> = if_match.map(|e| ("If-Match", e)).into_iter().collect();
-        self.send("DELETE", Self::url(&self.files, path)?, &hs, None)
-            .await
-            .map(drop)
-    }
-
-    /// Trash bin entries; `NotFound` when the trash bin app is disabled.
-    pub async fn trash(&self) -> Res<Vec<Entry>> {
-        let mut v = self.propfind(&self.trash, "", 1).await?;
-        v.retain(|e| !e.path.is_empty());
-        Ok(v)
-    }
-
-    pub async fn trash_enabled(&self) -> Res<bool> {
-        match self.propfind(&self.trash, "", 0).await {
-            Ok(_) => Ok(true),
-            Err(DavError::NotFound) => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Removes one item (by its trash name) from the trash bin for good.
-    pub async fn trash_purge(&self, name: &str) -> Res<()> {
-        self.send("DELETE", Self::url(&self.trash, name)?, &[], None)
-            .await
-            .map(drop)
-    }
 }
 
 fn written(r: &reqwest::Response) -> Written {
-    let h = |n: &str| {
-        r.headers()
-            .get(n)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
+    let h = |n: &str| Some(r.headers().get(n)?.to_str().ok()?.to_string());
     Written {
         etag: h("OC-ETag").or_else(|| h(header::ETAG.as_str())),
         fileid: h("OC-FileId"),
     }
 }
 
-fn decode(s: &str) -> String {
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8_lossy()
-        .into_owned()
+/// A PROPFIND answer is read into memory; Nextcloud's are ~1 KB per entry.
+const MAX_LISTING: usize = 64 << 20;
+
+fn other(msg: &str, pass: &str) -> DavError {
+    DavError::Other(scrub(msg, &[pass]))
+}
+
+fn bad_answer(e: &dyn std::fmt::Display) -> DavError {
+    DavError::Other(format!("bad PROPFIND answer: {e}"))
+}
+
+/// Strict: two names must never decode to the same path.
+fn decode(s: &str) -> Res<String> {
+    let d = percent_encoding::percent_decode_str(s).decode_utf8();
+    Ok(d.map_err(|e| bad_answer(&e))?.into_owned())
+}
+
+/// href (absolute or path) → path below `base`; anything outside it is an error, so a rewritten
+/// prefix cannot turn every known file into a "deleted" one.
+fn below(href: &str, base: &str) -> Res<String> {
+    let p = match Url::parse(href) {
+        Ok(u) => decode(u.path())?,
+        Err(_) => decode(href)?,
+    };
+    match p.strip_prefix(base) {
+        Some(r) if r.is_empty() || r.starts_with('/') => Ok(r.trim_matches('/').into()),
+        _ => Err(bad_answer(&format!("{href:?} is outside {base:?}"))),
+    }
 }
 
 /// Namespace prefixes vary between servers, so elements are matched by local name. Props a server
 /// does not have come back empty (in a 404 propstat) and leave the field unset.
 pub fn parse_multistatus(xml: &str, base_path: &str) -> Res<Vec<Entry>> {
-    let base = decode(base_path);
+    let base = decode(base_path)?;
     let base = base.trim_end_matches('/');
     let mut rd = quick_xml::Reader::from_str(xml);
     let (mut out, mut cur, mut text) = (vec![], Entry::default(), String::new());
     // a cut-off answer must fail, not read as a shorter listing (the sync would see deletions)
     let mut open = 0usize;
-    let bad = |e: &dyn std::fmt::Display| DavError::Other(format!("bad PROPFIND answer: {e}"));
+    let bad = bad_answer;
     loop {
         match rd.read_event().map_err(|e| bad(&e))? {
+            Event::Start(e) if open == 0 && e.local_name().as_ref() != b"multistatus" => {
+                return Err(bad(&"not a multistatus"));
+            }
             Event::Start(_) => {
                 open += 1;
                 text.clear()
             }
             Event::Empty(e) if e.local_name().as_ref() == b"collection" => cur.dir = true,
             Event::Text(t) => text.push_str(&t.decode().map_err(|e| bad(&e))?),
+            Event::CData(t) => text.push_str(&t.decode().map_err(|e| bad(&e))?),
             // `&quot;` around etags arrives as its own event
             Event::GeneralRef(r) => {
                 let name = r.decode().map_err(|e| bad(&e))?;
                 match r.resolve_char_ref().map_err(|e| bad(&e))? {
                     Some(c) => text.push(c),
-                    None => text.push_str(resolve_predefined_entity(&name).unwrap_or_default()),
+                    None => match resolve_predefined_entity(&name) {
+                        Some(v) => text.push_str(v),
+                        None => return Err(bad(&format!("unknown entity &{name};"))),
+                    },
                 }
             }
             Event::End(e) => {
@@ -333,27 +341,21 @@ pub fn parse_multistatus(xml: &str, base_path: &str) -> Res<Vec<Entry>> {
                 let v = std::mem::take(&mut text).trim().to_string();
                 match e.local_name().as_ref() {
                     b"response" => out.push(std::mem::take(&mut cur)),
-                    b"href" => {
-                        let p = decode(&v);
-                        cur.path = p.strip_prefix(base).unwrap_or(&p).trim_matches('/').into();
-                    }
+                    b"href" => cur.path = below(&v, base)?,
                     b"collection" => cur.dir = true,
                     _ if v.is_empty() => {}
                     b"getetag" => cur.etag = Some(v),
                     b"fileid" => cur.fileid = Some(v),
-                    b"permissions" => cur.permissions = Some(v),
-                    b"getcontentlength" | b"size" => cur.size = v.parse().unwrap_or(cur.size),
+                    b"getcontentlength" | b"size" => cur.size = v.parse().map_err(|e| bad(&e))?,
                     b"getlastmodified" => {
                         let t = httpdate::parse_http_date(&v).ok();
                         let t = t.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-                        cur.modified = t.map_or(0, |d| d.as_secs() as i64);
+                        cur.modified = t.map(|d| d.as_secs() as i64);
                     }
-                    b"trashbin-original-location" => cur.orig = Some(v),
-                    b"trashbin-filename" => cur.orig_name = Some(v),
                     _ => {}
                 }
             }
-            Event::Eof if open > 0 => return Err(bad(&"cut off")),
+            Event::Eof if open > 0 || out.is_empty() => return Err(bad(&"cut off or empty")),
             Event::Eof => break,
             _ => {}
         }
