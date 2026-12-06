@@ -63,6 +63,26 @@ jobs:
         env:
           IMAGE: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
 
+  nextcloud:
+    name: nextcloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ui
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # throwaway Nextcloud + rmshelf: import, export, rename/move, trash both ways, conflicts, trash bin off
+      - run: scripts/nextcloud-test.sh
+      # nothing stays allocated on the runner, also after a failure or a cancel (the script's own
+      # temp dir is removed by its trap)
+      - name: cleanup
+        if: always()
+        run: |
+          docker ps -aq --filter label=rmshelf-test=nextcloud | xargs -r docker rm -f -v
+          image=$(sed -n 's/^IMAGE=${IMAGE:-\(.*\)}$/\1/p' scripts/nextcloud-test.sh)
+          docker rmi -f "$image" || true
+
   scripts:
     name: scripts
     runs-on: ubuntu-latest
