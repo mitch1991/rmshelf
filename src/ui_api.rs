@@ -636,6 +636,31 @@ pub async fn annotated_pdf(
     Ok(pdf)
 }
 
+/// EPUB document `id`'s inked pages on blank paper, each labelled with its page number on the
+/// tablet, for the Nextcloud export. rmshelf has no EPUB layout engine, so it cannot reproduce
+/// the tablet's reflowed pages: the book's text under the ink is missing. `None`: no ink.
+pub async fn epub_ink_pdf(
+    st: &St,
+    uid: &str,
+    id: &str,
+    files: &[Entry],
+) -> Result<Option<Vec<u8>>, Response> {
+    let Some(content) = files.iter().find(|f| f.name.ends_with(".content")) else {
+        return Ok(None);
+    };
+    let ids = notebook::page_ids(&blobs::read(st, uid, &content.hash).await?);
+    let rms = ids.iter().map(|(p, _)| page_file(files, id, p)).collect();
+    let raw = read_pages(st, uid, rms).await?;
+    let (pages, labels): (Vec<_>, Vec<_>) = (raw.iter().enumerate())
+        .filter_map(|(i, b)| {
+            let p = b.as_deref().and_then(notebook::page)?;
+            p.has_ink()
+                .then(|| ((Some(p), String::new()), format!("Page {}", i + 1)))
+        })
+        .unzip();
+    Ok((!pages.is_empty()).then(|| notebook::labelled_pdf(&pages, &labels)))
+}
+
 /// Empty export-cache markers: the tablet's pages have no ink / the worker failed on the PDF.
 const NO_INK: &str = "noink";
 const FAILED: &str = "failed";

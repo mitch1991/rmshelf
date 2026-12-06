@@ -392,25 +392,31 @@ async fn new_docs_are_exported_never_over_a_nextcloud_file() {
 
     // one x pairs with x.pdf (same size), the other finds the name taken; no pages: skipped
     let r = run_with(&u, &f, json!({})).await;
-    assert_eq!((r.paired, r.exported, r.skipped, r.failed), (1, 6, 2, 0));
+    assert_eq!((r.paired, r.exported, r.skipped, r.failed), (1, 7, 1, 0));
     let want = [
         "Notes",
         "Notes/p.pdf",
         "a_b_c.pdf",
+        "ann.pdf",
         "e.epub",
         "nb.pdf",
         "x (2).pdf",
         "x.pdf",
     ];
-    assert_eq!(names(&f), want, "the annotated PDF waits for PR7/PR8");
+    assert_eq!(names(&f), want);
     assert_eq!(data(&f, "x.pdf"), b"%PDF x", "never written over");
     assert_eq!(data(&f, "Notes/p.pdf"), b"%PDF p");
     assert_eq!(data(&f, "e.epub"), b"epub");
+    assert_eq!(
+        data(&f, "ann.pdf"),
+        b"%PDF",
+        "a page file without ink: the original"
+    );
     assert!(data(&f, "nb.pdf").starts_with(b"%PDF-"), "rendered");
     let q = "SELECT count(*) FROM nc_sync WHERE origin = 'rmshelf' AND remote_fileid IS NOT NULL";
-    assert_eq!(one::<i64>(&u, q), 6);
+    assert_eq!(one::<i64>(&u, q), 7);
     let r = run_with(&u, &f, json!({})).await;
-    assert_eq!((r.exported, r.skipped, r.failed), (0, 2, 0), "no echo");
+    assert_eq!((r.exported, r.skipped, r.failed), (0, 1, 0), "no echo");
 }
 
 #[tokio::test]
@@ -458,6 +464,88 @@ async fn an_edit_is_exported_once_it_settled() {
         "the old one stays"
     );
     assert_eq!(run_with(&u, &f, wait).await.exported, 0);
+}
+
+/// A `.content` of `typ` with visible pages `ids`, page i showing original page i.
+fn pages(typ: &str, ids: &[&str]) -> Vec<u8> {
+    let ps: Vec<_> = (ids.iter().enumerate())
+        .map(|(i, p)| json!({"id": p, "idx": {"value": format!("a{i}")}, "redir": {"value": i}}))
+        .collect();
+    json!({"fileType": typ, "cPages": {"pages": ps}})
+        .to_string()
+        .into_bytes()
+}
+
+/// The new `{lineage} (rmshelf … UTC).pdf` below the mapped folder, parsed.
+fn version(f: &Fake, lineage: &str) -> lopdf::Document {
+    let v = names(f)
+        .into_iter()
+        .find(|n| n.starts_with(&format!("{lineage} (rmshelf ")));
+    let v = v.expect("a version");
+    assert!(v.ends_with(" UTC).pdf"), "{v}");
+    lopdf::Document::load_mem(&data(f, &v)).unwrap()
+}
+
+#[tokio::test]
+async fn ink_on_a_pdf_goes_as_a_new_version_the_original_untouched() {
+    let (u, f) = (ui(), Fake::start().await);
+    let pdf = crate::annotate::tests::pdf(&[(None, None, 0), (None, None, 0)]);
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/a.pdf", Some(&pdf));
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 0, 0, 0, 0]);
+    let a = docs(&u).await["a"].0.clone();
+    // written on page 2 on the tablet
+    let (content, ink) = (pages("pdf", &["p", "q"]), crate::notebook::tests::v6());
+    let files = [(".content", &content[..]), (".pdf", &pdf), ("/q.rm", &ink)];
+    raw(&u, &a, "a", &files).await;
+    let wait = json!({"debounceMin": 10});
+    assert_eq!(
+        run_with(&u, &f, wait.clone()).await.waiting,
+        1,
+        "a page edit settles first"
+    );
+    u.st.db
+        .c()
+        .execute("UPDATE nc_sync SET seen_at = seen_at - 600", [])
+        .unwrap();
+    let r = run_with(&u, &f, wait).await;
+    assert_eq!((r.exported, r.failed), (1, 0));
+    assert_eq!(names(&f).len(), 2, "{:?}", names(&f));
+    assert_eq!(data(&f, "a.pdf"), pdf, "the original stays as it is");
+    let v = version(&f, "a");
+    assert_eq!(v.get_pages().len(), 2);
+    let orig = lopdf::Document::load_mem(&pdf).unwrap();
+    let p2 = |d: &lopdf::Document| d.get_page_content(d.get_pages()[&2]);
+    assert_ne!(p2(&v), p2(&orig), "the ink is drawn");
+    assert_eq!(run(&u, &f).await, [0; 8], "no echo");
+}
+
+#[tokio::test]
+async fn ink_on_an_epub_goes_as_a_pdf_of_its_inked_pages() {
+    let (u, f) = (ui(), Fake::start().await);
+    f.fs.lock().unwrap().put("Books", None);
+    let content = pages("epub", &["p", "q", "r"]);
+    let ink = crate::notebook::tests::v6();
+    let blank = &ink[..crate::notebook::HEADER_LEN];
+    let files = [
+        (".content", &content[..]),
+        (".epub", b"epub"),
+        ("/p.rm", blank),
+        ("/q.rm", &ink),
+    ];
+    raw(&u, "e", "Book", &files).await;
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.exported, r.failed), (1, 0));
+    assert_eq!(names(&f).len(), 1, "never the EPUB: {:?}", names(&f));
+    let v = version(&f, "Book");
+    let ps = v.get_pages();
+    assert_eq!(ps.len(), 1, "only the page with ink");
+    let c = String::from_utf8_lossy(&v.get_page_content(ps[&1])).to_string();
+    assert!(
+        c.contains("(Page 2) Tj"),
+        "its page number on the tablet: {c}"
+    );
+    assert_eq!(run_with(&u, &f, json!({})).await.exported, 0, "no echo");
 }
 
 #[tokio::test]

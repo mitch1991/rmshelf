@@ -4,6 +4,10 @@
 //! and rmshelf's new docs, versions, moves and deletes to Nextcloud (MOVE and DELETE only if the
 //! item is as scanned: an edit there in between wins and is kept).
 //!
+//! The tablet's ink goes to Nextcloud as a new `… (rmshelf … UTC).pdf`, never into the original:
+//! a PDF with the ink drawn on; an EPUB as its inked pages on blank paper, labelled with their
+//! page numbers on the tablet (the book's text is missing: rmshelf cannot lay out an EPUB).
+//!
 //! Restart safety: an import's row is `pending` with the new doc's id until after the commit; a
 //! leftover one adopts that doc, or redoes the import under the same id: never a duplicate. An
 //! export's row is `pending` from before its upload, and adopts the file it wrote (`adopt`).
@@ -852,11 +856,6 @@ impl Run<'_> {
         (id, (l, rel, src)): (&str, &Lo),
         [version, conflict]: [bool; 2],
     ) {
-        // annotations cannot be drawn into the original yet (PR7/PR8): held back, counted
-        if src.ext.is_some() && src.files.iter().any(|f| f.name.ends_with(".rm")) {
-            self.rep.skipped += 1;
-            return;
-        }
         let dir = match r {
             Some(r) => Some(r.r.path.rsplit_once('/').map_or("", |d| d.0).to_string()),
             None => self.rdirs.get(&l.parent).cloned(),
@@ -868,17 +867,10 @@ impl Run<'_> {
             "" => lineage(&l.name),
             s => s.to_string(),
         };
-        let now = now().as_secs() as i64;
-        let stem = match version {
-            true => version_name(&safe(&lin), Side::Rmshelf, now)
-                .trim_end_matches(".pdf")
-                .into(),
-            false => safe(&l.name),
-        };
-        let body = match (l.kind, src.ext.as_deref().unwrap_or("pdf")) {
-            (Kind::Folder, _) => None,
-            (Kind::File, ext) => match self.body(id, src).await {
-                Ok(b) => Some((ext, b)),
+        let body = match l.kind {
+            Kind::Folder => None,
+            Kind::File => match self.body(id, src).await {
+                Ok(b) => Some(b),
                 // it would fail the same way every run: counted and logged, no failure
                 Err(e) if e == BIG || e == NO_PAGES => {
                     self.rep.skipped += 1;
@@ -886,6 +878,14 @@ impl Run<'_> {
                 }
                 Err(e) => return self.fail("export", Some(rel), &e),
             },
+        };
+        let now = now().as_secs() as i64;
+        // the tablet's ink always goes as a version: the plain name stays the original's
+        let stem = match version || body.as_ref().is_some_and(|b| b.2) {
+            true => version_name(&safe(&lin), Side::Rmshelf, now)
+                .trim_end_matches(".pdf")
+                .into(),
+            false => safe(&l.name),
         };
         let mut old = None;
         let mut new = match version && cur.fileid.is_some() {
@@ -922,6 +922,7 @@ impl Run<'_> {
         if let Err(e) = res {
             return self.fail("export", Some(rel), &e.to_string());
         }
+        let body = body.map(|(x, b, _)| (x, b));
         let (path, fileid, etag, _) = match self.create(dav, &dir, &stem, body, new.id).await {
             Ok(x) => x,
             Err(e) => {
@@ -953,34 +954,50 @@ impl Run<'_> {
         self.log("export", Some(&path), None);
     }
 
-    /// What an export writes: the PDF/EPUB as stored, a notebook rendered.
-    /// `BIG` and `NO_PAGES` are not failures.
-    async fn body(&self, id: &str, src: &Src) -> Result<Bytes, String> {
+    /// What an export writes, with its extension: the PDF/EPUB as stored, a notebook rendered.
+    /// One with the tablet's ink is a PDF (`true`): a PDF with the ink drawn on; an EPUB only its
+    /// inked pages on blank paper (`ui_api::epub_ink_pdf`). `BIG` and `NO_PAGES` are not failures.
+    async fn body<'s>(&self, id: &str, src: &'s Src) -> Result<(&'s str, Bytes, bool), String> {
         let (st, uid) = (self.st, self.uid);
         let cap = max_upload_mb().saturating_mul(1 << 20);
-        // blobs::read logs the details
+        // blobs::read and the renderers log the details
         let gone = |r: axum::response::Response| {
             format!("the document could not be read ({})", r.status())
         };
-        let b = match &src.ext {
+        let (ext, b, ink) = match src.ext.as_deref() {
             Some(x) => {
-                let x = format!(".{x}");
-                let f = src.files.iter().find(|f| f.name.ends_with(&x));
+                let dot = format!(".{x}");
+                let f = src.files.iter().find(|f| f.name.ends_with(&dot));
                 let f = f.ok_or_else(|| "the document has no file".to_string())?;
                 if f.size > cap {
                     return Err(BIG.into());
                 }
-                blobs::read(st, uid, &f.hash).await.map_err(gone)?
+                // never written on: no page file read at all
+                let rm = src.files.iter().any(|f| f.name.ends_with(".rm"));
+                let ink = match (x, rm) {
+                    (_, false) => Ok(None),
+                    ("pdf", _) => {
+                        let (ix, fs) = (&src.index, &src.files);
+                        ui_api::annotated_pdf(st, uid, id, ix, fs, f, false).await
+                    }
+                    _ => ui_api::epub_ink_pdf(st, uid, id, &src.files).await,
+                };
+                let ink = ink
+                    .transpose()
+                    .map(|r| r.map_err(|r| format!("the ink could not be drawn ({})", r.status())));
+                match ink {
+                    Some(b) => ("pdf", b?.into(), true),
+                    None => (x, blobs::read(st, uid, &f.hash).await.map_err(gone)?, false),
+                }
             }
-            None => ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false)
-                .await
-                .map_err(gone)?
-                .ok_or(NO_PAGES)?
-                .into(),
+            None => {
+                let b = ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false);
+                ("pdf", b.await.map_err(gone)?.ok_or(NO_PAGES)?.into(), false)
+            }
         };
         match b.len() as u64 > cap {
             true => Err(BIG.into()),
-            false => Ok(b),
+            false => Ok((ext, b, ink)),
         }
     }
 

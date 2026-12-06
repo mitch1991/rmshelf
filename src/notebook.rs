@@ -459,6 +459,11 @@ pub fn ink(c: &mut String, p: &Page, lines: &[String], gs: &str, font: &str) {
 
 /// One PDF page per entry, with its template name; `None` is a page that was never written on.
 pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
+    labelled_pdf(pages, &[])
+}
+
+/// `pdf` with `labels[i]` printed in grey at the foot of page i.
+pub fn labelled_pdf(pages: &[(Option<Page>, String)], labels: &[String]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = vec![
         vec![],
         vec![],
@@ -468,7 +473,7 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
     ];
     let mut kids = vec![];
     let blank = Page::default();
-    for (p, tpl) in pages {
+    for (i, (p, tpl)) in pages.iter().enumerate() {
         let p = p.as_ref().unwrap_or(&blank);
         let lines = p.lines();
         // v6 pages scroll down: grow the page to the lowest stroke or text line
@@ -481,6 +486,14 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
         let mut c = format!("{PT} 0 0 {} 0 {} cm 1 J 1 j\n", -PT, h * PT);
         template(&mut c, tpl, h);
         ink(&mut c, p, &lines, "A", "F1");
+        if let Some(l) = labels.get(i) {
+            // the page is drawn upside down (`cm` above): the text matrix turns it back
+            let y = h - FS;
+            c += &format!(
+                "BT 0.5 g /F1 {FS} Tf 1 0 0 -1 {FS} {y:.1} Tm {} Tj ET\n",
+                pdf_str(l)
+            );
+        }
         let mut z = ZlibEncoder::new(vec![], Compression::default());
         z.write_all(c.as_bytes()).expect("write to Vec");
         let z = z.finish().expect("write to Vec");
