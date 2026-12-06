@@ -114,7 +114,8 @@ impl Dav {
             return Err(bad());
         }
         // the path segment is the Nextcloud user ID; `/`, `.` and `..` would point elsewhere
-        if user.is_empty() || user.contains('/') || matches!(user, "." | "..") {
+        let ctl = user.chars().any(char::is_control);
+        if user.is_empty() || user.contains('/') || matches!(user, "." | "..") || ctl {
             return Err(DavError::Other(format!("invalid user {user:?}")));
         }
         let root = |kind: &str, tail: &[&str]| {
@@ -232,6 +233,20 @@ impl Dav {
                 Some(props.to_string().into()),
             )
             .await?;
+        let xml = self.multistatus(resp).await?;
+        let v = parse_multistatus(&xml, root.path())?;
+        // RFC 4918: the requested resource comes first
+        let want: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match v.first() {
+            Some(e) if e.path == want.join("/") => Ok(v),
+            _ => Err(bad_answer(&"wrong resource")),
+        }
+    }
+
+    /// The user ID behind the login name (they differ for e-mail or LDAP logins); the files and
+    /// trash URLs need the ID, so a `Dav` for real work is built with what this returns.
+    /// A 207 body, read up to `MAX_LISTING`.
+    async fn multistatus(&self, resp: reqwest::Response) -> Res<String> {
         // a 200 page from a proxy or captive portal must not read as an empty folder
         if resp.status().as_u16() != 207 {
             return Err(bad_answer(&"not a multistatus"));
@@ -244,23 +259,14 @@ impl Dav {
                 return Err(bad_answer(&"too large"));
             }
         }
-        let xml = String::from_utf8(xml).map_err(|e| bad_answer(&e))?;
-        let v = parse_multistatus(&xml, root.path())?;
-        // RFC 4918: the requested resource comes first
-        let want: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
-        match v.first() {
-            Some(e) if e.path == want.join("/") => Ok(v),
-            _ => Err(bad_answer(&"wrong resource")),
-        }
+        String::from_utf8(xml).map_err(|e| bad_answer(&e))
     }
 
-    /// The user ID behind the login name (they differ for e-mail or LDAP logins); the files and
-    /// trash URLs need the ID, so a `Dav` for real work is built with what this returns.
     pub async fn user_id(&self) -> Res<String> {
         const Q: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
         let hs = [("Depth", "0"), ("Content-Type", "application/xml")];
         let r = self.send("PROPFIND", self.dav.clone(), &hs, Some(Q.into()));
-        let xml = r.await?.text().await.map_err(|e| self.transport(e))?;
+        let xml = self.multistatus(r.await?).await?;
         principal(&xml).ok_or_else(|| bad_answer(&"no current-user-principal"))
     }
 
@@ -388,6 +394,8 @@ fn principal(xml: &str) -> Option<String> {
                 inside = true
             }
             Event::Text(t) if inside => href.push_str(&t.decode().ok()?),
+            // an entity would be dropped from the text: refuse rather than return another ID
+            Event::GeneralRef(_) if inside => return None,
             Event::End(e) if e.local_name().as_ref() == b"current-user-principal" => break,
             Event::Eof => return None,
             _ => {}

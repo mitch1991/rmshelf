@@ -239,7 +239,11 @@ impl Integ {
         let mut v =
             json!({"ID": self.id, "Name": self.name, "Provider": self.provider, "Path": self.path});
         if self.provider == NEXTCLOUD {
-            let c = serde_json::from_value(self.cfg.clone()).unwrap_or_default();
+            let c = serde_json::from_value(self.cfg.clone());
+            let c = c.unwrap_or_else(|e| {
+                tracing::warn!("integration {}: unreadable nextcloud config: {e}", self.id);
+                Default::default()
+            });
             v["Nextcloud"] = nextcloud::ui(&c);
         }
         v
@@ -301,16 +305,19 @@ struct Input {
 }
 
 /// Checks shared by create and update: provider, admin, name, then the provider's config (localfs:
-/// path, created when missing). `old` is the stored integration on update.
+/// path, created when missing). On update `old` is `Some(stored)`, `Some(None)` when the id is unknown.
 async fn validate(
     st: &St,
     w: &WebUser,
     b: &[u8],
-    old: Option<&Integ>,
+    old: Option<Option<&Integ>>,
 ) -> Result<(String, String, Value), Response> {
     let v: Value = serde_json::from_slice(b).map_err(|e| err_json(400, e))?;
     let i = Input::deserialize(&v).map_err(|e| err_json(400, e))?;
-    let provider = i.provider.unwrap_or_else(|| LOCALFS.into());
+    let prev = old.flatten();
+    // an edit that leaves the provider out keeps it (and its config), never resets to localfs
+    let provider = i.provider.or(prev.map(|o| o.provider.clone()));
+    let provider = provider.unwrap_or_else(|| LOCALFS.into());
     if provider != LOCALFS && provider != NEXTCLOUD {
         return Err(err_json(501, "provider not supported"));
     }
@@ -320,12 +327,15 @@ async fn validate(
             "Only an admin can add or change a directory integration.",
         ));
     }
+    if matches!(old, Some(None)) {
+        return Err(err_json(404, "not found"));
+    }
     let name = i.name.unwrap_or_default().trim().to_string();
     if name.is_empty() {
         return Err(err_json(400, "Name is required."));
     }
     if provider == NEXTCLOUD {
-        let old = old.filter(|o| o.provider == NEXTCLOUD);
+        let old = prev.filter(|o| o.provider == NEXTCLOUD);
         let old = old.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
         let c = nextcloud::validate(&v, old.as_ref()).await?;
         return Ok((name, provider, serde_json::to_value(c).map_err(e500)?));
@@ -400,9 +410,9 @@ async fn update(
     P(id): P<String>,
     b: Bytes,
 ) -> R {
-    // looked up first for the saved app password, but a 404 only after the admin check
+    // looked up first for the saved app password; `validate` answers 404 after the admin check
     let old = one(&st, &w.uid, &id);
-    let (name, provider, cfg) = validate(&st, &w, &b, old.as_ref().ok()).await?;
+    let (name, provider, cfg) = validate(&st, &w, &b, Some(old.as_ref().ok())).await?;
     let mut i = old?;
     st.db
         .c()
@@ -453,6 +463,8 @@ async fn remove(
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
+        // hidden until the nextcloud Provider serves browse/download/upload (next PR)
+        .filter(|i| i.provider == LOCALFS)
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,

@@ -253,6 +253,7 @@ fn reads_the_user_id() {
     let id = principal(&x("/nc/remote.php/dav/principals/users/a%20b%40x/"));
     assert_eq!(id.as_deref(), Some("a b@x"));
     for bad in [
+        "/principals/users/a&amp;b/",
         "/remote.php/dav/principals/users/",
         "/x/a/",
         "/principals/users/a%2Fb/",

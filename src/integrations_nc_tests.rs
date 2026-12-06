@@ -48,17 +48,14 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
     assert_eq!(post(&bob, cfg(&f.url, PASS, ok.clone())).await.status, 403);
 
     let bad = |e: &str| json!({"error": e});
+    let url_err = bad("The Nextcloud URL must be http(s)://host[/path], without a user name.");
+    for u in ["https://h/nc?x=1", "ftp://h", "https://a:b@h"] {
+        let r = post(&admin, cfg(u, PASS, ok.clone())).await;
+        assert_eq!((r.status, r.json()), (400, url_err.clone()), "{u}");
+    }
     let overlap =
         "Mappings \"Books\" and \"Books/Sub\" overlap; each folder can be in one mapping only.";
     for (body, want) in [
-        (
-            cfg("ftp://h", PASS, ok.clone()),
-            bad("The Nextcloud URL must be http(s)://host[/path], without a user name."),
-        ),
-        (
-            cfg("https://a:b@h", PASS, ok.clone()),
-            bad("The Nextcloud URL must be http(s)://host[/path], without a user name."),
-        ),
         // clear text to a public host only with allowInsecureHttp; refused before any request
         (
             cfg("http://cloud.example.com", PASS, ok.clone()),
@@ -103,6 +100,20 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
     let keep = cfg(&f.url, "", ok.clone()).to_string();
     let r = u.req("PUT", &path, &admin, &keep).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    // an edit without `provider` stays nextcloud (an old client must not reset it to localfs)
+    let mut b = cfg(&f.url, "", ok.clone());
+    b.as_object_mut().unwrap().remove("provider");
+    let r = u.req("PUT", &path, &admin, &b.to_string()).await;
+    assert_eq!(
+        (r.status, &r.json()["Provider"]),
+        (200, &json!("nextcloud"))
+    );
+    // an unknown id is a 404 before any login attempt
+    let gone = cfg("https://cloud.example.com", PASS, ok.clone()).to_string();
+    let r = u
+        .req("PUT", "/ui/api/integrations/nope", &admin, &gone)
+        .await;
+    assert_eq!(r.status, 404);
     // ...but never towards another server: it would receive the saved password
     let moved = cfg("http://127.0.0.1:1", "", ok).to_string();
     let r = u.req("PUT", &path, &admin, &moved).await;

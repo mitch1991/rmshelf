@@ -6,7 +6,7 @@ use axum::response::Response;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 /// Stored in `integrations.config`. `appPassword` never leaves the server (see `ui`).
@@ -47,9 +47,13 @@ fn bad(m: impl std::fmt::Display) -> Response {
 /// password would cross the internet in clear text.
 fn local_host(u: &Url) -> bool {
     let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local();
     match h.parse::<IpAddr>() {
-        Ok(IpAddr::V4(a)) => a.is_loopback() || a.is_private() || a.is_link_local(),
-        Ok(IpAddr::V6(a)) => a.is_loopback() || a.is_unique_local(),
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => a.to_ipv4_mapped().map_or(
+            a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+            v4,
+        ),
         Err(_) => h == "localhost",
     }
 }
@@ -57,15 +61,11 @@ fn local_host(u: &Url) -> bool {
 fn remote_path(p: &str) -> Result<String, Response> {
     let p = p.trim().trim_end_matches('/');
     let segs_ok = p.split('/').all(|s| !matches!(s, "" | "." | ".."));
-    if p.is_empty() || p.starts_with('/') || p.contains(['\\', '\0']) || !segs_ok {
+    let segs_ok = segs_ok && !p.chars().any(char::is_control);
+    if p.is_empty() || p.starts_with('/') || p.contains('\\') || !segs_ok {
         return Err(bad(format!(
-            "Nextcloud folder {p:?}: use a path like Books/Shelf, without .. or a leading /."
+            "Nextcloud folder {p:?}: use a path like Books/Shelf, without .., control characters or a leading /."
         )));
-    }
-    if p.chars().any(char::is_control) {
-        return Err(bad(
-            "Nextcloud folder names cannot contain control characters.",
-        ));
     }
     Ok(p.into())
 }
@@ -85,6 +85,8 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
         || u.host().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
     {
         return Err(bad(
             "The Nextcloud URL must be http(s)://host[/path], without a user name.",
@@ -134,8 +136,19 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     }
     let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
     let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
-    c.user_id = id
-        .unwrap_or(Err(DavError::Timeout))
-        .map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
+    let id = id.unwrap_or(Err(DavError::Timeout));
+    c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
+    // the ID becomes a URL segment: refuse here what the real client would refuse later
+    Dav::new(&c.url, &c.user_id, &c.app_password).map_err(bad)?;
     Ok(c)
+}
+
+#[test]
+fn clear_text_only_to_local_hosts() {
+    let local = |u: &str| local_host(&Url::parse(&format!("http://{u}/")).unwrap());
+    let yes =
+        "localhost 127.0.0.1 10.0.0.2 169.254.1.1 [::1] [fd00::1] [fe80::1] [::ffff:192.168.1.2]";
+    assert!(yes.split(' ').all(local), "{yes}");
+    let no = "cloud.example.com 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
+    assert!(!no.split(' ').any(local), "{no}");
 }
