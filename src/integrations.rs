@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 mod localfs;
-mod nextcloud;
+pub mod nextcloud;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
 

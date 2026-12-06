@@ -43,7 +43,9 @@ impl Fs {
         }
     }
     pub fn put(&mut self, path: &str, data: Option<&[u8]>) {
-        let n = self.node(data.map(<[u8]>::to_vec), None);
+        // an overwrite keeps the fileid, like a PUT
+        let id = self.nodes.get(path).map(|n| n.fileid);
+        let n = self.node(data.map(<[u8]>::to_vec), id);
         self.nodes.insert(path.into(), n);
     }
 }

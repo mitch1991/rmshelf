@@ -14,6 +14,9 @@ mod integrations_nc_tests;
 #[cfg(test)]
 mod integrations_tests;
 mod ncsync;
+mod ncsync_run;
+#[cfg(test)]
+mod ncsync_run_tests;
 #[cfg(test)]
 mod ncsync_tests;
 mod notebook;
