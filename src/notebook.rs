@@ -1,8 +1,8 @@
 //! Notebook pages (`.rm` v6, firmware 3.x) -> vector PDF for the web viewer and "Download PDF".
 //! Draws pen strokes, typed text (plain Helvetica, WinAnsi only) and built-in templates.
 //! shortcut: no group/layer/anchor offsets, no text styles (bold, headings, bullets), approximate
-//! word wrap, custom templates draw blank, no PDF/EPUB annotation overlay; upgrade to a full scene
-//! tree when those are needed.
+//! word wrap, custom templates draw blank; upgrade to a full scene tree when those are needed.
+//! `ink` also draws tablet annotations onto imported PDFs (see `annotate`).
 
 use flate2::{write::ZlibEncoder, Compression};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,10 @@ const HEADER_LEN: usize = 43;
 pub const W: f32 = 1404.0; // device px
 pub const H: f32 = 1872.0;
 const PT: f32 = 72.0 / 226.0; // device px -> pt (226 dpi)
+/// Highlighter opacity, and the typed text's font and its encoding (`pdf_str` writes WinAnsi).
+pub const HL_ALPHA: f32 = 0.35;
+pub const FONT: &str = "Helvetica";
+pub const FONT_ENCODING: &str = "WinAnsiEncoding";
 
 #[derive(Default)]
 pub struct Page {
@@ -28,6 +32,11 @@ impl Page {
     pub fn has_ink(&self) -> bool {
         self.strokes.iter().any(|s| s.tool != 8)
             || self.text.as_ref().is_some_and(|t| !t.s.trim().is_empty())
+    }
+
+    /// The typed text's word-wrapped lines, as `ink` draws them.
+    pub fn lines(&self) -> Vec<String> {
+        self.text.as_ref().map(wrap).unwrap_or_default()
     }
 }
 
@@ -415,15 +424,15 @@ fn rgb(s: &Stroke) -> (f32, f32, f32) {
     (f(16), f(8), f(0))
 }
 
-/// Draws the page's typed text and strokes in device px; `gs` names the highlighter's ExtGState
-/// (CA 0.35) and `font` Helvetica in WinAnsiEncoding in the page resources.
-pub fn ink(c: &mut String, p: &Page, gs: &str, font: &str) {
+/// Draws the page's typed text (`lines`: `p.lines()`) and strokes in device px; `gs` names the
+/// highlighter's ExtGState (CA `HL_ALPHA`) and `font` `FONT` in `FONT_ENCODING` in the resources.
+pub fn ink(c: &mut String, p: &Page, lines: &[String], gs: &str, font: &str) {
     if let Some(t) = &p.text {
         *c += &format!(
             "BT 0 g /{font} {FS} Tf {LH} TL 1 0 0 -1 {:.1} {:.1} Tm ",
             t.x, t.y
         );
-        for l in &wrap(t) {
+        for l in lines {
             *c += &pdf_str(l);
             *c += "'\n"; // next line, then show
         }
@@ -452,14 +461,15 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = vec![
         vec![],
         vec![],
-        b"<</Type/ExtGState/CA 0.35>>".to_vec(),
-        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_vec(),
+        format!("<</Type/ExtGState/CA {HL_ALPHA}>>").into_bytes(),
+        format!("<</Type/Font/Subtype/Type1/BaseFont/{FONT}/Encoding/{FONT_ENCODING}>>")
+            .into_bytes(),
     ];
     let mut kids = vec![];
     let blank = Page::default();
     for (p, tpl) in pages {
         let p = p.as_ref().unwrap_or(&blank);
-        let lines = p.text.as_ref().map(wrap).unwrap_or_default();
+        let lines = p.lines();
         // v6 pages scroll down: grow the page to the lowest stroke or text line
         let h = p
             .strokes
@@ -469,7 +479,7 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
             .fold(H, f32::max);
         let mut c = format!("{PT} 0 0 {} 0 {} cm 1 J 1 j\n", -PT, h * PT);
         template(&mut c, tpl, h);
-        ink(&mut c, p, "A", "F1");
+        ink(&mut c, p, &lines, "A", "F1");
         let mut z = ZlibEncoder::new(vec![], Compression::default());
         z.write_all(c.as_bytes()).expect("write to Vec");
         let z = z.finish().expect("write to Vec");
@@ -520,12 +530,7 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
 pub fn page_ids(content: &[u8]) -> Vec<(String, String)> {
     let v: serde_json::Value = serde_json::from_slice(content).unwrap_or_default();
     let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
-    if let Some(ps) = v["cPages"]["pages"].as_array() {
-        let mut ps: Vec<_> = ps
-            .iter()
-            .filter(|p| p["deleted"]["value"].as_i64().unwrap_or(0) == 0)
-            .collect();
-        ps.sort_by_key(|p| s(&p["idx"]["value"]));
+    if let Some(ps) = c_pages(&v) {
         return ps
             .iter()
             .map(|p| (s(&p["id"]), s(&p["template"]["value"])))
@@ -535,6 +540,45 @@ pub fn page_ids(content: &[u8]) -> Vec<(String, String)> {
         .as_array()
         .map(|a| a.iter().map(|p| (s(p), String::new())).collect())
         .unwrap_or_default()
+}
+
+/// The visible firmware 3.x `cPages`, in order.
+fn c_pages(v: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
+    let mut ps: Vec<_> = (v["cPages"]["pages"].as_array()?.iter())
+        .filter(|p| p["deleted"]["value"].as_i64().unwrap_or(0) == 0)
+        .collect();
+    ps.sort_by_key(|p| p["idx"]["value"].as_str().unwrap_or_default());
+    Some(ps)
+}
+
+/// For an imported PDF, from its `.content`: visible (page id, 0-based original page it shows;
+/// `None` = inserted on the tablet) in order, and whether the document is shown in landscape.
+/// `cPages` carry `redir` (none at all: page i shows page i), older files `pages` with
+/// `redirectionPageMap` (-1 = inserted).
+#[allow(dead_code)] // the download and the Nextcloud export call it from PR7c; tests do now
+pub fn pdf_page_ids(content: &[u8]) -> (Vec<(String, Option<usize>)>, bool) {
+    let v: serde_json::Value = serde_json::from_slice(content).unwrap_or_default();
+    let landscape = v["orientation"] == "landscape";
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let idx = |v: &serde_json::Value| usize::try_from(v.as_i64()?).ok();
+    if let Some(ps) = c_pages(&v) {
+        let redir = ps.iter().any(|p| p["redir"]["value"].is_i64());
+        let ids = ps.iter().enumerate().map(|(i, p)| {
+            (
+                s(&p["id"]),
+                if redir {
+                    idx(&p["redir"]["value"])
+                } else {
+                    Some(i)
+                },
+            )
+        });
+        return (ids.collect(), landscape);
+    }
+    let map = v["redirectionPageMap"].as_array();
+    let ids = v["pages"].as_array().into_iter().flatten().enumerate();
+    let ids = ids.map(|(i, p)| (s(p), map.map_or(Some(i), |m| idx(m.get(i)?))));
+    (ids.collect(), landscape)
 }
 
 #[cfg(test)]
@@ -697,5 +741,36 @@ pub mod tests {
         assert_eq!(ids(c), ["a", "b"]);
         assert_eq!(ids(br#"{"pages":["p1","p2"]}"#), ["p1", "p2"]);
         assert_eq!(page_ids(c2)[0].1, "P Dots S");
+    }
+
+    #[test]
+    fn maps_tablet_pages_to_the_pdf_pages_they_show() {
+        let pdf_ids = |c: &str| pdf_page_ids(c.as_bytes());
+        let ids =
+            |v: &[(&str, Option<usize>)]| v.iter().map(|(p, i)| (p.to_string(), *i)).collect();
+        // cPages: `redir` per page, ordered by idx; one without `redir` was inserted on the tablet
+        let c = r#"{"orientation":"landscape","cPages":{"pages":[
+            {"id":"c","idx":{"value":"c"},"redir":{"value":0}},
+            {"id":"x","idx":{"value":"b"},"redir":{"value":1},"deleted":{"value":1}},
+            {"id":"a","idx":{"value":"a"},"redir":{"value":2}},
+            {"id":"n","idx":{"value":"b"}}]}}"#;
+        assert_eq!(
+            pdf_ids(c),
+            (ids(&[("a", Some(2)), ("n", None), ("c", Some(0))]), true)
+        );
+        // no `redir` anywhere: page i shows page i
+        let c = r#"{"cPages":{"pages":[{"id":"b","idx":{"value":"b"}},{"id":"a","idx":{"value":"a"}}]}}"#;
+        assert_eq!(pdf_ids(c), (ids(&[("a", Some(0)), ("b", Some(1))]), false));
+        // older files: `pages` and `redirectionPageMap`, -1 for an inserted page
+        let c = r#"{"orientation":"portrait","pages":["p","q","r"],"redirectionPageMap":[1,-1,0]}"#;
+        assert_eq!(
+            pdf_ids(c),
+            (ids(&[("p", Some(1)), ("q", None), ("r", Some(0))]), false)
+        );
+        assert_eq!(
+            pdf_ids(r#"{"pages":["p","q"]}"#).0,
+            ids(&[("p", Some(0)), ("q", Some(1))])
+        );
+        assert_eq!(pdf_ids("not json"), (vec![], false));
     }
 }
