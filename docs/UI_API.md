@@ -80,6 +80,10 @@ missing. Preferred body: `application/json` with `{"error": "message"}`. A `400`
 | GET | `/users` | admin | STUB |
 | POST/PUT | `/users` | admin | STUB |
 | GET/DELETE | `/users/:id` | admin | STUB |
+| POST | `/integrations/test`, `/integrations/:id/test` | admin | rmshelf |
+| GET | `/integrations/:id/sync`, `/sync/conflicts`, `/sync/history` | owner | rmshelf |
+| POST | `/integrations/:id/sync/now`, `/sync/conflicts/:rowid/dismiss` | owner | rmshelf |
+| POST | `/integrations/:id/sync/pause`, `/sync/resume` | admin (owner) | rmshelf |
 | GET | `/audit?limit=N` | admin | MUST |
 | GET/PUT | `/storage` | admin | rmshelf |
 | POST | `/storage/test` | admin | rmshelf |
@@ -362,19 +366,20 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   intervalMin, debounceMin, paused, keepVersions, secretSet}}`. `appPassword` is never returned;
   `secretSet` says whether one is stored.
 - A blank or missing `appPassword` on `PUT` keeps the saved one only when `url` and `user` are
-  unchanged; otherwise `400 "Enter an app password."`. A missing `provider` on `PUT` keeps the saved one.
+  unchanged; otherwise `400 "Enter an app password."`. A missing `provider` on `PUT` keeps the saved one. A different `provider` replaces the integration's whole config: the old `path` or Nextcloud settings and the stored app password are dropped, and its sync state goes with it (the app password must be sent again).
 - `http://` is refused (`400 "Use https:// or allow clear-text http explicitly."`) unless the host
-  is localhost or a private/link-local address, or `allowInsecureHttp` is true.
+  is localhost or a private-network address (not link-local; the literal host is judged), or `allowInsecureHttp` is true.
 - A mapping without `id` gets one; one that pairs the same two folders as before keeps its id and
   its sync state. Changing the server, the account or a mapping's folders drops that state.
 - Settings (`direction` `off|nc_to_rm|rm_to_nc|both`, `intervalMin` 1-1440, `debounceMin` 0-1440,
   `keepVersions` 0-1000, `paused`): new integrations default to `both`/15/10/0; omitted keys on `PUT`
   keep their value; invalid → `400`.
 - `POST /integrations/test` (form as is) and `POST /integrations/:id/test` (a blank password is the
-  saved one) — admin only (`403`), other providers `400`, unknown id `404`. 10 s budget, `200`
+  saved one only when `url` and `user` equal the stored ones, as for `PUT`; else `400 "Enter an app password."`) — admin only (`403`), other providers `400`, unknown id `404`. 10 s budget, `200`
   `{"ok", "checks":[{"name","ok","message"}]}` with checks `Sign in`, `Trash bin`, one per mapping,
   and `Clean up`. Messages never contain the app password.
 - Audit label: name and URL, never the password.
+- Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync
 
@@ -414,4 +419,5 @@ Non-admin → `403 {"error":"forbidden"}`. `limit`: default 100, max 500 (clampe
 
 Events: `login.success`, `login.failure` (`user` = attempted email, never the password),
 `user.created`, `device.paired`, `device.removed`, `document.deleted` (web UI deletes only),
-`2fa.enabled`, `2fa.disabled`, `2fa.failure`. `detail` is capped at 500 chars.
+`2fa.enabled`, `2fa.disabled`, `2fa.failure`, `integration.created|updated|deleted`, `integration.sync`,
+`integration.sync.paused|resumed|conflict_dismissed`. `detail` is capped at 500 chars.

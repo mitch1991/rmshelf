@@ -54,17 +54,17 @@ fn bad(m: impl std::fmt::Display) -> Response {
     err_json(400, m)
 }
 
-/// Plain http only to this machine or a private network, unless the admin opts in: the app
-/// password would cross the internet in clear text.
+/// Plain http only to this machine or a private network (not link-local: that is where cloud
+/// metadata services live), by the literal host in the URL, never a resolved address, unless the admin opts in: the
+/// app password would cross the internet in clear text.
 fn local_host(u: &Url) -> bool {
     let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
-    let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local();
+    let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private();
     match h.parse::<IpAddr>() {
         Ok(IpAddr::V4(a)) => v4(a),
-        Ok(IpAddr::V6(a)) => a.to_ipv4_mapped().map_or(
-            a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
-            v4,
-        ),
+        Ok(IpAddr::V6(a)) => a
+            .to_ipv4_mapped()
+            .map_or(a.is_loopback() || a.is_unique_local(), v4),
         Err(_) => h == "localhost",
     }
 }
@@ -480,10 +480,9 @@ impl Provider for Nextcloud {
 #[test]
 fn clear_text_only_to_local_hosts() {
     let local = |u: &str| local_host(&Url::parse(&format!("http://{u}/")).unwrap());
-    let yes =
-        "localhost 127.0.0.1 10.0.0.2 169.254.1.1 [::1] [fd00::1] [fe80::1] [::ffff:192.168.1.2]";
+    let yes = "localhost 127.0.0.1 10.0.0.2 [::1] [fd00::1] [::ffff:192.168.1.2]";
     assert!(yes.split(' ').all(local), "{yes}");
-    let no = "cloud.example.com 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
+    let no = "cloud.example.com 169.254.169.254 [fe80::1] 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
     assert!(!no.split(' ').any(local), "{no}");
 }
 
