@@ -47,6 +47,18 @@ impl Fs {
         let id = self.nodes.get(path).map(|n| n.fileid);
         let n = self.node(data.map(<[u8]>::to_vec), id);
         self.nodes.insert(path.into(), n);
+        self.touch(path);
+    }
+    /// Like Nextcloud, a change gives every folder above it a new etag.
+    fn touch(&mut self, mut p: &str) {
+        while !p.is_empty() {
+            p = parent(p);
+            self.next += 1;
+            let e = format!("\"e{}\"", self.next);
+            if let Some(n) = self.nodes.get_mut(p) {
+                n.etag = e;
+            }
+        }
     }
 }
 
@@ -235,6 +247,7 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
         "PUT" => {
             let n = fs.node(Some(data), cur.as_ref().map(|c| c.fileid));
             fs.nodes.insert(p.into(), n.clone());
+            fs.touch(p);
             written(
                 &n,
                 cur.map_or(StatusCode::CREATED, |_| StatusCode::NO_CONTENT),
@@ -266,10 +279,13 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
             for (k, n) in moved {
                 fs.nodes.insert(format!("{to}{}", &k[p.len()..]), n);
             }
+            fs.touch(p);
+            fs.touch(&to);
             written(&fs.nodes[&to], StatusCode::CREATED)
         }
         "DELETE" => {
             let moved = take(fs, p);
+            fs.touch(p);
             fs.next += 1;
             // unique like Nextcloud's `.d{timestamp}`, also after a purge
             let name = format!("{}.d{}", p.rsplit('/').next().unwrap(), fs.next);

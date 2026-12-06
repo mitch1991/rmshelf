@@ -164,6 +164,36 @@ pub async fn new_doc(
     write_doc(st, uid, id, files).await
 }
 
+/// Doc `e` with a new parent (and name, when given) in its metadata; writes the new doc index.
+pub async fn retarget(
+    st: &St,
+    uid: &str,
+    e: &Entry,
+    name: Option<&str>,
+    parent: &str,
+) -> Result<Entry, Response> {
+    let mut files = parse(&blobs::read(st, uid, &e.hash).await?).map_err(e500)?;
+    let m = files
+        .iter_mut()
+        .find(|f| f.name.ends_with(".metadata"))
+        .ok_or_else(|| e500("document has no metadata"))?;
+    let mut meta: Value =
+        serde_json::from_slice(&blobs::read(st, uid, &m.hash).await?).map_err(e500)?;
+    if !meta.is_object() {
+        return Err(e500("metadata is not an object"));
+    }
+    if let Some(n) = name {
+        meta["visibleName"] = n.into();
+    }
+    meta["parent"] = parent.into();
+    meta["version"] = (meta["version"].as_i64().unwrap_or(0) + 1).into();
+    let bytes = serde_json::to_vec(&meta).map_err(e500)?;
+    *m = file_entry(st, uid, &m.name.clone(), bytes)
+        .await
+        .map_err(e500)?;
+    write_doc(st, uid, &e.name, files).await.map_err(e500)
+}
+
 pub async fn root_entries(st: &St, uid: &str) -> Result<(Vec<Entry>, i64), Response> {
     match st.db.root(uid).map_err(e500)? {
         Some((h, g)) => Ok((parse(&blobs::read(st, uid, &h).await?).map_err(e500)?, g)),
