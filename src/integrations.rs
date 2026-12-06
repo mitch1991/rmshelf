@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 mod localfs;
+mod ncsync_api;
 pub mod nextcloud;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
@@ -56,7 +57,7 @@ pub fn routes() -> Router<St> {
             )
             .route(&format!("{p}/{{int}}/files/{{id}}/metadata"), get(metadata));
     }
-    r
+    r.merge(ncsync_api::routes())
 }
 
 // ---------- paths ----------
