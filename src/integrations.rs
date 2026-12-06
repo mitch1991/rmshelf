@@ -154,7 +154,7 @@ pub fn safe_name(n: &str) -> String {
     }
 }
 
-fn max_upload_mb() -> u64 {
+pub fn max_upload_mb() -> u64 {
     std::env::var("INTEGRATIONS_MAX_UPLOAD_MB")
         .ok()
         .and_then(|v| v.trim().parse().ok())

@@ -1,25 +1,35 @@
 //! One sync run of one Nextcloud mapping: scan both sides, pair items with their `nc_sync` rows
-//! (Nextcloud by fileid, rmshelf by doc id) and `decide`. This part applies what needs no file
-//! transfer: first-run pairs, dropped and unheld rows, the debounce clock. Ops on either side are
-//! counted until their executors land (rmshelf side PR5b, Nextcloud side PR6).
+//! (Nextcloud by fileid, rmshelf by doc id), `decide`, and import new files and versions into
+//! rmshelf in batched `sync::commit`s (one SyncComplete each). Other ops are counted until their
+//! executors land (rmshelf moves and trash PR5c, Nextcloud side PR6).
+//!
+//! Restart safety: an import's row is `pending` with the new doc's id until after the commit; a
+//! leftover one adopts that doc, or redoes the import under the same id: never a duplicate.
 use crate::integrations::nextcloud::{Cfg, Mapping};
+use crate::integrations::{max_upload_mb, TmpFile};
 use crate::ncsync::*;
 use crate::sync::{self, DocInfo, Entry};
 use crate::util::*;
 use crate::webdav::Dav;
 use crate::{blobs, St};
-use rusqlite::params;
+use futures::StreamExt;
+use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use tokio::io::AsyncWriteExt;
 
 const MAX_DEPTH: usize = 16;
+const BATCH: usize = 200;
+const BIG: &str = "the file is larger than INTEGRATIONS_MAX_UPLOAD_MB";
+const DROP: &str = "DELETE FROM nc_sync WHERE id = ?1";
 
 #[derive(Default, Debug, PartialEq, serde::Serialize)]
 pub struct Report {
     pub paired: u32,
+    pub imported: u32,
     pub skipped: u32,
     pub waiting: u32,
-    /// Import, version, move and trash ops for rmshelf, and `pending` rows to reconcile.
+    /// Move and trash ops for rmshelf, left for their executor.
     pub to_rmshelf: u32,
     pub to_nextcloud: u32,
     pub failed: u32,
@@ -28,8 +38,11 @@ pub struct Report {
 /// An `nc_sync` row: the decision's view plus what only the run needs.
 #[derive(Clone, Default)]
 struct DbRow {
-    id: i64,
+    id: Option<i64>,
+    kind: Kind,
     fileid: Option<String>,
+    size: u64,
+    lineage: String,
     row: Row,
 }
 
@@ -38,7 +51,15 @@ struct DbRow {
 struct Rem {
     r: Remote,
     fileid: String,
+    modified: i64,
 }
+
+/// A doc to add in the next commit and its row, written once the commit went through.
+type Step = (Entry, DbRow);
+
+type Docs = HashMap<String, DocInfo>;
+/// Nextcloud folder path → its doc.
+type Dirs = HashMap<String, String>;
 
 /// A row (if any), the Nextcloud item and the doc id it is decided on.
 type Item<'a> = (Option<DbRow>, Option<&'a Rem>, Option<String>);
@@ -48,7 +69,10 @@ struct Run<'a> {
     uid: &'a str,
     int: &'a str,
     map: &'a Mapping,
+    run: String,
     rep: Report,
+    /// Imported docs waiting for the next commit, with their rows to write after it.
+    steps: Vec<Step>,
 }
 
 const STATUS: [(Status, &str); 6] = [
@@ -60,12 +84,32 @@ const STATUS: [(Status, &str); 6] = [
     (Status::Held, "held"),
 ];
 
+/// `nc_sync` columns `put` writes; the last two (and `origin`) on insert only.
+const COLS: &str = "kind, remote_fileid, remote_path, remote_etag, remote_size, doc_id, doc_hash,
+    doc_parent, doc_name, lineage, status, seen_hash, seen_at, last_synced, integration_id, mapping_id";
+
 fn base(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
+/// What the library calls a Nextcloud item: files lose `.pdf`/`.epub`.
+fn stem(r: &Remote) -> String {
+    let b = base(&r.path);
+    match r.kind {
+        Kind::Folder => b.into(),
+        Kind::File => b.rsplit_once('.').map_or(b, |(s, _)| s).into(),
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// Points `x` at `r` as it is now; a folder's etag waits for the end of a clean run (PR5c).
+fn remote_of(x: &mut DbRow, r: &Rem) {
+    (x.kind, x.fileid, x.size) = (r.r.kind, Some(r.fileid.clone()), r.r.size);
+    x.row.remote_path = Some(r.r.path.clone());
+    x.row.remote_etag = (r.r.kind == Kind::File).then(|| r.r.etag.clone());
 }
 
 /// SHA-256 over a doc's file lines without the metadata and UI-state files: a move or a page
@@ -85,7 +129,8 @@ fn content_hash(files: &[Entry]) -> String {
 }
 
 /// One run of mapping `map` of integration `int` (owned by `uid`). `Err` = nothing was synced
-/// (sign-in, listing or library failure); per-item failures are counted instead.
+/// (sign-in, listing or library failure); per-item failures are logged and counted instead.
+/// The outcome goes to `nc_sync_runs` either way.
 #[allow(dead_code)] // the scheduler (PR9) calls it; tests do now
 pub async fn run_once(
     st: &St,
@@ -100,10 +145,26 @@ pub async fn run_once(
         uid,
         int,
         map,
+        run: uuid(),
         rep,
+        steps: vec![],
     };
-    run.go(cfg).await?;
-    Ok(run.rep)
+    let r = run.go(cfg).await;
+    let e = r.as_ref().err();
+    e.inspect(|e| run.log("run", None, Some(e)));
+    let counts = serde_json::to_string(&run.rep).unwrap_or_else(|_| "{}".into());
+    let q = "INSERT INTO nc_sync_runs(integration_id, mapping_id, last_run, counts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(integration_id, mapping_id) DO UPDATE SET
+             last_run = excluded.last_run, counts = excluded.counts, last_error = excluded.last_error";
+    // bookkeeping only: the run's own result stands
+    if let Err(e) = st
+        .db
+        .c()
+        .execute(q, params![int, map.id, now_rfc3339(), counts, e])
+    {
+        tracing::warn!("nextcloud sync run status: {e}");
+    }
+    r.map(|_| run.rep)
 }
 
 impl Run<'_> {
@@ -111,7 +172,7 @@ impl Run<'_> {
         let dav = Dav::new(&cfg.url, &cfg.user_id, &cfg.app_password).map_err(err)?;
         let mut rows = self.rows().map_err(err)?;
         let rems = self.remote(&dav).await?;
-        let locs = self.local().await?;
+        let (locs, all) = self.local().await?;
         let now = now().as_secs() as i64;
         // the trash bin only matters for Nextcloud deletes, which the export executor checks
         let cx = Ctx {
@@ -149,31 +210,72 @@ impl Run<'_> {
         for id in locs.keys().filter(|id| !seen_l.contains(*id)) {
             items.push((None, None, Some(id.clone())));
         }
+        // parents first, so a folder is in the library before what goes into it
+        let depth = |i: &Item| {
+            let p = i.1.map(|r| r.r.path.clone());
+            p.or_else(|| i.0.as_ref()?.row.remote_path.clone())
+                .map_or(0, |p| p.matches('/').count())
+        };
+        items.sort_by_key(depth);
+        let mut dirs: Dirs = HashMap::from([(String::new(), self.map.rm_folder.clone())]);
         for (x, r, l) in items {
             let lo = l.as_ref().map(|d| &locs[d].0);
             let path = r.map(|r| r.r.path.as_str());
+            // a folder live on both sides (also one paired now; parents come first) takes in what
+            // is new below it, one trashed or moved out here nothing
+            if let (Some(r), Some(d)) = (r.filter(|r| r.r.kind == Kind::Folder), &l) {
+                dirs.insert(r.r.path.clone(), d.clone());
+            }
             match decide(x.as_ref().map(|x| &x.row), r.map(|r| &r.r), lo, &cx) {
                 Action::None => {}
                 Action::Wait => self.rep.waiting += 1,
                 Action::Skip => self.rep.skipped += 1,
                 Action::Pair => self.pair(r, lo, l),
-                Action::Drop => self.exec(x, path, "DELETE FROM nc_sync WHERE id = ?1"),
+                Action::Drop => self.exec(x, path, DROP),
                 Action::Unhold => {
                     self.exec(x, path, "UPDATE nc_sync SET status = 'ok' WHERE id = ?1")
                 }
-                Action::Reconcile => self.rep.to_rmshelf += 1,
-                Action::Apply { ops, .. } => {
-                    let to_rm = |o: &&Op| {
-                        matches!(
-                            o,
-                            Op::Import | Op::ImportVersion | Op::MoveLocal | Op::TrashLocal
-                        )
-                    };
-                    let n = ops.iter().filter(to_rm).count() as u32;
-                    self.rep.to_rmshelf += n;
-                    self.rep.to_nextcloud += ops.len() as u32 - n;
+                Action::Reconcile => {
+                    let Some(mut x) = x else { continue };
+                    let id = x.row.doc_id.clone().unwrap_or_default();
+                    match (all.get(&id), r) {
+                        // the commit went through: adopt the doc as it is now
+                        (Some(d), _) => {
+                            let h = lo.map(|l| l.hash.clone());
+                            (x.row.status, x.row.doc_hash, x.row.seen_hash) =
+                                (Status::Ok, h.clone(), h);
+                            (x.row.doc_parent, x.row.doc_name) =
+                                (Some(d.parent.clone()), Some(d.name.clone()));
+                            self.done(&x);
+                        }
+                        (None, Some(r)) => self.import(&dav, x, r, false).await,
+                        (None, None) => self.exec(Some(x), None, DROP),
+                    }
+                }
+                Action::Apply { ops, conflict } => {
+                    let mut cur = x.unwrap_or_default();
+                    for op in ops {
+                        match (op, r) {
+                            (Op::Import | Op::ImportVersion, Some(r)) => {
+                                if let Some(new) = self.intend(&mut cur, &mut dirs, op, r) {
+                                    self.import(&dav, new, r, conflict).await;
+                                }
+                            }
+                            (
+                                Op::Import | Op::ImportVersion | Op::MoveLocal | Op::TrashLocal,
+                                _,
+                            ) => self.rep.to_rmshelf += 1,
+                            _ => self.rep.to_nextcloud += 1,
+                        }
+                    }
                 }
             }
+            if self.steps.len() >= BATCH {
+                self.commit().await;
+            }
+        }
+        if !self.steps.is_empty() {
+            self.commit().await;
         }
         Ok(())
     }
@@ -182,14 +284,17 @@ impl Run<'_> {
         let c = self.st.db.c();
         let mut s = c.prepare(
             "SELECT id, remote_fileid, remote_path, remote_etag, doc_id, doc_hash, doc_parent,
-             doc_name, status, seen_hash, seen_at
+             doc_name, status, seen_hash, seen_at, kind, remote_size, lineage
              FROM nc_sync WHERE integration_id = ?1 AND mapping_id = ?2",
         )?;
         let q = s.query_map([self.int, &self.map.id], |x| {
             let status: String = x.get(8)?;
             Ok(DbRow {
                 id: x.get(0)?,
+                kind: [Kind::File, Kind::Folder][(x.get::<_, String>(11)? == "folder") as usize],
                 fileid: x.get(1)?,
+                size: x.get::<_, Option<i64>>(12)?.unwrap_or(0) as u64,
+                lineage: x.get(13)?,
                 row: Row {
                     remote_path: x.get(2)?,
                     remote_etag: x.get(3)?,
@@ -207,6 +312,28 @@ impl Run<'_> {
             })
         })?;
         q.collect()
+    }
+
+    /// Upserts `x` by id (inserts it when it has none); unlike REPLACE, an update keeps `origin`.
+    fn put(&self, c: &Connection, x: &DbRow) -> rusqlite::Result<i64> {
+        let r = &x.row;
+        let cols: Vec<&str> = COLS.split(',').map(str::trim).collect();
+        let ph: Vec<String> = (2..=cols.len() + 1).map(|i| format!("?{i}")).collect();
+        let set: Vec<String> = cols[..cols.len() - 2]
+            .iter()
+            .map(|c| format!("{c} = excluded.{c}"))
+            .collect();
+        let status = STATUS.iter().find(|s| s.0 == r.status);
+        let status = status.map_or("ok", |s| s.1);
+        let kind = ["file", "folder"][(x.kind == Kind::Folder) as usize];
+        c.execute(
+            &format!("INSERT INTO nc_sync(id, {COLS}, origin) VALUES (?1, {}, 'nextcloud') ON CONFLICT(id) DO UPDATE SET {}",
+                     ph.join(", "), set.join(", ")),
+            params![x.id, kind, x.fileid, r.remote_path, r.remote_etag, x.size as i64, r.doc_id,
+                    r.doc_hash, r.doc_parent, r.doc_name, x.lineage, status, r.seen_hash,
+                    r.seen_at, now_rfc3339(), self.int, self.map.id],
+        )?;
+        Ok(x.id.unwrap_or_else(|| c.last_insert_rowid()))
     }
 
     /// Records an item found on both sides on a first run; nothing is copied.
@@ -237,10 +364,173 @@ impl Run<'_> {
         }
     }
 
-    /// Per-item failures go to the run log with the executor (PR5b); here they are only counted.
+    fn log(&self, action: &str, path: Option<&str>, e: Option<&str>) {
+        let res = ["ok", "error"][e.is_some() as usize];
+        let r = self.st.db.c().execute(
+            "INSERT INTO nc_sync_log(integration_id, mapping_id, run_id, at, action, path, result, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![self.int, self.map.id, self.run, now_rfc3339(), action, path, res, e],
+        );
+        if let Err(e) = r {
+            tracing::warn!("nextcloud sync log: {e}");
+        }
+    }
+
     fn fail(&mut self, action: &str, path: Option<&str>, e: &str) {
         self.rep.failed += 1;
-        tracing::warn!("nextcloud sync {action} {path:?}: {e}");
+        self.log(action, path, Some(e));
+    }
+
+    /// The intent to import `r`, before anything is stored: a `pending` row with the new doc's id,
+    /// name and parent; for a new version in one transaction with `cur` superseded.
+    fn intend(&mut self, cur: &mut DbRow, dirs: &mut Dirs, op: Op, r: &Rem) -> Option<DbRow> {
+        let path = Some(r.r.path.as_str());
+        let dir = r.r.path.rsplit_once('/').map_or("", |d| d.0);
+        let Some(parent) = dirs.get(dir).cloned() else {
+            self.fail("import", path, "its folder is not synced");
+            return None;
+        };
+        let (mut new, mut name, mut sup) = (cur.clone(), stem(&r.r), cur.clone());
+        let lin = lineage(base(&r.r.path));
+        let old = (op == Op::ImportVersion).then(|| {
+            // the old doc stays as it is and keeps tracking rmshelf only
+            sup.row.status = Status::Superseded;
+            (sup.fileid, sup.row.remote_path, sup.row.remote_etag) = (None, None, None);
+            new = DbRow::default();
+            name = version_name(&lin, Side::Nextcloud, r.modified);
+            &sup
+        });
+        new.lineage = lin;
+        new.row = Row {
+            doc_id: Some(uuid()),
+            doc_parent: Some(parent),
+            doc_name: Some(name),
+            status: Status::Pending,
+            ..Default::default()
+        };
+        remote_of(&mut new, r);
+        let mut c = self.st.db.c();
+        let res = c.transaction().and_then(|tx| {
+            old.map(|o| self.put(&tx, o)).transpose()?;
+            new.id = Some(self.put(&tx, &new)?);
+            tx.commit()
+        });
+        drop(c);
+        if let Err(e) = res {
+            self.fail("import", path, &e.to_string());
+            return None;
+        }
+        *cur = sup;
+        if r.r.kind == Kind::Folder {
+            dirs.extend(new.row.doc_id.clone().map(|d| (r.r.path.clone(), d)));
+        }
+        Some(new)
+    }
+
+    /// Stores the doc of `pending` row `fin` and queues its commit; a failure leaves the row
+    /// pending for the next run.
+    async fn import(&mut self, dav: &Dav, mut fin: DbRow, r: &Rem, conflict: bool) {
+        match self.fetch(dav, r, &fin.row).await {
+            Ok((add, hash)) => {
+                remote_of(&mut fin, r);
+                fin.row.status = [Status::Ok, Status::Conflict][conflict as usize];
+                (fin.row.doc_hash, fin.row.seen_hash) = (Some(hash.clone()), Some(hash));
+                fin.row.seen_at = now().as_secs() as i64;
+                self.steps.push((add, fin));
+            }
+            Err(e) => self.fail("import", Some(&r.r.path), &e),
+        }
+    }
+
+    /// Finalizes the row of an import that is in the library.
+    fn done(&mut self, x: &DbRow) {
+        let (res, path) = (self.put(&self.st.db.c(), x), x.row.remote_path.as_deref());
+        match res {
+            Ok(_) => self.rep.imported += 1,
+            Err(e) => return self.fail("import", path, &e.to_string()),
+        }
+        self.log("import", path, None);
+    }
+
+    /// GET → temp file → blob store → the doc (or folder) of row `x`, and its content hash.
+    async fn fetch(&self, dav: &Dav, rem: &Rem, x: &Row) -> Result<(Entry, String), String> {
+        let (st, uid) = (self.st, self.uid);
+        let [id, name, parent] = [&x.doc_id, &x.doc_name, &x.doc_parent].map(|v| v.as_deref());
+        let [id, name, parent] = [id, name, parent].map(|v| v.unwrap_or_default());
+        if rem.r.kind == Kind::Folder {
+            let meta = sync::metadata(name, "CollectionType", parent);
+            let e = sync::file_entry(st, uid, &format!("{id}.metadata"), meta).await;
+            let doc = sync::write_doc(st, uid, id, vec![e.map_err(err)?]).await;
+            return Ok((doc.map_err(err)?, String::new()));
+        }
+        let cap = max_upload_mb().saturating_mul(1 << 20);
+        let full = format!("{}/{}", self.map.remote_path, rem.r.path);
+        let (len, mut body) = dav.get(&full).await.map_err(err)?;
+        if len.unwrap_or(rem.r.size) > cap {
+            return Err(BIG.into());
+        }
+        let tmp = TmpFile(blobs::tmp(st).map_err(err)?);
+        let mut f = tokio::fs::File::create(&tmp.0).await.map_err(err)?;
+        let (mut h, mut n) = (Sha256::new(), 0u64);
+        while let Some(c) = body.next().await {
+            let c = c.map_err(err)?;
+            n += c.len() as u64;
+            if n > cap {
+                return Err(BIG.into());
+            }
+            h.update(&c);
+            f.write_all(&c).await.map_err(err)?;
+        }
+        // it becomes the stored blob
+        f.sync_all().await.map_err(err)?;
+        let hash = hex::encode(h.finalize());
+        let put = blobs::put_file(st, uid, &hash, &tmp.0, n).await;
+        put.map_err(err)?;
+        let ext = base(&rem.r.path).rsplit_once('.').map_or("", |x| x.1);
+        let ext = ext.to_ascii_lowercase();
+        let payload = Entry {
+            hash,
+            typ: "0".into(),
+            name: format!("{id}.{ext}"),
+            subfiles: 0,
+            size: n,
+        };
+        let ch = content_hash(std::slice::from_ref(&payload));
+        let doc = sync::new_doc(st, uid, id, name, &ext, payload, parent).await;
+        Ok((doc.map_err(err)?, ch))
+    }
+
+    /// Adds the waiting docs in one root commit, then finalizes their rows. Each CAS attempt checks
+    /// again: a doc already there is done (redo), one whose parent is gone stays pending.
+    async fn commit(&mut self) {
+        let steps = std::mem::take(&mut self.steps);
+        let mut ok = vec![];
+        let r = sync::commit(self.st, self.uid, &self.run, |mut es| {
+            ok.clear();
+            let mut names: HashSet<String> = es.iter().map(|e| e.name.clone()).collect();
+            names.insert(String::new());
+            for s in &steps {
+                let done = names.contains(&s.0.name);
+                let fits = !done && names.contains(s.1.row.doc_parent.as_deref().unwrap_or(""));
+                if fits {
+                    names.insert(s.0.name.clone());
+                    es.push(s.0.clone());
+                }
+                ok.push(done || fits);
+            }
+            std::future::ready(Ok(es))
+        })
+        .await;
+        for (s, ok) in steps.iter().zip(ok.iter().chain(std::iter::repeat(&false))) {
+            let path = s.1.row.remote_path.as_deref();
+            if r.is_err() {
+                self.fail("import", path, "the library could not be saved");
+            } else if !ok {
+                self.fail("import", path, "its folder is no longer in the library");
+            } else {
+                self.done(&s.1);
+            }
+        }
     }
 
     /// The mapped folder, listed level by level. A listing error or a tree deeper than
@@ -272,19 +562,25 @@ impl Run<'_> {
                         etag,
                         size: e.size,
                     };
-                    out.push(Rem { r, fileid });
+                    // only names a new version; a missing date names it after the run
+                    let modified = e.modified.unwrap_or_else(|| now().as_secs() as i64);
+                    out.push(Rem {
+                        r,
+                        fileid,
+                        modified,
+                    });
                 }
             }
         }
         Ok(out)
     }
 
-    /// Live docs below the mapped folder by id, with their path there (`.pdf`/`.epub` on files).
-    /// A doc in the trash or moved out counts as gone.
-    async fn local(&self) -> Result<HashMap<String, (Local, String)>, String> {
+    /// Live docs below the mapped folder by id, with their path there (`.pdf`/`.epub` on files),
+    /// and every doc in the library. A doc in the trash or moved out counts as gone.
+    async fn local(&self) -> Result<(HashMap<String, (Local, String)>, Docs), String> {
         let (st, uid, top) = (self.st, self.uid, self.map.rm_folder.as_str());
         let lib = |_| "could not read the library".to_string();
-        let all: HashMap<String, DocInfo> = sync::docs(st, uid)
+        let all: Docs = sync::docs(st, uid)
             .await
             .map_err(lib)?
             .into_iter()
@@ -336,6 +632,6 @@ impl Run<'_> {
             };
             out.insert(d.id.clone(), (l, rel));
         }
-        Ok(out)
+        Ok((out, all))
     }
 }
