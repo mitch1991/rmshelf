@@ -18,6 +18,9 @@ mod ncsync;
 mod ncsync_run;
 #[cfg(test)]
 mod ncsync_run_tests;
+mod ncsync_sched;
+#[cfg(test)]
+mod ncsync_sched_tests;
 #[cfg(test)]
 mod ncsync_tests;
 mod notebook;
@@ -147,6 +150,8 @@ async fn serve(args: Vec<String>) {
         .layer(DefaultBodyLimit::disable())
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(st.clone());
+
+    ncsync_sched::spawn(st.clone());
 
     // Fill the doc cache now so the first page load after a restart is not the slow one.
     tokio::spawn(async move {
