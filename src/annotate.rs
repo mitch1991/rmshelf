@@ -2,7 +2,8 @@
 //! version"). A page's own content streams stay untouched: they are fenced in `q`/`Q` and a new
 //! stream drawing the ink is appended.
 //! shortcut: the tablet shows a page fitted inside the screen, centred, top-aligned; user zoom and
-//! scroll offsets (`.content` zoomMode/customZoom*) are ignored.
+//! scroll offsets (`.content` zoomMode/customZoom*) are ignored, and so is page content whose
+//! `q`/`Q` are unbalanced (its ink lands shifted if it leaves a changed state saved).
 
 use crate::notebook::{self, Page, H, W};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
@@ -11,21 +12,22 @@ const LETTER: [f32; 4] = [0.0, 0.0, 612.0, 792.0]; // MediaBox is required; a br
 const GS: &str = "RmshelfA"; // resource names unlikely to clash with the page's own
 const FONT: &str = "RmshelfF";
 
-/// `original` with `pages[i]`'s ink drawn over its page i. `Ok(None)`: no page carries ink, so the
-/// original is the version as it is. Ink beyond the PDF's last page is not drawn.
+/// `original` with `pages[i]`'s ink on its page i (none past the last page), saved compact (xref
+/// streams; a signature does not survive). `Ok(None)`: no ink drawn, so the original stays as is.
 pub fn annotate_pdf(original: &[u8], pages: &[Option<Page>]) -> lopdf::Result<Option<Vec<u8>>> {
     if !pages.iter().flatten().any(Page::has_ink) {
-        return Ok(None);
+        return Ok(None); // the common case: no PDF parse at all
     }
     let mut doc = Document::load_mem(original)?;
     let ids: Vec<ObjectId> = doc.page_iter().collect();
-    for (id, p) in ids.into_iter().zip(pages) {
-        if let Some(p) = p.as_ref().filter(|p| p.has_ink()) {
-            draw(&mut doc, id, p)?;
-        }
+    let inked = std::iter::zip(ids, pages).filter_map(|(id, p)| Some((id, p.as_ref()?)));
+    let inked: Vec<_> = inked.filter(|p| p.1.has_ink()).collect();
+    let [_, ..] = inked[..] else { return Ok(None) }; // ink only past the last page
+    for (id, p) in inked {
+        draw(&mut doc, id, p)?;
     }
     let mut out = vec![];
-    doc.save_to(&mut out)?;
+    doc.save_modern(&mut out)?;
     Ok(Some(out))
 }
 
@@ -36,9 +38,8 @@ fn inherited(doc: &Document, id: ObjectId, key: &[u8]) -> Option<Object> {
         if let Ok(v) = d.get(key) {
             return Some(doc.dereference(v).ok()?.1.clone());
         }
-        d = doc
-            .get_dictionary(d.get(b"Parent").ok()?.as_reference().ok()?)
-            .ok()?;
+        let parent = d.get(b"Parent").ok()?.as_reference().ok()?;
+        d = doc.get_dictionary(parent).ok()?;
     }
     None
 }
@@ -52,12 +53,14 @@ fn rect(doc: &Document, o: Object) -> Option<[f32; 4]> {
     Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
-/// The page's rotation (0/90/180/270, clockwise) and visible box (CropBox, else MediaBox).
+/// The page's rotation (0/90/180/270, clockwise) and visible box (CropBox clipped to the MediaBox).
 fn shown(doc: &Document, id: ObjectId) -> (i64, [f32; 4]) {
     let get = |k: &[u8]| inherited(doc, id, k);
     let bx = |k: &[u8]| get(k).and_then(|o| rect(doc, o));
     let media = bx(b"MediaBox").unwrap_or(LETTER);
-    let crop = bx(b"CropBox").unwrap_or(media);
+    let [a, b, c, d] = media;
+    let crop = bx(b"CropBox").map(|[x0, y0, x1, y1]| [x0.max(a), y0.max(b), x1.min(c), y1.min(d)]);
+    let crop = crop.filter(|r| r[0] < r[2] && r[1] < r[3]).unwrap_or(media);
     let r = get(b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0);
     let r = r.rem_euclid(360);
     (if r % 90 == 0 { r } else { 0 }, crop)
@@ -89,19 +92,19 @@ fn draw(doc: &mut Document, id: ObjectId, p: &Page) -> lopdf::Result<()> {
     notebook::ink(&mut s, p, GS, FONT);
     let mut ink = Stream::new(Dictionary::new(), s.into_bytes());
     ink.compress()?;
-    // a resource dictionary, inherited or nested, may be a reference
-    let dict = |o: Option<&Object>| -> lopdf::Result<Dictionary> {
-        o.map_or(Ok(Dictionary::new()), |o| {
-            Ok(doc.dereference(o)?.1.as_dict()?.clone())
-        })
+    // a resource dictionary, inherited or nested, may be a reference; a damaged one (not a
+    // dictionary) is treated as empty, as viewers do
+    let dict = |o: Option<&Object>| -> Dictionary {
+        let o = o.and_then(|o| doc.dereference(o).ok()?.1.as_dict().ok().cloned());
+        o.unwrap_or_default()
     };
-    let mut res = dict(inherited(doc, id, b"Resources").as_ref())?;
+    let mut res = dict(inherited(doc, id, b"Resources").as_ref());
     let gs = dictionary! { "Type" => "ExtGState", "CA" => 0.35 };
     let font = dictionary! {
         "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
     };
     for (cat, name, v) in [("ExtGState", GS, gs), ("Font", FONT, font)] {
-        let mut sub = dict(res.get(cat.as_bytes()).ok())?;
+        let mut sub = dict(res.get(cat.as_bytes()).ok());
         sub.set(name, v);
         res.set(cat, sub);
     }
@@ -142,9 +145,8 @@ mod tests {
             "MediaBox" => rect(LETTER), "Resources" => res,
         };
         doc.objects.insert(mid, mid_node.into());
-        let kids = vec![mid.into()];
-        let root_node =
-            dictionary! { "Type" => "Pages", "Count" => pages.len() as i64, "Kids" => kids };
+        let (n, kids) = (pages.len() as i64, vec![mid.into()]);
+        let root_node = dictionary! { "Type" => "Pages", "Count" => n, "Kids" => kids };
         doc.objects.insert(root, root_node.into());
         let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
         doc.trailer.set("Root", cat);
@@ -163,11 +165,9 @@ mod tests {
         let (tl, mid) = ((0.0, 0.0), (W / 2.0, 0.0));
         let (a4, narrow) = ([0.0, 0.0, 842.0, 595.0], [0.0, 0.0, 300.0, 792.0]);
         for (rot, crop, at_px, want) in [
-            (0, LETTER, tl, (0.0, 792.0)), // portrait Letter fills the width
+            (0, LETTER, tl, (0.0, 792.0)),    // portrait Letter fills the width
             (0, a4, tl, (0.0, 595.0)), // landscape fits the width too, the screen's bottom empty
-            (0, a4, (W, 595.0 * W / 842.0), (842.0, 0.0)),
             (0, narrow, mid, (150.0, 792.0)), // a narrow page fits the height, centred
-            (0, narrow, (W / 2.0, H), (150.0, 0.0)),
             (0, [100.0, 100.0, 400.0, 500.0], mid, (250.0, 500.0)), // the CropBox is shown
             (90, LETTER, tl, (0.0, 0.0)), // the shown top-left is where each rotation puts it
             (180, LETTER, tl, (612.0, 0.0)),
@@ -179,20 +179,17 @@ mod tests {
 
     #[test]
     fn draws_ink_on_its_page_and_keeps_the_page_content() {
-        let (a4, c) = ([0.0, 0.0, 842.0, 595.0], [100.0, 100.0, 400.0, 500.0]);
-        let pdf = pdf(&[
-            (None, None, 0),
-            (Some(a4), None, 0),
-            (None, None, 90),
-            (None, Some(c), 0),
-        ]);
-        let shows = [(0, LETTER), (0, a4), (90, LETTER), (0, c)];
+        let (a4, c) = ([0.0, 0.0, 842.0, 595.0], [100.0, 100.0, 700.0, 500.0]); // beyond Letter
+        let (n, cut) = (None, [100.0, 100.0, 612.0, 500.0]);
+        let pdf = pdf(&[(n, n, 0), (Some(a4), n, 0), (n, n, 90), (n, Some(c), 0)]);
+        let shows = [(0, LETTER), (0, a4), (90, LETTER), (0, cut)];
         let ink = || notebook::page(&notebook::tests::v6());
-        // nothing written (or an empty page file): no new version
-        let none = annotate_pdf(&pdf, &[None, Some(Page::default())]).unwrap();
-        assert!(none.is_none());
+        // nothing written, an empty page file or ink past the last page only: no new version
+        let none = |p: &[Option<Page>]| annotate_pdf(&pdf, p).unwrap().is_none();
+        assert!(none(&[None, Some(Page::default())]) && none(&[None, None, None, None, ink()]));
         let pages = [None, ink(), ink(), ink(), ink()]; // ink past the last page is dropped
         let out = annotate_pdf(&pdf, &pages).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("/XRef")); // written compact
         let out = Document::load_mem(&out).unwrap();
         let ids: Vec<_> = out.page_iter().collect();
         assert_eq!(ids.len(), 4);

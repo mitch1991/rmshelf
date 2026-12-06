@@ -24,9 +24,10 @@ pub struct Page {
 }
 
 impl Page {
-    #[allow(dead_code)] // used by `annotate` (PR7b wires it up)
+    /// Whether `ink` draws anything: eraser areas and blank text do not count.
     pub fn has_ink(&self) -> bool {
-        !self.strokes.is_empty() || self.text.is_some()
+        self.strokes.iter().any(|s| s.tool != 8)
+            || self.text.as_ref().is_some_and(|t| !t.s.trim().is_empty())
     }
 }
 
@@ -640,6 +641,9 @@ pub mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!((s[0].tool, s[0].width, s[0].pts[0]), (17, 2.0, (0.0, 50.0)));
         assert!(page(b"reMarkable .lines file, version=5          ").is_none());
+        let mut e = page(&v6()).unwrap();
+        e.strokes[0].tool = 8; // an eraser area alone draws nothing
+        assert!(p.has_ink() && !e.has_ink());
         let p = pdf(&[(Some(p), "P Grid medium".into()), (None, "Blank".into())]);
         let t = String::from_utf8_lossy(&p);
         assert!(t.starts_with("%PDF-1.4") && t.ends_with("%%EOF\n"));
