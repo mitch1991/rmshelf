@@ -478,16 +478,31 @@ async fn download(
     {
         return ok(read(f).await?);
     }
-    // Notebook: render each page. The PDF is cached by the document's index hash (it changes on
-    // every edit) and the renderer version, because a 100-page notebook is 100+ blob reads from S3.
-    let suffix = format!(".v{}.pdf", notebook::RENDER_VERSION);
-    let dir = st.cfg.datadir.join("export-cache");
-    let cache = dir.join(format!("{}{suffix}", e.hash));
     // `?pages=N`: only the first N pages, never cached, so the viewer paints before the full PDF is ready.
     let first: Option<usize> = q.get("pages").and_then(|v| v.parse().ok());
+    ok(notebook_pdf(&st, &w.uid, &id, &e.hash, &files, first)
+        .await?
+        .into())
+}
+
+/// Notebook `id` (index blob `hash`) rendered page by page, also for the Nextcloud export. The PDF
+/// is cached by the index hash (it changes on every edit) and the renderer version, because a
+/// 100-page notebook is 100+ blob reads from S3. `first`: only the first N pages, never cached.
+pub async fn notebook_pdf(
+    st: &St,
+    uid: &str,
+    id: &str,
+    hash: &str,
+    files: &[Entry],
+    first: Option<usize>,
+) -> Result<Vec<u8>, Response> {
+    let read = async |f: &Entry| blobs::read(st, uid, &f.hash).await;
+    let suffix = format!(".v{}.pdf", notebook::RENDER_VERSION);
+    let dir = st.cfg.datadir.join("export-cache");
+    let cache = dir.join(format!("{hash}{suffix}"));
     if first.is_none() {
         if let Ok(b) = tokio::fs::read(&cache).await {
-            return ok(b.into());
+            return Ok(b);
         }
     }
     let content = files.iter().find(|f| f.name.ends_with(".content"));
@@ -511,7 +526,7 @@ async fn download(
             )
         })
         .collect();
-    let (stref, uid) = (&st, &w.uid);
+    let stref = st;
     let pages = futures::stream::iter(wanted)
         .map(|(h, tpl)| async move {
             match h {
@@ -528,7 +543,7 @@ async fn download(
         .collect::<Result<Vec<_>, _>>()?;
     let pdf = notebook::pdf(&pages);
     if first.is_some() {
-        return ok(pdf.into());
+        return Ok(pdf);
     }
     if tokio::fs::create_dir_all(&dir).await.is_ok() {
         // First write since start: drop PDFs from other renderer versions.
@@ -544,7 +559,7 @@ async fn download(
         }
         let _ = tokio::fs::write(&cache, &pdf).await;
     }
-    ok(pdf.into())
+    Ok(pdf)
 }
 
 async fn remove(
