@@ -24,11 +24,15 @@ pub struct Node {
     pub fileid: u64,
 }
 
+pub type Hook = (&'static str, fn(&mut Fs));
+
 #[derive(Default)]
 pub struct Fs {
     pub nodes: BTreeMap<String, Node>,
     /// `None` = trash bin app disabled; entries are (trash name, original path, node)
     pub trash: Option<Vec<(String, String, Node)>>,
+    /// Runs once, before the next request with this method: another client's edit in between.
+    pub before: Option<Hook>,
     next: u64,
 }
 
@@ -165,6 +169,10 @@ async fn handle(fs: Arc<Mutex<Fs>>, r: Request<Body>) -> Response {
     }
     let data = to_bytes(body, usize::MAX).await.unwrap().to_vec();
     let mut fs = fs.lock().unwrap();
+    if let Some((_, f)) = fs.before.filter(|b| b.0 == parts.method.as_str()) {
+        fs.before = None;
+        f(&mut fs);
+    }
     match rel(&path, TRASH) {
         Some(p) => trash(&mut fs, &parts.method, h, &p),
         None => match rel(&path, FILES) {
