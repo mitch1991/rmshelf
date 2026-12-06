@@ -5,6 +5,7 @@ import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
 import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTrash2, LuWebhook} from "react-icons/lu";
 import IntegrationModal from "./IntegrationModal";
+import SyncPanel from "./SyncPanel";
 import apiService from "../../services/api.service";
 import { toast } from "react-toastify";
 import s from "./settings.module.scss";
@@ -157,6 +158,7 @@ const Integrations = () => {
                     <LuTrash2 size={18} />
                   </button>
                 </div>
+                {i.Provider === "nextcloud" && <SyncPanel id={i.ID} />}
               </li>
             );
           })}

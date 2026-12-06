@@ -239,6 +239,13 @@ class ApiServices {
       body: JSON.stringify(integration),
     }).then(jsonOrThrow);
   }
+  // action: "now" | "pause" | "resume"
+  syncaction(id, action) {
+    return fetch(`${constants.ROOT_URL}/integrations/${id}/sync/${action}`, { method: "POST", headers: this.header() }).then(jsonOrThrow);
+  }
+  dismissconflict(id, rowid) {
+    return fetch(`${constants.ROOT_URL}/integrations/${id}/sync/conflicts/${rowid}/dismiss`, { method: "POST", headers: this.header() }).then(integrationError);
+  }
   deleteintegration(integrationid) {
     return fetch(`${constants.ROOT_URL}/integrations/${integrationid}`, {
       method: "DELETE",
