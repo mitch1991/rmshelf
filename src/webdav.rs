@@ -18,6 +18,8 @@ pub struct Dav {
     http: reqwest::Client,
     /// `{server}/remote.php/dav/files/{user}/`
     files: Url,
+    /// `{server}/remote.php/dav/`
+    dav: Url,
     /// `{server}/remote.php/dav/trashbin/{user}/trash/`
     trash: Url,
     user: String,
@@ -131,7 +133,14 @@ impl Dav {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| other(&e.to_string(), pass))?;
+        let mut dav = base.clone();
+        let segs = ["remote.php", "dav", ""];
+        dav.path_segments_mut()
+            .map_err(|_| bad())?
+            .pop_if_empty()
+            .extend(segs);
         Ok(Dav {
+            dav,
             files: root("files", &[])?,
             trash: root("trashbin", &["trash"])?,
             http,
@@ -243,6 +252,16 @@ impl Dav {
             Some(e) if e.path == want.join("/") => Ok(v),
             _ => Err(bad_answer(&"wrong resource")),
         }
+    }
+
+    /// The user ID behind the login name (they differ for e-mail or LDAP logins); the files and
+    /// trash URLs need the ID, so a `Dav` for real work is built with what this returns.
+    pub async fn user_id(&self) -> Res<String> {
+        const Q: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
+        let hs = [("Depth", "0"), ("Content-Type", "application/xml")];
+        let r = self.send("PROPFIND", self.dav.clone(), &hs, Some(Q.into()));
+        let xml = r.await?.text().await.map_err(|e| self.transport(e))?;
+        principal(&xml).ok_or_else(|| bad_answer(&"no current-user-principal"))
     }
 
     /// `path` itself (first) and, with `depth` 1, its children.
@@ -357,6 +376,26 @@ fn other(msg: &str, pass: &str) -> DavError {
 
 fn bad_answer(e: &dyn std::fmt::Display) -> DavError {
     DavError::Other(format!("bad PROPFIND answer: {e}"))
+}
+
+/// `.../principals/users/{id}/` inside `d:current-user-principal` → `id`.
+fn principal(xml: &str) -> Option<String> {
+    let mut rd = quick_xml::Reader::from_str(xml);
+    let (mut inside, mut href) = (false, String::new());
+    loop {
+        match rd.read_event().ok()? {
+            Event::Start(e) if e.local_name().as_ref() == b"current-user-principal" => {
+                inside = true
+            }
+            Event::Text(t) if inside => href.push_str(&t.decode().ok()?),
+            Event::End(e) if e.local_name().as_ref() == b"current-user-principal" => break,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+    let (_, id) = href.trim().split_once("principals/users/")?;
+    let id = decode(id.trim_end_matches('/')).ok()?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
 }
 
 /// Strict: two names must never decode to the same path.

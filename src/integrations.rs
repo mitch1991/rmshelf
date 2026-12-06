@@ -1,7 +1,8 @@
 //! Integrations: web CRUD (docs/UI_API.md "Integrations") and the tablet browse/download/upload
 //! endpoints (docs/PROTOCOL.md 10.1). Table `integrations` lives in db.rs SCHEMA. File access goes
 //! through `Provider`; the tablet JSON shapes are built here so every provider answers alike.
-//! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`).
+//! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`);
+//! provider `nextcloud` (integrations/nextcloud.rs) reaches the mapped folders of a Nextcloud account.
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
 use crate::{audit, St};
@@ -25,11 +26,13 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 mod localfs;
+mod nextcloud;
 use localfs::LocalFs;
 
 type R<T = Response> = Result<T, Response>;
 
 const LOCALFS: &str = "localfs";
+const NEXTCLOUD: &str = "nextcloud";
 const ROOT_ID: &str = "root";
 const MAX_DEPTH: u32 = 5;
 const BAD_PATH: &str = "Pick a folder inside the root. Do not use .. or start with /.";
@@ -228,26 +231,38 @@ struct Integ {
     provider: String,
     path: String,
     created: String,
+    cfg: Value,
 }
 
 impl Integ {
     fn ui(&self) -> Value {
-        json!({"ID": self.id, "Name": self.name, "Provider": self.provider, "Path": self.path})
+        let mut v =
+            json!({"ID": self.id, "Name": self.name, "Provider": self.provider, "Path": self.path});
+        if self.provider == NEXTCLOUD {
+            let c = serde_json::from_value(self.cfg.clone()).unwrap_or_default();
+            v["Nextcloud"] = nextcloud::ui(&c);
+        }
+        v
+    }
+    /// Audit detail: secret-free.
+    fn label(&self) -> String {
+        match self.cfg["url"].as_str() {
+            Some(u) if self.provider == NEXTCLOUD => format!("{:?} nextcloud {u:?}", self.name),
+            _ => format!("{:?} path {:?}", self.name, self.path),
+        }
     }
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Integ> {
-    let cfg: String = r.get(2)?;
-    let path = serde_json::from_str::<Value>(&cfg).unwrap_or_default()["path"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
+    let cfg: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+    let path = cfg["path"].as_str().unwrap_or("").to_string();
     Ok(Integ {
         id: r.get(0)?,
         name: r.get(1)?,
         provider: r.get(4)?,
         path,
         created: r.get(3)?,
+        cfg,
     })
 }
 
@@ -285,10 +300,18 @@ struct Input {
     path: Option<String>,
 }
 
-/// Checks shared by create and update: provider, admin, name, path (created when missing).
-fn validate(st: &St, w: &WebUser, b: &[u8]) -> Result<(String, String), Response> {
-    let i: Input = serde_json::from_slice(b).map_err(|e| err_json(400, e))?;
-    if i.provider.as_deref().unwrap_or(LOCALFS) != LOCALFS {
+/// Checks shared by create and update: provider, admin, name, then the provider's config (localfs:
+/// path, created when missing). `old` is the stored integration on update.
+async fn validate(
+    st: &St,
+    w: &WebUser,
+    b: &[u8],
+    old: Option<&Integ>,
+) -> Result<(String, String, Value), Response> {
+    let v: Value = serde_json::from_slice(b).map_err(|e| err_json(400, e))?;
+    let i = Input::deserialize(&v).map_err(|e| err_json(400, e))?;
+    let provider = i.provider.unwrap_or_else(|| LOCALFS.into());
+    if provider != LOCALFS && provider != NEXTCLOUD {
         return Err(err_json(501, "provider not supported"));
     }
     if !w.is_admin {
@@ -301,6 +324,12 @@ fn validate(st: &St, w: &WebUser, b: &[u8]) -> Result<(String, String), Response
     if name.is_empty() {
         return Err(err_json(400, "Name is required."));
     }
+    if provider == NEXTCLOUD {
+        let old = old.filter(|o| o.provider == NEXTCLOUD);
+        let old = old.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
+        let c = nextcloud::validate(&v, old.as_ref()).await?;
+        return Ok((name, provider, serde_json::to_value(c).map_err(e500)?));
+    }
     let rel = i.path.unwrap_or_default();
     let root = root(st).map_err(e500)?;
     let bad = || err_json(400, BAD_PATH);
@@ -309,7 +338,8 @@ fn validate(st: &St, w: &WebUser, b: &[u8]) -> Result<(String, String), Response
     if !full.is_dir() {
         return Err(bad());
     }
-    Ok((name, clean(rel.trim())))
+    let path = clean(rel.trim());
+    Ok((name, provider, json!({ "path": path })))
 }
 
 fn ip(peer: SocketAddr, h: &HeaderMap) -> String {
@@ -336,23 +366,29 @@ async fn create(
     h: HeaderMap,
     b: Bytes,
 ) -> R {
-    let (name, path) = validate(&st, &w, &b)?;
+    let (name, provider, cfg) = validate(&st, &w, &b, None).await?;
     let i = Integ {
         id: uuid(),
         name,
-        provider: LOCALFS.into(),
-        path,
+        provider,
+        path: cfg["path"].as_str().unwrap_or("").into(),
         created: now_rfc3339(),
+        cfg,
     };
     st.db
         .c()
         .execute(
             "INSERT INTO integrations(id, user_id, name, provider, config, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![i.id, w.uid, i.name, LOCALFS, json!({"path": i.path}).to_string(), i.created],
+            params![i.id, w.uid, i.name, i.provider, i.cfg.to_string(), i.created],
         )
         .map_err(e500)?;
-    let d = format!("{:?} path {:?}", i.name, i.path);
-    audit::log(&st.db, &w.uid, &ip(peer, &h), "integration.created", &d);
+    audit::log(
+        &st.db,
+        &w.uid,
+        &ip(peer, &h),
+        "integration.created",
+        &i.label(),
+    );
     Ok(Json(i.ui()).into_response())
 }
 
@@ -364,18 +400,26 @@ async fn update(
     P(id): P<String>,
     b: Bytes,
 ) -> R {
-    let (name, path) = validate(&st, &w, &b)?;
-    let mut i = one(&st, &w.uid, &id)?;
+    // looked up first for the saved app password, but a 404 only after the admin check
+    let old = one(&st, &w.uid, &id);
+    let (name, provider, cfg) = validate(&st, &w, &b, old.as_ref().ok()).await?;
+    let mut i = old?;
     st.db
         .c()
         .execute(
-            "UPDATE integrations SET name = ?3, config = ?4 WHERE user_id = ?1 AND id = ?2",
-            params![w.uid, id, name, json!({"path": path}).to_string()],
+            "UPDATE integrations SET name = ?3, provider = ?4, config = ?5 WHERE user_id = ?1 AND id = ?2",
+            params![w.uid, id, name, provider, cfg.to_string()],
         )
         .map_err(e500)?;
-    (i.name, i.path) = (name, path);
-    let d = format!("{:?} path {:?}", i.name, i.path);
-    audit::log(&st.db, &w.uid, &ip(peer, &h), "integration.updated", &d);
+    i.path = cfg["path"].as_str().unwrap_or("").into();
+    (i.name, i.provider, i.cfg) = (name, provider, cfg);
+    audit::log(
+        &st.db,
+        &w.uid,
+        &ip(peer, &h),
+        "integration.updated",
+        &i.label(),
+    );
     Ok(Json(i.ui()).into_response())
 }
 
@@ -394,8 +438,13 @@ async fn remove(
             [&w.uid, &id],
         )
         .map_err(e500)?;
-    let d = format!("{:?} path {:?}", i.name, i.path);
-    audit::log(&st.db, &w.uid, &ip(peer, &h), "integration.deleted", &d);
+    audit::log(
+        &st.db,
+        &w.uid,
+        &ip(peer, &h),
+        "integration.deleted",
+        &i.label(),
+    );
     Ok(empty(202))
 }
 
@@ -405,6 +454,7 @@ async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
         .map(|i| {
+            // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,
                    "provider": LOCALFS, "providerType": LOCALFS, "userID": d.uid})
         })
