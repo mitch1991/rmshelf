@@ -3,7 +3,7 @@
 //! `object_store`'s HttpStore cannot send those, nor read `oc:fileid`, so this is hand-rolled on the
 //! reqwest/quick-xml that object_store already brings in.
 //! Paths are `a/b/c.pdf`, relative to the user's files root. Errors never contain the app password.
-// first callers: the fake-server tests (with MOVE, DELETE, trash bin) and the nextcloud provider
+// first callers outside the tests: the nextcloud provider (PR3)
 #![allow(dead_code)]
 
 use crate::storage::scrub;
@@ -18,6 +18,8 @@ pub struct Dav {
     http: reqwest::Client,
     /// `{server}/remote.php/dav/files/{user}/`
     files: Url,
+    /// `{server}/remote.php/dav/trashbin/{user}/trash/`
+    trash: Url,
     user: String,
     pass: String,
 }
@@ -73,6 +75,9 @@ pub struct Entry {
     pub size: u64,
     /// `None` when the server sent none or an unreadable date
     pub modified: Option<i64>,
+    /// Trash bin entries only: where it was deleted from, and its name there.
+    pub orig: Option<String>,
+    pub orig_name: Option<String>,
 }
 
 /// What a write left behind, from the response headers.
@@ -89,7 +94,7 @@ pub enum Put<'a> {
     Match(&'a str),
 }
 
-const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:size/></d:prop></d:propfind>"#;
+const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:size/><nc:trashbin-filename/><nc:trashbin-original-location/></d:prop></d:propfind>"#;
 
 impl Dav {
     pub fn new(server: &str, user: &str, pass: &str) -> Res<Dav> {
@@ -123,6 +128,7 @@ impl Dav {
             .map_err(|e| other(&e.to_string(), pass))?;
         Ok(Dav {
             files: root("files", &[])?,
+            trash: root("trashbin", &["trash"])?,
             http,
             user: user.into(),
             pass: pass.into(),
@@ -141,6 +147,15 @@ impl Dav {
             .pop_if_empty()
             .extend(segs);
         Ok(u)
+    }
+
+    /// Like `url`, but never the root itself: a DELETE there would empty the whole files root or
+    /// trash bin.
+    fn item(base: &Url, path: &str) -> Res<Url> {
+        if path.split('/').all(str::is_empty) {
+            return Err(DavError::Other("refusing to change the root folder".into()));
+        }
+        Self::url(base, path)
     }
 
     async fn send(
@@ -263,6 +278,48 @@ impl Dav {
             .await
             .map(drop)
     }
+
+    /// Rename/move; never replaces an existing target (`Overwrite: F` → `Precondition`).
+    pub async fn mv(&self, from: &str, to: &str, if_match: Option<&str>) -> Res<Written> {
+        let dest = Self::item(&self.files, to)?;
+        let mut hs = vec![("Destination", dest.as_str()), ("Overwrite", "F")];
+        hs.extend(if_match.map(|e| ("If-Match", e)));
+        let resp = self
+            .send("MOVE", Self::item(&self.files, from)?, &hs, None)
+            .await?;
+        Ok(written(&resp))
+    }
+
+    /// Moves into the trash bin when the app is enabled; gone for good otherwise, so callers check
+    /// `trash_enabled` first.
+    pub async fn delete(&self, path: &str, if_match: Option<&str>) -> Res<()> {
+        let hs: Vec<_> = if_match.map(|e| ("If-Match", e)).into_iter().collect();
+        self.send("DELETE", Self::item(&self.files, path)?, &hs, None)
+            .await
+            .map(drop)
+    }
+
+    /// Trash bin entries; `path` is the name inside the trash. `NotFound` when the app is disabled.
+    pub async fn trash(&self) -> Res<Vec<Entry>> {
+        let mut v = self.propfind(&self.trash, "", 1).await?;
+        v.retain(|e| !e.path.is_empty());
+        Ok(v)
+    }
+
+    pub async fn trash_enabled(&self) -> Res<bool> {
+        match self.propfind(&self.trash, "", 0).await {
+            Ok(_) => Ok(true),
+            Err(DavError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes one trash bin entry (by its trash name) for good.
+    pub async fn trash_purge(&self, name: &str) -> Res<()> {
+        self.send("DELETE", Self::item(&self.trash, name)?, &[], None)
+            .await
+            .map(drop)
+    }
 }
 
 fn written(r: &reqwest::Response) -> Written {
@@ -346,6 +403,8 @@ pub fn parse_multistatus(xml: &str, base_path: &str) -> Res<Vec<Entry>> {
                     _ if v.is_empty() => {}
                     b"getetag" => cur.etag = Some(v),
                     b"fileid" => cur.fileid = Some(v),
+                    b"trashbin-filename" => cur.orig_name = Some(v),
+                    b"trashbin-original-location" => cur.orig = Some(v),
                     b"getcontentlength" | b"size" => cur.size = v.parse().map_err(|e| bad(&e))?,
                     b"getlastmodified" => {
                         let t = httpdate::parse_http_date(&v).ok();
