@@ -52,10 +52,16 @@ pub fn recent(db: &Db, limit: u32) -> rusqlite::Result<Vec<Entry>> {
     v
 }
 
-/// Delete entries older than `days`. `at` is fixed-width RFC 3339 UTC, so text order is time order.
+/// Delete entries older than `days`, and the Nextcloud sync log with them. `at` is fixed-width
+/// RFC 3339 UTC, so text order is time order. Returns the audit entries deleted.
 pub fn prune(db: &Db, days: i64) -> rusqlite::Result<usize> {
     let cutoff = rfc3339(now().as_secs() as i64 - days * 86400, Some(0));
-    db.c().execute("DELETE FROM audit WHERE at < ?1", [cutoff])
+    let mut c = db.c();
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM nc_sync_log WHERE at < ?1", [&cutoff])?;
+    let n = tx.execute("DELETE FROM audit WHERE at < ?1", [cutoff])?;
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Same rule as ratelimit::client_ip: peer address, or the last X-Forwarded-For hop when TRUSTED_PROXY=true.
@@ -87,7 +93,15 @@ mod tests {
         assert_eq!(v[1].detail.len(), MAX_DETAIL, "detail capped");
         assert_eq!(recent(&db, 1).unwrap().len(), 1);
         db.c().execute("UPDATE audit SET at = '2000-01-01T00:00:00.000000000Z' WHERE event = 'login.failure'", []).unwrap();
+        let old = "2000-01-01T00:00:00.000000000Z";
+        let q = format!("INSERT INTO nc_sync_log(integration_id, mapping_id, run_id, at, action, result) VALUES ('i', 'm', 'r', '{old}', 'import', 'ok')");
+        db.c().execute(&q, []).unwrap();
         assert_eq!(prune(&db, KEEP_DAYS).unwrap(), 1);
+        let n: i64 = db
+            .c()
+            .query_row("SELECT count(*) FROM nc_sync_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "the sync log goes with the audit entries");
         assert_eq!(recent(&db, 10).unwrap()[0].event, "login.success");
     }
 

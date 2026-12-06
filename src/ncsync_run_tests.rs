@@ -711,3 +711,72 @@ async fn a_folder_goes_only_once_empty_and_a_file_moved_away_stays() {
     let r = run_with(&u, &f, json!({})).await;
     assert!(r.trashed >= 1 && f.get("Books/z.pdf").is_none());
 }
+
+#[tokio::test]
+async fn keep_versions_trashes_the_older_ones_on_both_sides() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    doc(&u, &a, "a", Some(b"%PDF a edited"), "").await;
+    let keep = json!({"keepVersions": 1});
+    let r = run_with(&u, &f, keep.clone()).await;
+    assert_eq!((r.exported, r.trashed, r.failed), (1, 1, 0));
+    let n = names(&f);
+    assert!(
+        !n.contains(&"a.pdf".to_string()),
+        "the older file is gone: {n:?}"
+    );
+    assert!(n.iter().any(|n| n.starts_with("a (rmshelf ")), "{n:?}");
+    let in_trash = f.fs.lock().unwrap().trash.as_ref().map(Vec::len);
+    assert_eq!(in_trash, Some(1), "to the trash bin, not for good");
+    let q = "SELECT count(*) FROM nc_sync WHERE status = 'trashed'";
+    assert_eq!(one::<i64>(&u, q), 1);
+    assert_ne!(docs(&u).await["a"].1, "trash", "the edited doc stays live");
+
+    assert_eq!(run_with(&u, &f, keep).await.trashed, 0, "then quiet");
+}
+
+#[tokio::test]
+async fn keep_versions_trashes_older_docs_in_the_library() {
+    let (u, f) = imported().await;
+    for v in ["%PDF a v2", "%PDF a v3"] {
+        f.fs.lock().unwrap().put("Books/a.pdf", Some(v.as_bytes()));
+        assert_eq!(run(&u, &f).await[1], 1);
+    }
+    let count = || async {
+        let d = sync::docs(&u.st, UID).await.unwrap();
+        d.iter().filter(|d| d.parent != "trash").count()
+    };
+    assert_eq!(count().await, 5, "a and two versions, Sub and b");
+    let r = run_with(&u, &f, json!({"keepVersions": 2})).await;
+    assert_eq!((r.failed, r.trashed), (0, 1), "the oldest doc only");
+    assert_eq!(count().await, 4);
+    let r = run_with(&u, &f, json!({"keepVersions": 2})).await;
+    assert_eq!((r.failed, r.trashed), (0, 0), "then quiet");
+    assert!(
+        names(&f).contains(&"a.pdf".to_string()),
+        "the file stays: it is the newest"
+    );
+}
+
+#[tokio::test]
+async fn keep_versions_never_mixes_same_named_files_of_different_folders() {
+    let (u, f) = (ui(), Fake::start().await);
+    for (p, d) in [
+        ("Books", None),
+        ("Books/Work", None),
+        ("Books/Home", None),
+        ("Books/Work/notes.pdf", Some(&b"%PDF w"[..])),
+        ("Books/Home/notes.pdf", Some(b"%PDF h")),
+    ] {
+        f.fs.lock().unwrap().put(p, d);
+    }
+    assert_eq!(run(&u, &f).await[1], 4);
+    let r = run_with(&u, &f, json!({"keepVersions": 1})).await;
+    assert_eq!(
+        (r.failed, r.trashed),
+        (0, 0),
+        "two documents, not two versions"
+    );
+    assert!(names(&f).contains(&"Work/notes.pdf".to_string()));
+    assert!(names(&f).contains(&"Home/notes.pdf".to_string()));
+}
