@@ -13,14 +13,22 @@ pub const RENDER_VERSION: u32 = 2;
 
 const HEADER: &[u8] = b"reMarkable .lines file, version=6";
 const HEADER_LEN: usize = 43;
-const W: f32 = 1404.0; // device px
-const H: f32 = 1872.0;
+pub const W: f32 = 1404.0; // device px
+pub const H: f32 = 1872.0;
 const PT: f32 = 72.0 / 226.0; // device px -> pt (226 dpi)
 
 #[derive(Default)]
 pub struct Page {
     strokes: Vec<Stroke>,
     text: Option<Text>,
+}
+
+impl Page {
+    /// Whether `ink` draws anything: eraser areas and blank text do not count.
+    pub fn has_ink(&self) -> bool {
+        self.strokes.iter().any(|s| s.tool != 8)
+            || self.text.as_ref().is_some_and(|t| !t.s.trim().is_empty())
+    }
 }
 
 /// The page's typed text block: position and width in device px, text in reading order.
@@ -407,6 +415,38 @@ fn rgb(s: &Stroke) -> (f32, f32, f32) {
     (f(16), f(8), f(0))
 }
 
+/// Draws the page's typed text and strokes in device px; `gs` names the highlighter's ExtGState
+/// (CA 0.35) and `font` Helvetica in WinAnsiEncoding in the page resources.
+pub fn ink(c: &mut String, p: &Page, gs: &str, font: &str) {
+    if let Some(t) = &p.text {
+        *c += &format!(
+            "BT 0 g /{font} {FS} Tf {LH} TL 1 0 0 -1 {:.1} {:.1} Tm ",
+            t.x, t.y
+        );
+        for l in &wrap(t) {
+            *c += &pdf_str(l);
+            *c += "'\n"; // next line, then show
+        }
+        *c += "ET\n";
+    }
+    for s in &p.strokes {
+        if s.tool == 8 {
+            continue; // eraser area: the tablet already removed what it covered
+        }
+        let hl = matches!(s.tool, 5 | 18 | 23);
+        let (r, g, b) = if s.tool == 6 { (1.0, 1.0, 1.0) } else { rgb(s) };
+        if hl {
+            *c += &format!("q /{gs} gs ");
+        }
+        *c += &format!("{r:.3} {g:.3} {b:.3} RG {:.1} w ", s.width.max(1.0));
+        for (i, (x, y)) in s.pts.iter().enumerate() {
+            *c += &format!("{x:.1} {y:.1} {} ", if i == 0 { "m" } else { "l" });
+        }
+        *c += if s.pts.len() == 1 { "h S" } else { "S" };
+        *c += if hl { " Q\n" } else { "\n" };
+    }
+}
+
 /// One PDF page per entry, with its template name; `None` is a page that was never written on.
 pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = vec![
@@ -429,34 +469,7 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
             .fold(H, f32::max);
         let mut c = format!("{PT} 0 0 {} 0 {} cm 1 J 1 j\n", -PT, h * PT);
         template(&mut c, tpl, h);
-        if let Some(t) = &p.text {
-            c += &format!(
-                "BT 0 g /F1 {FS} Tf {LH} TL 1 0 0 -1 {:.1} {:.1} Tm ",
-                t.x, t.y
-            );
-            for l in &lines {
-                c += &pdf_str(l);
-                c += "'\n"; // next line, then show
-            }
-            c += "ET\n";
-        }
-        for s in &p.strokes {
-            if s.tool == 8 {
-                continue; // eraser area: the tablet already removed what it covered
-            }
-            let hl = matches!(s.tool, 5 | 18 | 23);
-            let (r, g, b) = if s.tool == 6 { (1.0, 1.0, 1.0) } else { rgb(s) };
-            c += &format!(
-                "{}{r:.3} {g:.3} {b:.3} RG {:.1} w ",
-                if hl { "q /A gs " } else { "" },
-                s.width.max(1.0)
-            );
-            for (i, (x, y)) in s.pts.iter().enumerate() {
-                c += &format!("{x:.1} {y:.1} {} ", if i == 0 { "m" } else { "l" });
-            }
-            c += if s.pts.len() == 1 { "h S" } else { "S" };
-            c += if hl { " Q\n" } else { "\n" };
-        }
+        ink(&mut c, p, "A", "F1");
         let mut z = ZlibEncoder::new(vec![], Compression::default());
         z.write_all(c.as_bytes()).expect("write to Vec");
         let z = z.finish().expect("write to Vec");
@@ -525,7 +538,7 @@ pub fn page_ids(content: &[u8]) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn sb(b: &mut Vec<u8>, idx: u8, body: &[u8]) {
@@ -587,7 +600,7 @@ mod tests {
     }
 
     /// One fineliner stroke with two points, built like the tablet writes it.
-    fn v6() -> Vec<u8> {
+    pub fn v6() -> Vec<u8> {
         let id = |b: &mut Vec<u8>, i: u8| b.extend([i << 4 | 0xf, 0, 1]);
         let mut pts = vec![];
         for x in [-702f32, 100.0] {
@@ -628,6 +641,9 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!((s[0].tool, s[0].width, s[0].pts[0]), (17, 2.0, (0.0, 50.0)));
         assert!(page(b"reMarkable .lines file, version=5          ").is_none());
+        let mut e = page(&v6()).unwrap();
+        e.strokes[0].tool = 8; // an eraser area alone draws nothing
+        assert!(p.has_ink() && !e.has_ink());
         let p = pdf(&[(Some(p), "P Grid medium".into()), (None, "Blank".into())]);
         let t = String::from_utf8_lossy(&p);
         assert!(t.starts_with("%PDF-1.4") && t.ends_with("%%EOF\n"));

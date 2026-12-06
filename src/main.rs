@@ -1,3 +1,5 @@
+#[allow(dead_code)] // the download and the Nextcloud export call it from PR7b; tests do now
+mod annotate;
 mod audit;
 mod auth;
 mod blobs;
