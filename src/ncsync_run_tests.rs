@@ -1,5 +1,4 @@
-//! A Nextcloud sync run (ncsync_run.rs) against the fake WebDAV server: change detection and
-//! the Nextcloud → rmshelf import.
+//! A Nextcloud sync run (ncsync_run.rs) against the fake WebDAV server.
 use crate::integrations::nextcloud::Cfg;
 use crate::ncsync_run::run_once;
 use crate::sync::{self, Entry};
@@ -85,10 +84,12 @@ async fn setup() -> (Ui, Fake) {
 #[tokio::test]
 async fn first_run_pairs_by_path_and_counts_the_rest() {
     let (u, f) = setup().await;
-    f.fs.lock().unwrap().put("Books/new.pdf", Some(b"%PDF new"));
+    f.fs.lock().unwrap().put("Books/Sub/n.pdf", Some(b"%PDF n"));
     doc(&u, "mine", "mine", Some(b"%PDF mine"), "").await;
-    // a, Sub and Sub/b pair; new.pdf is imported, mine is for Nextcloud
+    // a, Sub and Sub/b pair; Sub/n.pdf goes into the folder paired just now
     assert_eq!(run(&u, &f).await, [3, 1, 1, 0, 0, 1, 0]);
+    let q = "SELECT doc_parent FROM nc_sync WHERE remote_path = 'Sub/n.pdf'";
+    assert_eq!(one::<String>(&u, q), "sub");
     assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 4);
     assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 0, 1, 0], "pairs once");
 }
@@ -241,8 +242,6 @@ async fn a_crash_between_intent_and_finalize_leaves_no_duplicate() {
     pending(&only_a);
     f.dav().delete("Books/a.pdf", None).await.unwrap();
     run(&u, &f).await;
-    assert_eq!(
-        one::<i64>(&u, &format!("SELECT count(*) FROM nc_sync{only_a}")),
-        0
-    );
+    let q = format!("SELECT count(*) FROM nc_sync{only_a}");
+    assert_eq!(one::<i64>(&u, &q), 0);
 }
