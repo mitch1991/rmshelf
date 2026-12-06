@@ -38,6 +38,8 @@ pub enum DavError {
     Redirect(u16),
     Tls,
     Timeout,
+    /// Refused to DELETE: the trash bin app is off, so the file would be gone for good.
+    NoTrash,
     Status(u16),
     /// Transport or parse failure, already scrubbed.
     Other(String),
@@ -56,6 +58,7 @@ impl std::fmt::Display for DavError {
             }
             DavError::Tls => "TLS certificate of the Nextcloud server is not trusted",
             DavError::Timeout => "Nextcloud did not answer in time",
+            DavError::NoTrash => "the Nextcloud trash bin is disabled; nothing was deleted",
             DavError::Status(s) => return write!(f, "Nextcloud answered {s}"),
             DavError::Other(m) => m,
         })
@@ -94,7 +97,9 @@ pub enum Put<'a> {
     Match(&'a str),
 }
 
-const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:size/><nc:trashbin-filename/><nc:trashbin-original-location/></d:prop></d:propfind>"#;
+const PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/><oc:fileid/><oc:size/></d:prop></d:propfind>"#;
+/// Only trash listings ask for these: elsewhere they would add a 404 propstat to every entry.
+const TRASH_PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/><oc:fileid/><nc:trashbin-filename/><nc:trashbin-original-location/></d:prop></d:propfind>"#;
 
 impl Dav {
     pub fn new(server: &str, user: &str, pass: &str) -> Res<Dav> {
@@ -207,11 +212,16 @@ impl Dav {
         other(chain.trim_start_matches(": "), &self.pass)
     }
 
-    async fn propfind(&self, root: &Url, path: &str, depth: u8) -> Res<Vec<Entry>> {
+    async fn propfind(&self, root: &Url, path: &str, depth: u8, props: &str) -> Res<Vec<Entry>> {
         let d = depth.to_string();
         let hs = [("Depth", d.as_str()), ("Content-Type", "application/xml")];
         let resp = self
-            .send("PROPFIND", Self::url(root, path)?, &hs, Some(PROPS.into()))
+            .send(
+                "PROPFIND",
+                Self::url(root, path)?,
+                &hs,
+                Some(props.to_string().into()),
+            )
             .await?;
         // a 200 page from a proxy or captive portal must not read as an empty folder
         if resp.status().as_u16() != 207 {
@@ -237,7 +247,7 @@ impl Dav {
 
     /// `path` itself (first) and, with `depth` 1, its children.
     pub async fn list(&self, path: &str, depth: u8) -> Res<Vec<Entry>> {
-        self.propfind(&self.files, path, depth).await
+        self.propfind(&self.files, path, depth, PROPS).await
     }
 
     /// Length (when known) and body stream.
@@ -290,9 +300,12 @@ impl Dav {
         Ok(written(&resp))
     }
 
-    /// Moves into the trash bin when the app is enabled; gone for good otherwise, so callers check
-    /// `trash_enabled` first.
+    /// Into the trash bin; `NoTrash` when the app is off, so a delete stays recoverable (an admin
+    /// disabling it between the check and the DELETE is a race WebDAV cannot close).
     pub async fn delete(&self, path: &str, if_match: Option<&str>) -> Res<()> {
+        if !self.trash_enabled().await? {
+            return Err(DavError::NoTrash);
+        }
         let hs: Vec<_> = if_match.map(|e| ("If-Match", e)).into_iter().collect();
         self.send("DELETE", Self::item(&self.files, path)?, &hs, None)
             .await
@@ -301,16 +314,15 @@ impl Dav {
 
     /// Trash bin entries; `path` is the name inside the trash. `NotFound` when the app is disabled.
     pub async fn trash(&self) -> Res<Vec<Entry>> {
-        let mut v = self.propfind(&self.trash, "", 1).await?;
+        let mut v = self.propfind(&self.trash, "", 1, TRASH_PROPS).await?;
         v.retain(|e| !e.path.is_empty());
         Ok(v)
     }
 
     pub async fn trash_enabled(&self) -> Res<bool> {
-        match self.propfind(&self.trash, "", 0).await {
-            Ok(_) => Ok(true),
+        match self.propfind(&self.trash, "", 0, TRASH_PROPS).await {
             Err(DavError::NotFound) => Ok(false),
-            Err(e) => Err(e),
+            r => r.map(|_| true),
         }
     }
 
@@ -326,8 +338,14 @@ fn written(r: &reqwest::Response) -> Written {
     let h = |n: &str| Some(r.headers().get(n)?.to_str().ok()?.to_string());
     Written {
         etag: h("OC-ETag").or_else(|| h(header::ETAG.as_str())),
-        fileid: h("OC-FileId"),
+        fileid: h("OC-FileId").and_then(|v| norm_fileid(&v)),
     }
+}
+
+/// `OC-FileId` is `{zero-padded id}{instance id}` (`00000183ocabc`); `oc:fileid` is the bare `183`.
+fn norm_fileid(v: &str) -> Option<String> {
+    let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok().map(|n| n.to_string())
 }
 
 /// A PROPFIND answer is read into memory; Nextcloud's are ~1 KB per entry.

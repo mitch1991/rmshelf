@@ -6,6 +6,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use quick_xml::escape::escape as esc;
 use reqwest::Url;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -84,7 +85,11 @@ fn rel(url_path: &str, prefix: &str) -> Option<String> {
     let p = percent_encoding::percent_decode_str(url_path)
         .decode_utf8()
         .ok()?;
-    Some(p.strip_prefix(prefix)?.trim_matches('/').to_string())
+    // segment aligned, like the client's `below`: `/files/alicebob` is not alice's `bob`
+    let r = p
+        .strip_prefix(prefix)
+        .filter(|r| r.is_empty() || r.starts_with('/'))?;
+    Some(r.trim_matches('/').to_string())
 }
 
 fn href(prefix: &str, path: &str) -> String {
@@ -105,11 +110,12 @@ fn entry(href: &str, n: &Node, extra: &str) -> String {
         ),
     };
     format!(
-        "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype>\
+        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype>\
          <d:getetag>{}</d:getetag>{len}<d:getlastmodified>Sat, 05 Dec 2026 10:00:00 GMT</d:getlastmodified>\
          <oc:fileid>{}</oc:fileid><oc:permissions>RGDNVW</oc:permissions>{extra}</d:prop>\
          <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-        n.etag.replace('"', "&quot;"),
+        esc(href),
+        esc(&n.etag),
         n.fileid
     )
 }
@@ -131,11 +137,8 @@ async fn handle(fs: Arc<Mutex<Fs>>, r: Request<Body>) -> Response {
     let h = &parts.headers;
     let path = parts.uri.path().to_string();
     if path.starts_with("/redirect") {
-        return (
-            StatusCode::FOUND,
-            [("Location", "http://elsewhere.invalid/")],
-        )
-            .into_response();
+        let to = [("Location", "http://elsewhere.invalid/")];
+        return (StatusCode::FOUND, to).into_response();
     }
     let auth = format!("Basic {}", STANDARD.encode(format!("{USER}:{PASS}")));
     if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(auth.as_str()) {
@@ -153,23 +156,28 @@ async fn handle(fs: Arc<Mutex<Fs>>, r: Request<Body>) -> Response {
 }
 
 fn trash(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str) -> Response {
+    // any folder node serves as the trash root
+    let root = fs.nodes[""].clone();
     let Some(t) = fs.trash.as_mut() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match m.as_str() {
         "PROPFIND" => {
-            let root = Node {
-                data: None,
-                etag: "\"t\"".into(),
-                fileid: 0,
+            let item = |(name, orig, n): &(String, String, Node)| {
+                let base = orig.rsplit('/').next().unwrap_or(orig);
+                let (base, orig) = (esc(base), esc(orig));
+                let x = format!("<nc:trashbin-filename>{base}</nc:trashbin-filename><nc:trashbin-original-location>{orig}</nc:trashbin-original-location>");
+                entry(&href(TRASH, name), n, &x)
             };
+            if !p.is_empty() {
+                return match t.iter().find(|(n, ..)| n == p) {
+                    Some(e) => multistatus(item(e)),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                };
+            }
             let mut out = entry(&href(TRASH, ""), &root, "");
             if h.get("depth").is_some_and(|d| d == "1") {
-                for (name, orig, n) in t.iter() {
-                    let base = orig.rsplit('/').next().unwrap_or(orig);
-                    let x = format!("<nc:trashbin-filename>{base}</nc:trashbin-filename><nc:trashbin-original-location>{orig}</nc:trashbin-original-location>");
-                    out += &entry(&href(TRASH, name), n, &x);
-                }
+                out.extend(t.iter().map(item));
             }
             multistatus(out)
         }
@@ -200,13 +208,11 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
             };
             let mut out = entry(&href(FILES, p), &n, "");
             if hdr("depth") == Some("1") && n.data.is_none() {
-                for (k, c) in fs
+                let kids = fs
                     .nodes
                     .iter()
-                    .filter(|(k, _)| !k.is_empty() && parent(k) == p)
-                {
-                    out += &entry(&href(FILES, k), c, "");
-                }
+                    .filter(|(k, _)| !k.is_empty() && parent(k) == p);
+                out.extend(kids.map(|(k, c)| entry(&href(FILES, k), c, "")));
             }
             multistatus(out)
         }
@@ -224,11 +230,7 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
             fs.nodes.insert(p.into(), n.clone());
             written(
                 &n,
-                if cur.is_some() {
-                    StatusCode::NO_CONTENT
-                } else {
-                    StatusCode::CREATED
-                },
+                cur.map_or(StatusCode::CREATED, |_| StatusCode::NO_CONTENT),
             )
         }
         "MKCOL" if cur.is_some() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -243,13 +245,17 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
             let Some(to) = dest.and_then(|d| rel(d.path(), FILES)) else {
                 return StatusCode::BAD_GATEWAY.into_response();
             };
+            if to == p || to.starts_with(&format!("{p}/")) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             if fs.nodes.contains_key(&to) && hdr("overwrite") == Some("F") {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
             if !parent_ok(fs, &to) {
                 return StatusCode::CONFLICT.into_response();
             }
-            let moved: Vec<_> = take(fs, p);
+            take(fs, &to);
+            let moved = take(fs, p);
             for (k, n) in moved {
                 fs.nodes.insert(format!("{to}{}", &k[p.len()..]), n);
             }
@@ -257,13 +263,12 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
         }
         "DELETE" => {
             let moved = take(fs, p);
+            fs.next += 1;
+            // unique like Nextcloud's `.d{timestamp}`, also after a purge
+            let name = format!("{}.d{}", p.rsplit('/').next().unwrap(), fs.next);
             if let Some(t) = fs.trash.as_mut() {
-                let n = moved.iter().find(|(k, _)| k == p).unwrap().1.clone();
-                t.push((
-                    format!("{}.d{}", p.rsplit('/').next().unwrap(), t.len() + 1),
-                    p.into(),
-                    n,
-                ));
+                let n = moved[p].clone();
+                t.push((name, p.into(), n));
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -272,14 +277,10 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
 }
 
 /// Removes `p` and everything below it.
-fn take(fs: &mut Fs, p: &str) -> Vec<(String, Node)> {
-    let keys: Vec<String> = fs
-        .nodes
-        .keys()
-        .filter(|k| *k == p || k.starts_with(&format!("{p}/")))
-        .cloned()
-        .collect();
-    keys.into_iter()
-        .map(|k| (k.clone(), fs.nodes.remove(&k).unwrap()))
-        .collect()
+fn take(fs: &mut Fs, p: &str) -> BTreeMap<String, Node> {
+    let under = |k: &String| k == p || k.starts_with(&format!("{p}/"));
+    let all = std::mem::take(&mut fs.nodes).into_iter();
+    let (gone, keep) = all.partition(|(k, _)| under(k));
+    fs.nodes = keep;
+    gone
 }
