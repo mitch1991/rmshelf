@@ -104,20 +104,14 @@ async fn changes_on_both_sides_are_detected() {
     f.fs.lock()
         .unwrap()
         .put("Books/Sub/b.pdf", Some(b"%PDF b2"));
-    assert_eq!(
-        run(&u, &f).await,
-        [0, 1, 0, 0, 1, 0, 0, 0],
-        "new version of b"
-    );
+    // a new version of b
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
     f.dav()
         .mv("Books/a.pdf", "Books/a2.pdf", None)
         .await
         .unwrap();
-    assert_eq!(
-        run(&u, &f).await,
-        [0, 0, 1, 0, 1, 0, 0, 0],
-        "and a renamed here"
-    );
+    // and a renamed here
+    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
     assert_eq!(docs(&u).await["a2"].0, "a");
 
     // a is now annotated here (a version for Nextcloud, not applied yet); b's old version,
@@ -269,8 +263,8 @@ async fn renames_moves_and_deletes_follow_into_the_library() {
         .await
         .unwrap();
     dav.mv("Books/Sub", "Books/Sub2", None).await.unwrap();
-    // New is imported, a and Sub move; b's row follows its folder, the doc stays put
-    assert_eq!(run(&u, &f).await, [0, 1, 3, 0, 1, 0, 0, 0]);
+    // New is imported, a and Sub move; b's row only follows its folder: not counted
+    assert_eq!(run(&u, &f).await, [0, 1, 2, 0, 1, 0, 0, 0]);
     let d = docs(&u).await;
     assert_eq!((&d["a2"].0, &d["a2"].1), (&a, &d["New"].0));
     assert_eq!((&d["Sub2"].0, &d["b"].1), (&sub, &sub));
@@ -323,15 +317,11 @@ async fn an_unchanged_folder_is_not_listed_again() {
     assert_eq!(run(&u, &f).await, QUIET, "records the folder etags");
     // an edit that leaves the folder's etag alone is not seen: the folder was not listed
     let etag = f.get("Books/Sub").unwrap().etag;
-    f.fs.lock()
-        .unwrap()
-        .put("Books/Sub/b.epub", Some(b"epub b2"));
-    f.fs.lock()
-        .unwrap()
-        .nodes
-        .get_mut("Books/Sub")
-        .unwrap()
-        .etag = etag;
+    {
+        let mut fs = f.fs.lock().unwrap();
+        fs.put("Books/Sub/b.epub", Some(b"epub b2"));
+        fs.nodes.get_mut("Books/Sub").unwrap().etag = etag;
+    }
     assert_eq!(run(&u, &f).await, QUIET);
     // a real edit changes it
     f.fs.lock()
