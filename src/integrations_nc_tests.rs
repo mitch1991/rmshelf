@@ -45,6 +45,10 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
         (&json!("alice"), &json!(true))
     );
     assert_eq!(nc["mappings"][0]["remotePath"], "Books");
+    assert_eq!(
+        (&nc["direction"], &nc["debounceMin"]),
+        (&json!("both"), &json!(10))
+    );
     assert!(!nc["mappings"][0]["id"].as_str().unwrap().is_empty());
     let id = r.json()["ID"].as_str().unwrap().to_string();
     assert_eq!(post(&bob, cfg(&f.url, PASS, ok.clone())).await.status, 403);
@@ -83,6 +87,14 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
         (
             cfg(&f.url, PASS, maps(&[("A", "f/1")])),
             bad("Pick an rmshelf folder."),
+        ),
+        (
+            {
+                let mut c = cfg(&f.url, PASS, ok.clone());
+                c["intervalMin"] = json!(0);
+                c
+            },
+            bad("The sync interval must be 1 to 1440 minutes."),
         ),
         (
             cfg(&f.url, "wrong", ok.clone()),

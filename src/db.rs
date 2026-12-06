@@ -36,6 +36,22 @@ CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY, state TEXT NOT NULL, 
   finished_at TEXT);
 CREATE TABLE IF NOT EXISTS doc_cache(user_id TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL,
   info TEXT NOT NULL, PRIMARY KEY(user_id, name, hash));
+CREATE TABLE IF NOT EXISTS nc_sync(id INTEGER PRIMARY KEY, integration_id TEXT NOT NULL,
+  mapping_id TEXT NOT NULL, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')),
+  remote_path TEXT, remote_fileid TEXT, remote_parent_fileid TEXT, remote_etag TEXT, remote_size INTEGER,
+  doc_id TEXT, doc_hash TEXT, doc_parent TEXT, doc_name TEXT, lineage TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK(origin IN ('nextcloud', 'rmshelf')),
+  status TEXT NOT NULL CHECK(status IN ('ok', 'pending', 'superseded', 'trashed', 'conflict', 'held')),
+  seen_hash TEXT, seen_at INTEGER, last_synced TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS nc_sync_remote ON nc_sync(integration_id, mapping_id, remote_fileid);
+CREATE UNIQUE INDEX IF NOT EXISTS nc_sync_doc ON nc_sync(integration_id, mapping_id, doc_id);
+CREATE TABLE IF NOT EXISTS nc_sync_log(id INTEGER PRIMARY KEY, integration_id TEXT NOT NULL,
+  mapping_id TEXT NOT NULL, run_id TEXT NOT NULL, at TEXT NOT NULL, action TEXT NOT NULL, path TEXT,
+  doc_id TEXT, result TEXT NOT NULL, detail TEXT);
+CREATE INDEX IF NOT EXISTS nc_sync_log_int ON nc_sync_log(integration_id, at);
+CREATE TABLE IF NOT EXISTS nc_sync_runs(integration_id TEXT NOT NULL, mapping_id TEXT NOT NULL,
+  last_run TEXT, counts TEXT NOT NULL DEFAULT '{}', last_error TEXT, failures INTEGER NOT NULL DEFAULT 0,
+  next_due INTEGER NOT NULL DEFAULT 0, trash_ok INTEGER, PRIMARY KEY(integration_id, mapping_id));
 ";
 
 fn row_user(r: &rusqlite::Row) -> Result<User> {
@@ -182,6 +198,23 @@ impl Db {
             .optional()
     }
 
+    /// Deletes one of `uid`'s integrations with its sync state, log and run rows. `false` = not found.
+    pub fn del_integration(&self, uid: &str, id: &str) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM integrations WHERE user_id = ?1 AND id = ?2",
+            [uid, id],
+        )?;
+        if n == 1 {
+            for t in ["nc_sync", "nc_sync_log", "nc_sync_runs"] {
+                tx.execute(&format!("DELETE FROM {t} WHERE integration_id = ?1"), [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     /// Root write with expected generation `g`. `Ok(None)` = stale generation (HTTP 412).
     pub fn cas_root(&self, uid: &str, g: i64, hash: &str) -> Result<Option<i64>> {
         let mut c = self.c();
@@ -252,6 +285,58 @@ mod tests {
         assert_eq!(c.len(), 1, "an edit replaces the old hash");
         assert_eq!(c[&("d1".into(), "h2".into())].name, "new");
         assert!(db.doc_cache("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_an_integration_deletes_its_sync_rows() {
+        let db = Db::open(":memory:");
+        let c = db.c();
+        for (id, uid) in [("i1", "u"), ("i2", "u")] {
+            c.execute(
+                "INSERT INTO integrations(id, user_id, name, provider, config, created_at)
+                 VALUES (?1, ?2, 'n', 'nextcloud', '{}', 't')",
+                [id, uid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, remote_fileid, lineage,
+                 origin, status, last_synced) VALUES (?1, 'm', ?2, 'file', 'f1', 'X', 'nextcloud', 'ok', 't')",
+                [id, uid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO nc_sync_log(integration_id, mapping_id, run_id, at, action, result)
+                 VALUES (?1, 'm', 'r', 't', 'import', 'ok')",
+                [id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO nc_sync_runs(integration_id, mapping_id) VALUES (?1, 'm')",
+                [id],
+            )
+            .unwrap();
+        }
+        let dup = "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, remote_fileid, lineage,
+                   origin, status, last_synced) VALUES ('i1', 'm', 'u', 'file', 'f1', 'Y', 'rmshelf', 'ok', 't')";
+        assert!(c.execute(dup, []).is_err(), "one row per remote file id");
+        let bad = "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, lineage, origin, status,
+                   last_synced) VALUES ('i1', 'm', 'u', 'file', 'Y', 'rmshelf', 'gone', 't')";
+        assert!(c.execute(bad, []).is_err(), "status is checked");
+        drop(c);
+        assert!(!db.del_integration("other", "i1").unwrap(), "owner only");
+        assert!(db.del_integration("u", "i1").unwrap());
+        let c = db.c();
+        for t in ["nc_sync", "nc_sync_log", "nc_sync_runs"] {
+            let q = format!("SELECT integration_id FROM {t}");
+            let left: Vec<String> = c
+                .prepare(&q)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(left, ["i2"], "{t}");
+        }
     }
 
     #[test]

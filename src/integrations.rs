@@ -445,13 +445,7 @@ async fn remove(
     P(id): P<String>,
 ) -> R {
     let i = one(&st, &w.uid, &id)?;
-    st.db
-        .c()
-        .execute(
-            "DELETE FROM integrations WHERE user_id = ?1 AND id = ?2",
-            [&w.uid, &id],
-        )
-        .map_err(e500)?;
+    st.db.del_integration(&w.uid, &id).map_err(e500)?;
     audit::log(
         &st.db,
         &w.uid,

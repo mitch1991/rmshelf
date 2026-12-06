@@ -28,6 +28,8 @@ pub struct Cfg {
     pub app_password: String,
     pub mappings: Vec<Mapping>,
     pub allow_insecure_http: bool,
+    #[serde(flatten)]
+    pub sync: crate::ncsync::Settings,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -126,6 +128,7 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
             .map(|o| o.app_password.clone())
             .ok_or_else(|| bad("Enter an app password."))?;
     }
+    c.sync.check().map_err(bad)?;
     if c.mappings.is_empty() {
         return Err(bad("Add at least one folder mapping."));
     }
