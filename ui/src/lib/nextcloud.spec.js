@@ -62,5 +62,6 @@ describe("nextcloud form", () => {
     expect(ago("2026-01-03T00:00:00Z", now)).toBe("just now");
     expect(ago("2026-01-01T00:00:00Z", now)).toBe("2 d ago");
     expect(ago("2026-01-03T00:05:00Z", now)).toBe("just now");
+    expect(ago(null, now)).toBe("never");
   });
 });

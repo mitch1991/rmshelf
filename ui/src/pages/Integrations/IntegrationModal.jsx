@@ -52,6 +52,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   }
 
   async function runTest() {
+    const bad = provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc));
+    if (bad) return setError({ text: bad });
     const n = ++run.current;
     setTest("busy");
     try {

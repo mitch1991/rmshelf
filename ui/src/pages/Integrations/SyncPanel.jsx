@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { LuHistory, LuPause, LuPlay, LuRefreshCw } from "react-icons/lu";
 import { Badge, Banner, Button, Dialog, Table, Tabs, TabsContent, tableMuted, toast } from "../../components/ui";
-import { revalidate, useSWR } from "../../lib/swr";
+import { mutate as mutateKeys, useSWR } from "../../lib/swr";
 import { ago, statusLine } from "../../lib/nextcloud";
 import apiService from "../../services/api.service";
 import s from "./settings.module.scss";
@@ -19,8 +19,9 @@ export default function SyncPanel({ id }) {
   // A run goes on in the background: look again until it ends.
   useEffect(() => {
     if (!running) return undefined;
-    const t = setInterval(mutate, 3000);
-    return () => clearInterval(t);
+    const t = setInterval(() => { if (!document.hidden) mutate(); }, 3000);
+    // the run ended: an open Activity dialog and the list should not stay stale
+    return () => { clearInterval(t); mutateKeys(`integrations/${id}`); };
   }, [running]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function act(action) {
@@ -116,18 +117,22 @@ function Conflicts({ id }) {
 function History({ id }) {
   const key = `integrations/${id}/sync/history`;
   const { data, error } = useSWR(key);
-  const [more, setMore] = useState({ items: [], next: undefined }); // pages after the first
+  // Once "Load more" is used, every page lives here (frozen), so a revalidated first page cannot shift it.
+  const [pages, setPages] = useState(null); // null | {items, next}
   const [busy, setBusy] = useState(false);
   if (error) return <p className={s.syncErr}>Could not load history.</p>;
   if (!data) return <p className={s.hint}>Loading…</p>;
-  const next = more.next === undefined ? data.next : more.next;
-  const items = [...data.items, ...more.items];
+  const { items, next } = pages || data;
 
   async function loadMore() {
     setBusy(true);
     try {
-      const p = await revalidate(`${key}?before=${next}`);
-      setMore((m) => ({ items: [...m.items, ...p.items], next: p.next }));
+      const p = await apiService.synchistory(id, next);
+      setPages((cur) => {
+        const base = cur || data;
+        const seen = new Set(base.items.map((h) => h.id));
+        return { items: [...base.items, ...p.items.filter((h) => !seen.has(h.id))], next: p.next };
+      });
     } catch (e) {
       toast.error(e?.message || "Could not load more. Try again.");
     } finally {

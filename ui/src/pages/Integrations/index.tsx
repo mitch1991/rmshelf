@@ -1,5 +1,5 @@
 import React, {useState} from "react";
-import { useSWR } from "../../lib/swr";
+import { useSWR, mutate as mutateKeys } from "../../lib/swr";
 import EmptyState from "../../components/EmptyState";
 import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
@@ -59,8 +59,10 @@ const Integrations = () => {
   }
 
   const onSave  = () => {
+    const id = state.modalIntegration?.ID;
     closeModal();
     refresh();
+    if (id) mutateKeys(`integrations/${id}/sync`); // direction/paused shown by the panel
   }
 
   const remove = (e, id, name) => {

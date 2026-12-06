@@ -23,6 +23,9 @@ export function ncForm(nc) {
   };
 }
 
+// A Nextcloud folder as typed → no surrounding blanks or slashes; "" = not set.
+export const normPath = (p) => (p || "").trim().replace(/^\/+|\/+$/g, "");
+
 // Form state → request body; rows without a Nextcloud folder are left out. A blank app password
 // keeps the saved one.
 export function ncBody(name, f) {
@@ -38,8 +41,8 @@ export function ncBody(name, f) {
     debounceMin: Number(f.debounceMin),
     keepVersions: Number(f.keepVersions),
     mappings: f.mappings
-      .filter((m) => m.remotePath.trim())
-      .map((m) => ({ id: m.id, remotePath: m.remotePath.trim().replace(/^\/+/, ""), rmFolder: m.rmFolder })),
+      .filter((m) => normPath(m.remotePath))
+      .map((m) => ({ id: m.id, remotePath: normPath(m.remotePath), rmFolder: m.rmFolder })),
   };
 }
 
@@ -74,14 +77,14 @@ export function syncProblem(f) {
 // Mapping rows must name a Nextcloud folder once; no two rows may share one, and a whole-library
 // mapping cannot sit beside another (the server refuses both).
 export function mappingProblem(rows) {
-  const used = rows.map((m) => m.remotePath.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
+  const used = rows.map((m) => normPath(m.remotePath)).filter(Boolean);
   if (!used.length) return "Add at least one Nextcloud folder.";
   if (new Set(used).size < used.length) return "Each Nextcloud folder can be mapped once.";
-  if (used.length > 1 && rows.some((m) => m.remotePath.trim() && !m.rmFolder)) return "With several folders, pick an rmshelf folder for each.";
+  if (used.length > 1 && rows.some((m) => normPath(m.remotePath) && !m.rmFolder)) return "With several folders, pick an rmshelf folder for each.";
   return "";
 }
 
-const COUNT_LABELS = [["imported", "imported"], ["exported", "exported"], ["moved", "moved"], ["trashed", "trashed"], ["held", "held"], ["failed", "failed"]];
+const COUNT_LABELS = [["imported", "imported"], ["exported", "exported"], ["moved", "moved"], ["trashed", "trashed"], ["failed", "failed"]];
 
 // One mapping's last run as a line: "3 imported · 1 moved"; "Up to date" after a quiet run.
 export function statusLine(m, now = Date.now()) {
@@ -91,9 +94,10 @@ export function statusLine(m, now = Date.now()) {
 }
 
 export function ago(iso, now = Date.now()) {
-  const min = Math.floor((now - Date.parse(iso)) / 6e4);
-  if (!(min >= 0)) return "just now";
-  if (min < 1) return "just now";
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return "never";
+  const min = Math.floor((now - at) / 6e4);
+  if (min < 1) return "just now"; // also a little clock skew
   if (min < 60) return `${min} min ago`;
   if (min < 1440) return `${Math.floor(min / 60)} h ago`;
   return `${Math.floor(min / 1440)} d ago`;
