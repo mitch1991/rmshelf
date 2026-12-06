@@ -1,4 +1,5 @@
 //! /ui/api/* for the embedded React app. Contract: docs/UI_API.md.
+use crate::annotate::WorkerError;
 use crate::auth::{check_password, hash_password, web_token, WebUser, COOKIE};
 use crate::sync::{self, commit, docs, file_entry, new_doc, parse, write_doc, DocInfo, Entry};
 use crate::util::*;
@@ -465,7 +466,6 @@ async fn download(
             .into_response());
     }
     // An EPUB's sibling .pdf is blank pages from the tablet, so `type=epub` asks for the real book.
-    // shortcut: raw .pdf payload, no annotation overlay; upgrade when the renderer can merge into a PDF.
     let exts: &[&str] = if q.get("type").map(String::as_str) == Some("epub") {
         &[".epub"]
     } else {
@@ -476,6 +476,12 @@ async fn download(
         .iter()
         .find_map(|x| files.iter().find(|f| f.name.ends_with(x)))
     {
+        if f.name.ends_with(".pdf") {
+            // a PDF the renderer cannot annotate (logged) is still worth showing as it is
+            if let Ok(Some(b)) = annotated_pdf(&st, &w.uid, &id, &e.hash, &files, f, true).await {
+                return ok(Bytes::from(b));
+            }
+        }
         return ok(read(f).await?);
     }
     // `?pages=N`: only the first N pages, never cached, so the viewer paints before the full PDF is ready.
@@ -501,11 +507,8 @@ pub async fn notebook_pdf(
     store: bool,
 ) -> Result<Option<Vec<u8>>, Response> {
     let read = async |f: &Entry| blobs::read(st, uid, &f.hash).await;
-    let suffix = format!(".v{}.pdf", notebook::RENDER_VERSION);
-    let dir = st.cfg.datadir.join("export-cache");
-    let cache = dir.join(format!("{hash}{suffix}"));
     if first.is_none() {
-        if let Ok(b) = tokio::fs::read(&cache).await {
+        if let Ok(b) = tokio::fs::read(cache_file(st, hash, "pdf")).await {
             return Ok(Some(b));
         }
     }
@@ -520,49 +523,156 @@ pub async fn notebook_pdf(
     if let Some(n) = first {
         ids.truncate(n.max(1));
     }
-    let wanted: Vec<_> = ids
+    let (rms, tpls): (Vec<_>, Vec<_>) = ids
         .into_iter()
-        .map(|(p, tpl)| {
-            let rm = format!("{id}/{p}.rm");
-            (
-                files.iter().find(|f| f.name == rm).map(|f| f.hash.clone()),
-                tpl,
-            )
-        })
+        .map(|(p, tpl)| (page_file(files, id, &p), tpl))
+        .unzip();
+    let raw = read_pages(st, uid, rms).await?;
+    let pages: Vec<_> = (raw.iter().map(|b| b.as_deref().and_then(notebook::page)))
+        .zip(tpls)
         .collect();
-    let pages = futures::stream::iter(wanted)
-        .map(|(h, tpl)| async move {
+    let pdf = notebook::pdf(&pages);
+    if first.is_none() && store {
+        cache_put(st, hash, "pdf", &pdf).await;
+    }
+    Ok(Some(pdf))
+}
+
+/// The blob hash of page `p`'s `.rm` file in document `id`, if the page has one.
+fn page_file(files: &[Entry], id: &str, p: &str) -> Option<String> {
+    let rm = format!("{id}/{p}.rm");
+    files.iter().find(|f| f.name == rm).map(|f| f.hash.clone())
+}
+
+/// Read `uid`'s blobs `hashes` (`None`: no such page file), 16 at a time.
+async fn read_pages(
+    st: &St,
+    uid: &str,
+    hashes: Vec<Option<String>>,
+) -> Result<Vec<Option<Bytes>>, Response> {
+    futures::stream::iter(hashes)
+        .map(|h| async move {
             match h {
-                Some(h) => blobs::read(st, uid, &h)
-                    .await
-                    .map(|b| (notebook::page(&b), tpl)),
-                None => Ok((None, tpl)),
+                Some(h) => blobs::read(st, uid, &h).await.map(Some),
+                None => Ok(None),
             }
         })
         .buffered(16)
         .collect::<Vec<Result<_, Response>>>()
         .await
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let pdf = notebook::pdf(&pages);
-    if first.is_some() || !store {
-        return Ok(Some(pdf));
+        .collect()
+}
+
+/// PDF document `id` (index blob `hash`, original `pdf`) with the tablet's ink drawn on, cached
+/// like `notebook_pdf`. `None`: no page carries ink, so the original is the version as it is.
+/// A PDF over the size cap or one the renderer cannot read is a 500 (logged), never the original
+/// passed off as annotated. lopdf runs in a child process (`annotate::isolated`).
+pub async fn annotated_pdf(
+    st: &St,
+    uid: &str,
+    id: &str,
+    hash: &str,
+    files: &[Entry],
+    pdf: &Entry,
+    store: bool,
+) -> Result<Option<Vec<u8>>, Response> {
+    let Some(content) = files.iter().find(|f| f.name.ends_with(".content")) else {
+        return Ok(None);
+    };
+    let (ids, landscape) = notebook::pdf_page_ids(&blobs::read(st, uid, &content.hash).await?);
+    let rms: Vec<_> = ids.iter().map(|(p, _)| page_file(files, id, p)).collect();
+    if rms.iter().all(Option::is_none) {
+        return Ok(None); // never written on: no PDF read at all
     }
+    let err = || err_json(500, "export failed: the PDF could not be annotated");
+    // markers, so that each edit (a new index hash) is read and annotated at most once
+    let exists = async |ext| tokio::fs::try_exists(cache_file(st, hash, ext)).await;
+    if let Ok(b) = tokio::fs::read(cache_file(st, hash, "pdf")).await {
+        return Ok(Some(b));
+    } else if exists(NO_INK).await.unwrap_or(false) {
+        return Ok(None);
+    } else if exists(FAILED).await.unwrap_or(false) {
+        return Err(err());
+    }
+    let raw = read_pages(st, uid, rms).await?;
+    let page = |b: &Option<Bytes>| b.as_deref().and_then(notebook::page);
+    if !raw.iter().any(|b| page(b).is_some_and(|p| p.has_ink())) {
+        if store {
+            cache_put(st, hash, NO_INK, b"").await;
+        }
+        return Ok(None);
+    }
+    let failed = |e: String| {
+        tracing::warn!(doc = id, "annotating the PDF failed: {e}");
+        err()
+    };
+    // the index entry's size is the tablet's word for it, so the blob is measured as well
+    let cap = crate::integrations::max_upload_mb().saturating_mul(1 << 20);
+    let over = |n: u64| failed(format!("{n} bytes, over the {cap} byte cap"));
+    if pdf.size > cap {
+        return Err(over(pdf.size));
+    }
+    let original = blobs::read(st, uid, &pdf.hash).await?;
+    if original.len() as u64 > cap {
+        return Err(over(original.len() as u64));
+    }
+    let pages: Vec<_> = ids.into_iter().map(|p| p.1).zip(raw).collect();
+    let out = crate::integrations::TmpFile(blobs::tmp(st).map_err(e500)?);
+    let pdf = crate::annotate::isolated(&original, &pages, landscape, &out.0).await;
+    let pdf = match pdf {
+        Ok(pdf) => pdf,
+        Err(WorkerError::Busy) => return Err(failed("no free worker".into())),
+        Err(WorkerError::Failed(e)) => {
+            if store {
+                cache_put(st, hash, FAILED, b"").await;
+            }
+            return Err(failed(e));
+        }
+    };
+    if let (Some(b), true) = (&pdf, store) {
+        cache_put(st, hash, "pdf", b).await;
+    }
+    Ok(pdf)
+}
+
+/// Empty export-cache markers: the tablet's pages have no ink / the worker failed on the PDF.
+const NO_INK: &str = "noink";
+const FAILED: &str = "failed";
+
+/// Index blob `hash`'s rendered PDF (`ext` "pdf") or marker in the export cache, named by the
+/// renderer version.
+fn cache_file(st: &St, hash: &str, ext: &str) -> std::path::PathBuf {
+    let v = notebook::RENDER_VERSION;
+    st.cfg
+        .datadir
+        .join(format!("export-cache/{hash}.v{v}.{ext}"))
+}
+
+/// Best effort: what is not cached is rendered again next time. Written to a temp file and
+/// renamed, so a reader never sees half a PDF, not even after a crash or a full disk.
+async fn cache_put(st: &St, hash: &str, ext: &str, b: &[u8]) {
+    let version = format!(".v{}.", notebook::RENDER_VERSION);
+    let dir = st.cfg.datadir.join("export-cache");
     if tokio::fs::create_dir_all(&dir).await.is_ok() {
         // First write since start: drop PDFs from other renderer versions.
         static PRUNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !PRUNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             if let Ok(mut d) = tokio::fs::read_dir(&dir).await {
                 while let Ok(Some(f)) = d.next_entry().await {
-                    if !f.file_name().to_string_lossy().ends_with(&suffix) {
+                    if !f.file_name().to_string_lossy().contains(&version) {
                         let _ = tokio::fs::remove_file(f.path()).await;
                     }
                 }
             }
         }
-        let _ = tokio::fs::write(&cache, &pdf).await;
+        let to = cache_file(st, hash, ext);
+        let tmp = to.with_extension(format!("{ext}.tmp-{}", uuid()));
+        if tokio::fs::write(&tmp, b).await.is_ok() && tokio::fs::rename(&tmp, &to).await.is_ok() {
+            return;
+        }
+        let _ = tokio::fs::remove_file(&tmp).await;
     }
-    Ok(Some(pdf))
 }
 
 async fn remove(

@@ -8,11 +8,12 @@ use flate2::{write::ZlibEncoder, Compression};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
-/// Bump on every change to the PDF output: the export cache file name carries it.
+/// Bump on every change to the PDF output, rendered notebooks and annotated PDFs alike (this
+/// file, annotate.rs, a lopdf upgrade): the export cache file name carries it.
 pub const RENDER_VERSION: u32 = 2;
 
 const HEADER: &[u8] = b"reMarkable .lines file, version=6";
-const HEADER_LEN: usize = 43;
+pub const HEADER_LEN: usize = 43;
 pub const W: f32 = 1404.0; // device px
 pub const H: f32 = 1872.0;
 const PT: f32 = 72.0 / 226.0; // device px -> pt (226 dpi)
@@ -555,7 +556,6 @@ fn c_pages(v: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
 /// `None` = inserted on the tablet) in order, and whether the document is shown in landscape.
 /// `cPages` carry `redir` (none at all: page i shows page i), older files `pages` with
 /// `redirectionPageMap` (-1 = inserted).
-#[allow(dead_code)] // the download and the Nextcloud export call it from PR7c; tests do now
 pub fn pdf_page_ids(content: &[u8]) -> (Vec<(String, Option<usize>)>, bool) {
     let v: serde_json::Value = serde_json::from_slice(content).unwrap_or_default();
     let landscape = v["orientation"] == "landscape";

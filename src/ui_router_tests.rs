@@ -245,6 +245,88 @@ async fn notebook_pages_query_renders_only_the_first_pages_and_skips_the_cache()
     assert!(part.body.contains("/Count 2"));
 }
 
+/// A .rmdoc of two-page PDF `pdf` with page files `pages` (empty: none).
+fn pdf_rmdoc(id: &str, pdf: &[u8], pages: [&[u8]; 2]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file(format!("{id}.metadata"), o).unwrap();
+    z.write_all(br#"{"visibleName":"P","type":"DocumentType","parent":""}"#)
+        .unwrap();
+    z.start_file(format!("{id}.content"), o).unwrap();
+    z.write_all(br#"{"fileType":"pdf","cPages":{"pages":[{"id":"a","idx":{"value":"a"},"redir":{"value":0}},{"id":"b","idx":{"value":"b"},"redir":{"value":1}}]}}"#).unwrap();
+    z.start_file(format!("{id}.pdf"), o).unwrap();
+    z.write_all(pdf).unwrap();
+    for (p, page) in ["a", "b"].into_iter().zip(pages) {
+        if !page.is_empty() {
+            z.start_file(format!("{id}/{p}.rm"), o).unwrap();
+            z.write_all(page).unwrap();
+        }
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn pdf_download_has_the_ink_drawn_on_cached_and_falls_back_to_the_original() {
+    let u = ui();
+    u.register("a@x", "p").await;
+    let c = u.session("a@x", "p").await;
+    let pdf = crate::annotate::tests::pdf(&[(None, None, 0), (None, None, 90)]);
+    let lossy = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let get = async |id: &str| {
+        u.req("GET", &format!("/ui/api/documents/{id}"), &c, "")
+            .await
+    };
+    let (ink, bad) = (crate::notebook::tests::v6(), b"%PDF-1.7 not really");
+    let blank = &ink[..crate::notebook::HEADER_LEN]; // a page file without strokes
+    let docs = [
+        ("plain", pdf_rmdoc("plain", &pdf, [b"", b""])),
+        ("blank", pdf_rmdoc("blank", &pdf, [blank, blank])),
+        ("inked", pdf_rmdoc("inked", &pdf, [b"", &ink])),
+        ("bad", pdf_rmdoc("bad", bad, [&ink, &ink])),
+    ];
+    for (id, z) in &docs {
+        let r = u.upload(&c, "root", &[(&format!("{id}.rmdoc"), z)]).await;
+        assert_eq!(r.status, 200, "{id}: {}", r.body);
+    }
+    let cache = u.st.cfg.datadir.join("export-cache");
+    // the export cache's files by kind, with the temp files renamed away
+    let files = || {
+        let paths = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|f| f.unwrap().path());
+        let mut k: Vec<_> = paths
+            .map(|p| (p.extension().unwrap().to_owned(), p))
+            .collect();
+        k.sort();
+        k
+    };
+    let kinds = || files().into_iter().map(|k| k.0).collect::<Vec<_>>();
+    // no ink: the original, byte for byte; never written on: nothing cached
+    assert_eq!(get("plain").await.body, lossy(&pdf));
+    assert!(!cache.exists());
+    // page files without ink: marked, so the next download reads none of them
+    assert_eq!(get("blank").await.body, lossy(&pdf));
+    assert_eq!(kinds(), ["noink"]);
+    // ink: drawn on page 2 in a child process, and the result cached by the index hash
+    let r = get("inked").await;
+    assert_eq!((r.status, kinds().len()), (200, 2));
+    let f = files().pop().unwrap().1;
+    let out = std::fs::read(&f).unwrap();
+    assert_eq!(r.body, lossy(&out));
+    assert_ne!(out, pdf);
+    let pages = lopdf::Document::load_mem(&out).unwrap().get_pages();
+    assert_eq!(pages.len(), 2);
+    std::fs::write(&f, b"%PDF cached").unwrap();
+    assert_eq!(get("inked").await.body, "%PDF cached");
+    // the worker fails on a PDF it cannot read: the original is served, the failure remembered
+    for _ in 0..2 {
+        let r = get("bad").await;
+        assert_eq!((r.status, r.body.as_bytes()), (200, &bad[..]));
+    }
+    assert_eq!(kinds(), ["failed", "noink", "pdf"]);
+}
+
 #[tokio::test]
 async fn duplicate_upload_is_409_with_doc_id_then_delete_and_retry_works() {
     let u = ui();

@@ -1,4 +1,3 @@
-#[allow(dead_code)] // the download and the Nextcloud export call it from PR7c; tests do now
 mod annotate;
 mod audit;
 mod auth;
@@ -66,8 +65,17 @@ async fn ensure_content_type(mut r: Response) -> Response {
     r
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // the child process of annotate::isolated: synchronous work, so no runtime and no logging
+    if args.first().map(String::as_str) == Some("annotate-worker") {
+        std::process::exit(annotate::worker_main(args.get(1).map(String::as_str)));
+    }
+    let rt = tokio::runtime::Runtime::new().expect("cannot start the runtime");
+    rt.block_on(serve(args));
+}
+
+async fn serve(args: Vec<String>) {
     let filter = std::env::var("RUST_LOG")
         .or_else(|_| std::env::var("LOGLEVEL"))
         .unwrap_or_else(|_| "info".into());
@@ -75,7 +83,6 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter.to_lowercase()))
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("migrate") {
         std::process::exit(storage::migrate(&args[1..]).await);
     }
