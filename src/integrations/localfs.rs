@@ -1,7 +1,7 @@
 //! Provider `localfs`: one directory inside the integrations root (`INTEGRATIONS_DIR_ROOT`).
 //! Every `rel` goes through `resolve`, so nothing leaves the integration's directory.
-use super::{modified, nf, place, resolve, visit, ByteStream, FileMeta, Folder, Provider};
-use super::{UploadStream, R};
+use super::{modified, nf, place, resolve, spool, visit, ByteStream, FileMeta, Folder, Provider};
+use super::{TmpFile, UploadStream, R};
 use crate::util::*;
 use crate::St;
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::response::Response;
 use futures::StreamExt;
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 pub struct LocalFs {
     base: PathBuf,
@@ -42,16 +42,6 @@ impl LocalFs {
     }
 }
 
-/// Removed on drop, so a client that disconnects mid-upload (the handler future is dropped at an
-/// `.await`) leaves no temp file. NotFound after `place` renamed it is expected.
-pub struct TmpFile(pub PathBuf);
-
-impl Drop for TmpFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[async_trait]
 impl Provider for LocalFs {
     async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
@@ -73,7 +63,7 @@ impl Provider for LocalFs {
         })
     }
 
-    async fn open(&self, rel: &str) -> R<(u64, ByteStream)> {
+    async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)> {
         let (p, _) = self.find(rel, false)?;
         let f = tokio::fs::File::open(&p).await.map_err(e500)?;
         let len = f.metadata().await.map_err(e500)?.len();
@@ -89,7 +79,7 @@ impl Provider for LocalFs {
                 Err(e) => Some((Err(e), None)),
             }
         });
-        Ok((len, s.boxed()))
+        Ok((Some(len), s.boxed()))
     }
 
     async fn put_new(
@@ -102,7 +92,7 @@ impl Provider for LocalFs {
         let (folder, _) = self.find(dir, true)?;
         // stream to a temp file next to the target, then link it in under a free name
         let tmp = TmpFile(folder.join(format!(".upload-{}.tmp", uuid())));
-        let placed = match spool(&tmp.0, body).await {
+        let placed = match spool(&tmp.0, body, true).await {
             Ok(n) => place(&tmp.0, &folder, stem, ext).map(|t| (t, n)),
             Err(r) => Err(r),
         };
@@ -111,19 +101,6 @@ impl Provider for LocalFs {
         let rel = target.strip_prefix(&self.base).map_err(e500)?;
         Ok((format!("/{}", rel.display()), size))
     }
-}
-
-/// Writes `body` to `p` and returns its size; the caller's `TmpFile` removes it on any failure.
-pub async fn spool(p: &std::path::Path, mut body: UploadStream) -> R<u64> {
-    let mut f = tokio::fs::File::create(p).await.map_err(e500)?;
-    let mut size = 0u64;
-    while let Some(c) = body.next().await {
-        let c = c?;
-        size += c.len() as u64;
-        f.write_all(&c).await.map_err(e500)?;
-    }
-    f.sync_all().await.map_err(e500)?;
-    Ok(size)
 }
 
 #[cfg(test)]

@@ -226,6 +226,18 @@ async fn nextcloud_tablet_browse_download_upload() {
         assert_eq!(r.status, 404, "{p}");
     }
 
+    // also at the default depth 1, where mapped folders are only checked, not listed
+    let v = get(format!("/integrations/v1/{iid}/folders/{}", id("/")))
+        .await
+        .json();
+    assert_eq!(
+        (
+            v["name"].as_str(),
+            v["subFolders"].as_array().unwrap().len()
+        ),
+        (Some("Nextcloud"), 2)
+    );
+
     let a = id("/Books/a.pdf");
     let r = get(format!("/integrations/v1/{iid}/files/{a}/metadata")).await;
     assert_eq!(
@@ -243,6 +255,11 @@ async fn nextcloud_tablet_browse_download_upload() {
     let r = dev("POST", up("root"), "3", "top").await;
     assert_eq!(r.json(), json!({"id": id("/Books/a (3).pdf")}));
     assert_eq!(dev("POST", up(&id("/Private")), "1", "x").await.status, 404);
+    // a file id as the folder is refused before the body is stored anywhere
+    assert_eq!(
+        dev("POST", up(&id("/Books/a.pdf")), "1", "x").await.status,
+        404
+    );
     // the size cap is the shared handler's: a declared length over it is refused before upload
     assert_eq!(
         dev("POST", up("root"), "999999999999", "x").await.status,

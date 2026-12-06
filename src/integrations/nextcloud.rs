@@ -2,8 +2,8 @@
 //! mappings pair a Nextcloud folder with an rmshelf folder. The tablet sees each mapping's
 //! `remotePath` as a top-level folder; ids encode the real Nextcloud path, nothing outside the
 //! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
-use super::localfs::{spool, TmpFile};
-use super::{mime, nf, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
+use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
+use super::{Provider, TmpFile, UploadStream, R};
 use crate::util::*;
 use crate::webdav::{Dav, DavError, Entry, Put};
 use crate::St;
@@ -151,13 +151,38 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     Ok(c)
 }
 
-/// Fixed texts only: nothing the server sent reaches the tablet.
+/// One constant text per error, so nothing the server sent (hosts, paths, status lines) can reach
+/// the tablet, also if a variant carries text later. The full error goes to the log.
 fn up(e: DavError) -> Response {
-    match e {
-        DavError::NotFound => nf(),
-        DavError::Other(_) => err_json(502, "Nextcloud is unreachable"),
-        e => err_json(502, e),
-    }
+    let (code, msg) = match e {
+        DavError::NotFound => return nf(),
+        DavError::Auth | DavError::Forbidden => (502, "Nextcloud refused access"),
+        DavError::Conflict | DavError::Precondition => (409, "the folder changed on Nextcloud"),
+        DavError::Timeout => (504, "Nextcloud did not answer in time"),
+        DavError::Tls => (502, "Nextcloud TLS certificate is not trusted"),
+        DavError::Redirect(_) | DavError::Status(_) | DavError::NoTrash | DavError::Other(_) => {
+            (502, "Nextcloud is unreachable")
+        }
+    };
+    tracing::warn!("nextcloud: {e}");
+    err_json(code, msg)
+}
+
+/// A whole tablet request (a deep browse is many PROPFINDs) gets this long.
+const BUDGET: Duration = Duration::from_secs(30);
+
+async fn timed<T>(f: impl std::future::Future<Output = R<T>>) -> R<T> {
+    let late = |_| Err(err_json(504, "Nextcloud did not answer in time"));
+    tokio::time::timeout(BUDGET, f).await.unwrap_or_else(late)
+}
+
+/// Temp files a crash left behind (`TmpFile` never dropped) are older than any live upload.
+const STALE: Duration = Duration::from_secs(24 * 3600);
+
+/// The folders that exist: a 404 (deleted meanwhile) is dropped, other errors fail the browse.
+fn found(v: Vec<R<Folder>>) -> R<Vec<Folder>> {
+    let gone = |r: &R<Folder>| matches!(r, Err(e) if e.status() == 404);
+    v.into_iter().filter(|r| !gone(r)).collect()
 }
 
 fn base(p: &str) -> &str {
@@ -193,28 +218,53 @@ impl Nextcloud {
         self.roots.iter().any(inside).then_some(()).ok_or_else(nf)
     }
 
-    /// `rel` and `depth` (≥ 1) levels below it, like localfs `visit`.
-    fn walk<'a>(&'a self, rel: &'a str, depth: u32) -> BoxFuture<'a, R<Folder>> {
+    /// `rel` (its own entry, which must be a folder) and its children. `Dav::list` already
+    /// guarantees the requested entry comes first; it is still looked up, never indexed.
+    async fn dir(&self, rel: &str, depth: u8) -> R<(Entry, Vec<Entry>)> {
+        let mut v = self.dav.list(rel, depth).await.map_err(up)?;
+        let me = v.iter().position(|e| e.path == rel).ok_or_else(nf)?;
+        let me = v.swap_remove(me);
+        me.dir.then_some((me, v)).ok_or_else(nf)
+    }
+
+    /// `rel` and `depth` levels below it, like localfs `visit`; depth 0 only checks it is a folder.
+    /// Subfolders are listed a few at a time; one deleted meanwhile is left out, not an error.
+    fn node(&self, rel: String, depth: u32) -> BoxFuture<'_, R<Folder>> {
         Box::pin(async move {
-            let v = self.dav.list(rel, 1).await.map_err(up)?;
-            if !v[0].dir {
-                return Err(nf());
-            }
-            let mut out = Folder::new(&format!("/{rel}"), base(rel));
-            for e in &v[1..] {
-                if base(&e.path).starts_with('.') {
-                    continue;
-                } else if !e.dir && mime(base(&e.path)).is_some() {
-                    out.files.push(file(e));
-                } else if e.dir && depth > 1 {
-                    out.folders.push(self.walk(&e.path, depth - 1).await?);
-                } else if e.dir {
-                    out.folders
-                        .push(Folder::new(&format!("/{}", e.path), base(&e.path)));
+            let (_, mut kids) = self.dir(&rel, if depth == 0 { 0 } else { 1 }).await?;
+            let mut out = Folder::new(&format!("/{rel}"), base(&rel));
+            kids.retain(|e| !base(&e.path).starts_with('.'));
+            kids.sort_by(|a, b| a.path.cmp(&b.path));
+            let (dirs, files): (Vec<_>, Vec<_>) = kids.into_iter().partition(|e| e.dir);
+            let files = files.iter().filter(|e| mime(base(&e.path)).is_some());
+            out.files = files.map(file).collect();
+            let sub = |e: Entry| match depth {
+                1 => {
+                    Box::pin(async move { Ok(Folder::new(&format!("/{}", e.path), base(&e.path))) })
                 }
-            }
+                _ => self.node(e.path, depth - 1),
+            };
+            let subs = futures::stream::iter(dirs).map(sub).buffered(4);
+            out.folders = found(subs.collect().await)?;
             Ok(out)
         })
+    }
+
+    /// Names already in folder `dir`; 404 unless it is a folder inside a mapping.
+    async fn names(&self, dir: &str) -> R<Vec<String>> {
+        let (_, kids) = self.dir(dir, 1).await?;
+        Ok(kids.iter().map(|e| base(&e.path).to_string()).collect())
+    }
+
+    fn sweep(&self) {
+        for e in std::fs::read_dir(&self.tmp).into_iter().flatten().flatten() {
+            let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+            if e.file_name().to_string_lossy().starts_with("nc-upload-")
+                && age.is_ok_and(|a| a.is_ok_and(|a| a > STALE))
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -223,33 +273,29 @@ impl Provider for Nextcloud {
     async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
         if !rel.is_empty() {
             self.check(rel)?;
-            return self.walk(rel, depth.max(1)).await;
+            return timed(self.node(rel.into(), depth.max(1))).await;
         }
+        // the mapped folders; one deleted on Nextcloud is left out, at any depth
+        let one = |r: &String| self.node(r.clone(), depth.saturating_sub(1));
+        let all = futures::stream::iter(&self.roots).map(one).buffered(4);
         let mut out = Folder::new("/", "");
-        for r in &self.roots {
-            // a mapped folder deleted on Nextcloud must not hide the others
-            match depth {
-                0 | 1 => out.folders.push(Folder::new(&format!("/{r}"), base(r))),
-                _ => match self.walk(r, depth - 1).await {
-                    Ok(f) => out.folders.push(f),
-                    Err(e) if e.status() == 404 => {}
-                    Err(e) => return Err(e),
-                },
-            }
-        }
+        out.folders = found(timed(async { Ok(all.collect().await) }).await?)?;
         Ok(out)
     }
 
     async fn meta(&self, rel: &str) -> R<FileMeta> {
         self.check(rel)?;
-        let v = self.dav.list(rel, 0).await.map_err(up)?;
-        (!v[0].dir).then(|| file(&v[0])).ok_or_else(nf)
+        let v = timed(async { self.dav.list(rel, 0).await.map_err(up) }).await?;
+        let f = v.iter().find(|e| e.path == rel && !e.dir);
+        f.map(file).ok_or_else(nf)
     }
 
-    async fn open(&self, rel: &str) -> R<(u64, ByteStream)> {
-        let size = self.meta(rel).await?.size;
-        let (len, s) = self.dav.get(rel).await.map_err(up)?;
-        Ok((len.unwrap_or(size), s.boxed()))
+    /// The PROPFIND (cheap, Depth 0) refuses folders; the length is the GET's own, and unknown
+    /// (chunked) when it sent none, so a file changed in between cannot get a wrong length.
+    async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)> {
+        self.meta(rel).await?;
+        let (len, s) = timed(async { self.dav.get(rel).await.map_err(up) }).await?;
+        Ok((len, s.boxed()))
     }
 
     async fn put_new(
@@ -262,25 +308,26 @@ impl Provider for Nextcloud {
         let first = self.roots.first().ok_or_else(nf)?;
         let dir = if dir.is_empty() { first } else { dir };
         self.check(dir)?;
+        // before spooling: a file id or a missing folder fails without writing the body to disk
+        let mut taken = timed(self.names(dir)).await?;
         // WebDAV needs the length up front (see `Dav::put`), so the body is spooled first
         std::fs::create_dir_all(&self.tmp).map_err(e500)?;
+        self.sweep();
         let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
-        let size = spool(&tmp.0, body).await?;
-        for n in 1..1000 {
-            let name = if n == 1 {
-                format!("{stem}.{ext}")
-            } else {
-                format!("{stem} ({n}).{ext}")
-            };
-            let path = format!("{dir}/{name}");
+        let size = spool(&tmp.0, body, false).await?;
+        // the free name comes from the listing, so the body is sent once; If-None-Match only
+        // guards against a file created in between, and then the folder is listed again
+        for _ in 0..3 {
+            let name = candidates(stem, ext).find(|n| !taken.contains(n));
+            let path = format!("{dir}/{}", name.ok_or_else(too_many_names)?);
             let f = tokio::fs::File::open(&tmp.0).await.map_err(e500)?;
             match self.dav.put(&path, Put::New, size, f.into()).await {
                 Ok(_) => return Ok((format!("/{path}"), size)),
-                Err(DavError::Precondition) => continue,
+                Err(DavError::Precondition) => taken = timed(self.names(dir)).await?,
                 Err(e) => return Err(up(e)),
             }
         }
-        Err(err_json(409, "too many files with this name"))
+        Err(err_json(409, "the folder keeps changing; try again"))
     }
 }
 

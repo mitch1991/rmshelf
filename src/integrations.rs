@@ -201,8 +201,8 @@ pub trait Provider: Send + Sync {
     /// `rel` and `depth` levels below it; only PDF/EPUB files, no dot files.
     async fn tree(&self, rel: &str, depth: u32) -> R<Folder>;
     async fn meta(&self, rel: &str) -> R<FileMeta>;
-    /// Length and content stream of a file.
-    async fn open(&self, rel: &str) -> R<(u64, ByteStream)>;
+    /// Length (when known) and content stream of a file.
+    async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)>;
     /// Stores `body` as `stem.ext` in folder `dir`, never overwriting (`stem (2).ext`, ...).
     /// Returns the new file's `rel` and its size.
     async fn put_new(
@@ -559,9 +559,10 @@ async fn browse(
         .unwrap_or(1)
         .clamp(1, MAX_DEPTH);
     let f = p.tree(&rel, depth).await?;
-    let name = if id == ROOT_ID && i.provider == NEXTCLOUD {
+    // by path, not id: `enc("/")` names the root too
+    let name = if rel.is_empty() && i.provider == NEXTCLOUD {
         "Nextcloud"
-    } else if id == ROOT_ID {
+    } else if rel.is_empty() {
         "LocalFS root"
     } else {
         f.name.as_str()
@@ -583,14 +584,17 @@ async fn metadata(State(st): State<St>, d: DevUser, P((int, id)): P<(String, Str
 async fn download(State(st): State<St>, d: DevUser, P((int, id)): P<(String, String)>) -> R {
     let (_, p) = provider(&st, &d.uid, &int)?;
     let (len, s) = p.open(&dec(&id).ok_or_else(nf)?).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
-        ],
-        Body::from_stream(s),
-    )
-        .into_response())
+    let mut r = Body::from_stream(s).into_response();
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    // unknown length: chunked, rather than a declared size the body might not match
+    if let Some(n) = len {
+        h.insert(header::CONTENT_LENGTH, n.into());
+    }
+    Ok(r)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,15 +651,50 @@ async fn upload(
     Ok(Json(json!({ "id": enc(&rel) })).into_response())
 }
 
+/// Upload names in the order every provider tries them: `stem.ext`, `stem (2).ext`, ...
+fn candidates<'a>(stem: &'a str, ext: &'a str) -> impl Iterator<Item = String> + 'a {
+    (1..1000).map(move |n| match n {
+        1 => format!("{stem}.{ext}"),
+        _ => format!("{stem} ({n}).{ext}"),
+    })
+}
+
+fn too_many_names() -> Response {
+    err_json(409, "too many files with this name")
+}
+
+/// Removed on drop, so a client that disconnects mid-upload (the handler future is dropped at an
+/// `.await`) leaves no temp file. NotFound after it was moved into place is expected.
+pub struct TmpFile(pub PathBuf);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes `body` to `p` and returns its size; the caller's `TmpFile` removes it on any failure.
+/// `durable` fsyncs, for a temp file that becomes the stored file.
+async fn spool(p: &Path, mut body: UploadStream, durable: bool) -> R<u64> {
+    use tokio::io::AsyncWriteExt;
+    let mut f = tokio::fs::File::create(p).await.map_err(e500)?;
+    let mut size = 0u64;
+    while let Some(c) = body.next().await {
+        let c = c?;
+        size += c.len() as u64;
+        f.write_all(&c).await.map_err(e500)?;
+    }
+    f.flush().await.map_err(e500)?;
+    if durable {
+        f.sync_all().await.map_err(e500)?;
+    }
+    Ok(size)
+}
+
 /// Never overwrite: `stem.ext`, then `stem (2).ext`, ... A hard link fails atomically when the name
 /// is taken; filesystems without hard links fall back to check-then-rename.
 fn place(tmp: &Path, folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, Response> {
-    for n in 1..1000 {
-        let name = if n == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
+    for name in candidates(stem, ext) {
         let t = folder.join(name);
         match std::fs::hard_link(tmp, &t) {
             Ok(()) => return Ok(t),
@@ -667,7 +706,7 @@ fn place(tmp: &Path, folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, Re
             Err(e) => return Err(e500(e)),
         }
     }
-    Err(err_json(409, "too many files with this name"))
+    Err(too_many_names())
 }
 
 #[cfg(test)]
