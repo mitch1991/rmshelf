@@ -24,7 +24,6 @@ pub struct Node {
     pub fileid: u64,
 }
 
-/// A method and what to do to the files before the next request with it.
 pub type Hook = (&'static str, fn(&mut Fs));
 
 #[derive(Default)]

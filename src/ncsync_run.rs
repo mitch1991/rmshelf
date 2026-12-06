@@ -25,6 +25,8 @@ const MAX_DEPTH: usize = 16;
 const BATCH: usize = 200;
 const BIG: &str = "the file is larger than INTEGRATIONS_MAX_UPLOAD_MB";
 const NO_PAGES: &str = "the notebook has no pages";
+const EDITED: &str = "it changed on Nextcloud meanwhile; kept";
+const KEPT: &str = "something below it is still on Nextcloud; kept";
 const DROP: &str = "DELETE FROM nc_sync WHERE id = ?1";
 
 #[derive(Default, Debug, PartialEq, serde::Serialize)]
@@ -281,7 +283,12 @@ impl Run<'_> {
         let now = now().as_secs() as i64;
         let dir = cfg.sync.direction;
         if matches!(dir, Direction::Both | Direction::RmToNc) {
-            self.trash_ok = Some(dav.trash_enabled().await.map_err(err)?);
+            // unknown holds deletes; it must not stop the rest of the run
+            let ok = dav.trash_enabled().await;
+            ok.as_ref()
+                .err()
+                .inspect(|e| self.log("trash", None, Some(&e.to_string())));
+            self.trash_ok = ok.ok();
         }
         let cx = Ctx {
             cfg: &cfg.sync,
@@ -327,11 +334,14 @@ impl Run<'_> {
         let depth = |i: &Item| {
             let p = i.1.map(|r| r.r.path.clone());
             let p = p.or_else(|| i.0.as_ref()?.row.remote_path.clone());
-            p.or_else(|| Some(locs.get(i.2.as_ref()?)?.1.clone()))
-                .map_or(0, |p| p.matches('/').count())
+            // both trees: a doc moved here into a folder new here comes after that folder
+            let l = i.2.as_ref().and_then(|d| Some(locs.get(d)?.1.clone()));
+            let n = |p: Option<String>| p.map_or(0, |p| p.matches('/').count());
+            n(p).max(n(l))
         };
         items.sort_by_key(depth);
         let mut dirs: Dirs = HashMap::from([(String::new(), self.map.rm_folder.clone())]);
+        let mut rmdirs: Vec<(DbRow, Rem)> = vec![];
         // a folder live on both sides (also one paired now) takes in what is new or moved below
         // it; one trashed or moved out here nothing
         for (_, r, l) in &items {
@@ -342,12 +352,10 @@ impl Run<'_> {
         }
         for (x, r, l) in items {
             // below a folder moved on Nextcloud this run: where it is now
-            let moved = r.map(|r| Rem {
-                r: Remote {
-                    path: self.now_at(&r.r.path),
-                    ..r.r.clone()
-                },
-                ..r.clone()
+            let moved = r.map(|r| {
+                let mut m = r.clone();
+                m.r.path = self.now_at(&m.r.path);
+                m
             });
             let r = moved.as_ref();
             let lo = l.as_ref().map(|d| &locs[d].0);
@@ -418,6 +426,10 @@ impl Run<'_> {
                                 self.move_remote(&dav, &mut cur, &mut dirs, r, l, conflict)
                                     .await
                             }
+                            // a folder after all below it, deepest first
+                            (Op::DeleteRemote, Some(r), _) if r.r.kind == Kind::Folder => {
+                                rmdirs.push((cur.clone(), r.clone()))
+                            }
                             (Op::DeleteRemote, Some(r), _) => {
                                 self.delete_remote(&dav, &mut cur, r).await
                             }
@@ -433,6 +445,10 @@ impl Run<'_> {
         }
         if !self.steps.is_empty() {
             self.commit().await;
+        }
+        rmdirs.sort_by_key(|d| std::cmp::Reverse(d.1.r.path.matches('/').count()));
+        for (mut x, r) in rmdirs {
+            self.delete_remote(&dav, &mut x, &r).await;
         }
         // an unchanged folder skips its listing next time only if all below it is in sync here
         let to_rm = matches!(cfg.sync.direction, Direction::Both | Direction::NcToRm);
@@ -495,33 +511,31 @@ impl Run<'_> {
         let at = (Some(l.parent.clone()), Some(l.name.clone()));
         // the row no longer tracks this file (a version took it over): only the place is new
         if cur.fileid.as_ref() != Some(&r.fileid) {
-            if (cur.row.doc_parent.clone(), cur.row.doc_name.clone()) != at {
-                (cur.row.doc_parent, cur.row.doc_name) = at;
-                self.done(cur, What::Path);
-            }
-            return;
+            (cur.row.doc_parent, cur.row.doc_name) = at;
+            return self.done(cur, What::Path);
         }
         let from = r.r.path.as_str();
         let Some(dir) = self.rdirs.get(&l.parent).cloned() else {
             return self.fail("move", Some(from), "its folder is not synced");
         };
-        let ext = match r.r.kind {
-            Kind::File => base(from).rsplit_once('.').map(|x| format!(".{}", x.1)),
-            Kind::Folder => None,
-        };
-        let (stem, ext) = (safe(&l.name), ext.unwrap_or_default());
         let etag = (r.r.kind == Kind::File).then_some(r.r.etag.as_str());
+        let ext = base(from).rsplit_once('.').filter(|_| etag.is_some());
+        let (stem, ext) = (
+            safe(&l.name),
+            ext.map_or(String::new(), |x| format!(".{}", x.1)),
+        );
         let root = &self.map.remote_path;
+        // the source is as scanned: a 412 can only mean the name is taken (no If-Match: always)
+        let mut same = etag.is_none();
         for n in 1..100 {
             let name = match n {
                 1 => format!("{stem}{ext}"),
                 _ => format!("{stem} ({n}){ext}"),
             };
-            let to = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
+            let to = [dir.as_str(), &name]
+                .join("/")
+                .trim_start_matches('/')
+                .to_string();
             let res = match to == from {
                 // the names differ only in what Nextcloud cannot hold
                 true => Ok(Default::default()),
@@ -531,23 +545,28 @@ impl Run<'_> {
                 }
             };
             let w = match res {
+                Err(DavError::Precondition) if same => continue,
                 Err(DavError::Precondition) => match self.etag_now(dav, from).await {
-                    Ok(e) if etag.is_none() || e.as_deref() == etag => continue,
-                    Ok(_) => return self.edited(cur, "move", from),
+                    Ok(e) if e.as_deref() == etag => {
+                        same = true;
+                        continue;
+                    }
+                    Ok(_) => return self.edited(cur, "move", from, EDITED),
                     Err(e) => return self.fail("move", Some(from), &e),
                 },
                 r => r,
             };
-            let ident = match w {
-                Ok(w) if w.etag.is_some() || etag.is_none() => Ok((w.fileid, w.etag)),
-                Ok(_) => self.ident(dav, &format!("{root}/{to}")).await,
+            // a MOVE keeps the fileid
+            let new_etag = match w {
+                Ok(_) if to == from => Ok(etag.map(String::from)),
+                Ok(w) if w.etag.is_some() || etag.is_none() => Ok(w.etag),
+                Ok(_) => self.etag_now(dav, &to).await,
                 Err(e) => Err(e.to_string()),
             };
-            let (fileid, new_etag) = match ident {
-                Ok((f, e)) => (f.unwrap_or_else(|| r.fileid.clone()), e),
+            let new_etag = match new_etag {
+                Ok(e) => e,
                 Err(e) => return self.fail("move", Some(from), &e),
             };
-            cur.fileid = Some(fileid);
             cur.row.remote_path = Some(to.clone());
             cur.row.remote_etag = new_etag.filter(|_| etag.is_some());
             (cur.row.doc_parent, cur.row.doc_name) = at;
@@ -565,22 +584,32 @@ impl Run<'_> {
     /// Deletes the Nextcloud item `r` into the trash bin (checked on this run) if it is as scanned.
     async fn delete_remote(&mut self, dav: &Dav, cur: &mut DbRow, r: &Rem) {
         let path = r.r.path.as_str();
-        let etag = (r.r.kind == Kind::File).then_some(r.r.etag.as_str());
         let full = format!("{}/{path}", self.map.remote_path);
-        let gone = match dav.remove(&full, etag).await {
-            Ok(()) => true,
-            // deleted with its folder just now, or meanwhile
-            Err(DavError::NotFound) => true,
+        let res = match r.r.kind {
+            Kind::File => dav.remove(&full, Some(&r.r.etag)).await,
+            // a DELETE takes all below a folder: only an empty one goes (what is left was kept)
+            Kind::Folder => match dav.list(&full, 1).await {
+                Ok(v) if v.len() > 1 => return self.edited(cur, "delete", path, KEPT),
+                Ok(_) => dav.remove(&full, None).await,
+                Err(e) => Err(e),
+            },
+        };
+        let res = match res {
             Err(DavError::Precondition) => match self.etag_now(dav, path).await {
-                Ok(None) => true,
-                Ok(Some(_)) => return self.edited(cur, "delete", path),
+                Ok(Some(_)) => return self.edited(cur, "delete", path, EDITED),
+                Ok(None) => Err(DavError::NotFound),
                 Err(e) => return self.fail("delete", Some(path), &e),
             },
-            Err(e) => return self.fail("delete", Some(path), &e.to_string()),
+            r => r,
         };
-        if gone {
-            cur.row.status = Status::Trashed;
-            self.done(cur, What::Trash);
+        match res {
+            Ok(()) => {
+                cur.row.status = Status::Trashed;
+                self.done(cur, What::Trash);
+            }
+            // moved there after the scan, or deleted: the next scan tells, the row stays
+            Err(DavError::NotFound) => self.fail("delete", Some(path), "it is no longer there"),
+            Err(e) => self.fail("delete", Some(path), &e.to_string()),
         }
     }
 
@@ -588,10 +617,9 @@ impl Run<'_> {
     /// be for good. It goes once the trash bin is on, or comes back with the doc (`Unhold`).
     fn hold(&mut self, cur: &mut DbRow) {
         self.rep.held += 1;
-        if cur.row.status == Status::Held {
+        if std::mem::replace(&mut cur.row.status, Status::Held) == Status::Held {
             return;
         }
-        cur.row.status = Status::Held;
         let (path, res) = (cur.row.remote_path.clone(), self.put(&self.st.db.c(), cur));
         match res {
             Ok(_) => self.log("hold", path.as_deref(), None),
@@ -602,10 +630,8 @@ impl Run<'_> {
     /// After a 412: the item's etag now (`None`: gone). The scanned one means the target name
     /// was taken, anything else that it changed since the scan.
     async fn etag_now(&self, dav: &Dav, path: &str) -> Result<Option<String>, String> {
-        match dav
-            .list(&format!("{}/{path}", self.map.remote_path), 0)
-            .await
-        {
+        let full = format!("{}/{path}", self.map.remote_path);
+        match dav.list(&full, 0).await {
             Ok(v) => Ok(v.into_iter().next().and_then(|e| e.etag)),
             Err(DavError::NotFound) => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -614,41 +640,19 @@ impl Run<'_> {
 
     /// Nextcloud's item changed after the scan: nothing is done to it, the row stays as it was
     /// (marked a conflict), so the next run sees the edit and keeps it.
-    fn edited(&mut self, cur: &mut DbRow, action: &str, path: &str) {
+    fn edited(&mut self, cur: &mut DbRow, action: &str, path: &str, why: &str) {
         cur.row.status = Status::Conflict;
-        let res = self.put(&self.st.db.c(), cur);
-        if let Err(e) = res {
-            return self.fail(action, Some(path), &e.to_string());
-        }
-        self.fail(
-            action,
-            Some(path),
-            "it changed on Nextcloud meanwhile; kept",
-        )
+        let res = self.put(&self.st.db.c(), cur).err().map(|e| e.to_string());
+        self.fail(action, Some(path), res.as_deref().unwrap_or(why))
     }
 
     /// `p` after the Nextcloud folder moves of this run.
     fn now_at(&self, p: &str) -> String {
-        let mut p = p.to_string();
-        for (old, new) in &self.renamed {
-            if let Some(rest) = p.strip_prefix(old.as_str()) {
-                if rest.starts_with('/') {
-                    p = format!("{new}{rest}");
-                }
-            }
-        }
-        p
-    }
-
-    /// A Nextcloud item's fileid and etag, when a write did not answer them.
-    async fn ident(
-        &self,
-        dav: &Dav,
-        full: &str,
-    ) -> Result<(Option<String>, Option<String>), String> {
-        let e = dav.list(full, 0).await.map_err(err)?.into_iter().next();
-        let e = e.ok_or_else(|| "Nextcloud did not report the item".to_string())?;
-        Ok((e.fileid, e.etag))
+        let f = |p: String, (old, new): &(String, String)| match p.strip_prefix(old.as_str()) {
+            Some(rest) if rest.starts_with('/') => format!("{new}{rest}"),
+            _ => p,
+        };
+        self.renamed.iter().fold(p.to_string(), f)
     }
 
     fn rows(&self) -> rusqlite::Result<Vec<DbRow>> {
@@ -755,9 +759,8 @@ impl Run<'_> {
         self.log(action, path, Some(e));
     }
 
-    /// An export cut short: the item at the path it was writing to is the one it wrote if it
-    /// has the size that was sent (a rendered notebook would never pair by size later). Else the
-    /// row goes, and the doc is exported again.
+    /// An export cut short adopts the item at the path it was writing to if it has the size that
+    /// was sent (a rendered notebook never pairs by size later); else the doc goes again.
     fn adopt(&mut self, mut x: DbRow, r: Option<&Rem>) {
         let r = r.filter(|r| r.r.kind == x.kind && (x.kind == Kind::Folder || r.r.size == x.size));
         let Some(r) = r else {
@@ -930,10 +933,7 @@ impl Run<'_> {
                     cur.id.map(|_| self.put(&tx, cur)).transpose()?;
                     tx.commit()
                 });
-                let e = match res {
-                    Ok(_) => e,
-                    Err(re) => format!("{e}; {re}"),
-                };
+                let e = res.err().map_or(e.clone(), |re| format!("{e}; {re}"));
                 return self.fail("export", Some(rel), &e);
             }
         };
@@ -1009,8 +1009,10 @@ impl Run<'_> {
                 format!("{dir}/{name}")
             };
             let full = format!("{}/{p}", self.map.remote_path);
-            let q = "UPDATE nc_sync SET remote_path = ?1 WHERE id = ?2";
-            self.st.db.c().execute(q, params![p, intent]).map_err(err)?;
+            if let Some(id) = intent {
+                let q = "UPDATE nc_sync SET remote_path = ?1 WHERE id = ?2";
+                self.st.db.c().execute(q, params![p, id]).map_err(err)?;
+            }
             let res = match &body {
                 Some((_, b)) => {
                     dav.put(&full, Put::New, b.len() as u64, b.clone().into())
@@ -1032,8 +1034,9 @@ impl Run<'_> {
             let (fileid, etag) = match (num, w.etag) {
                 (Some(n), e) if body.is_none() || e.is_some() => (n.to_string(), e),
                 _ => {
-                    let (f, e) = self.ident(dav, &full).await?;
-                    (f.ok_or("Nextcloud did not report the new file")?, e)
+                    let e = dav.list(&full, 0).await.map_err(err)?.into_iter().next();
+                    let e = e.and_then(|e| Some((e.fileid?, e.etag)));
+                    e.ok_or_else(|| "Nextcloud did not report the new file".to_string())?
                 }
             };
             // a folder's etag is recorded at the end of a clean run

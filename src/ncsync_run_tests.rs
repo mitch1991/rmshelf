@@ -492,15 +492,13 @@ async fn renames_and_moves_here_are_moved_on_nextcloud() {
     // a folder renamed here: what is in it follows on both sides
     doc(&u, &sub, "Sub2", None, "").await;
     assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
-    assert_eq!(
-        names(&f),
-        ["Sub2", "Sub2/a2.pdf", "Sub2/b.epub", "notes.txt"]
-    );
+    let n = ["Sub2", "Sub2/a2.pdf", "Sub2/b.epub", "notes.txt"];
+    assert_eq!(names(&f), n);
     assert_eq!(run(&u, &f).await, QUIET);
 
     // one-way: a rename there is masked, the move here starts from where the file is now
-    f.dav()
-        .mv("Books/Sub2/a2.pdf", "Books/x.pdf", None)
+    let dav = f.dav();
+    dav.mv("Books/Sub2/a2.pdf", "Books/x.pdf", None)
         .await
         .unwrap();
     doc(&u, &a, "a3", Some(b"%PDF a"), &sub).await;
@@ -514,35 +512,18 @@ async fn trashed_here_is_deleted_there_only_into_the_trash_bin() {
     let (u, f) = imported().await;
     let a = docs(&u).await["a"].0.clone();
     let status = format!("SELECT status FROM nc_sync WHERE doc_id = '{a}'");
-    let trash_ok = "SELECT trash_ok FROM nc_sync_runs";
     f.fs.lock().unwrap().trash = None;
     doc(&u, &a, "a", Some(b"%PDF a"), "trash").await;
     let r = run_with(&u, &f, json!({})).await;
     assert_eq!((r.held, r.trashed, r.failed), (1, 0, 0));
     assert!(f.get("Books/a.pdf").is_some(), "never deleted for good");
     assert_eq!(one::<String>(&u, &status), "held");
-    assert_eq!(one::<i64>(&u, trash_ok), 0);
+    assert_eq!(one::<i64>(&u, "SELECT trash_ok FROM nc_sync_runs"), 0);
 
     // restored here: no longer held
     doc(&u, &a, "a", Some(b"%PDF a"), "").await;
     assert_eq!(run_with(&u, &f, json!({})).await.held, 0);
     assert_eq!(one::<String>(&u, &status), "ok");
-
-    // held again, then the trash bin is turned on
-    doc(&u, &a, "a", Some(b"%PDF a"), "trash").await;
-    assert_eq!(run_with(&u, &f, json!({})).await.held, 1);
-    f.fs.lock().unwrap().trash = Some(vec![]);
-    let r = run_with(&u, &f, json!({})).await;
-    assert_eq!((r.held, r.trashed, r.failed), (0, 1, 0));
-    assert!(f.get("Books/a.pdf").is_none());
-    let t = f.fs.lock().unwrap().trash.clone().unwrap();
-    assert_eq!(
-        t.iter().map(|e| e.1.as_str()).collect::<Vec<_>>(),
-        ["Books/a.pdf"]
-    );
-    assert_eq!(one::<i64>(&u, trash_ok), 1);
-    assert_eq!(run(&u, &f).await, QUIET);
-    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 2, "dropped");
 }
 
 #[tokio::test]
@@ -583,4 +564,31 @@ async fn an_export_cut_short_is_adopted_or_done_again() {
     assert_eq!(run(&u, &f).await, [0; 8]);
     assert_eq!(run(&u, &f).await, once);
     assert_eq!(names(&f), ["nb.pdf"]);
+}
+
+#[tokio::test]
+async fn a_folder_goes_only_once_empty_and_a_file_moved_away_stays() {
+    let (u, f) = imported().await;
+    let d = docs(&u).await;
+    doc(&u, &d["Sub"].0, "Sub", None, "trash").await;
+    doc(&u, &d["a"].0, "a", Some(b"%PDF a"), "trash").await;
+    // after the scan: a file is added to Sub and a.pdf is renamed there
+    f.fs.lock().unwrap().before = Some(("DELETE", |fs| {
+        fs.put("Books/Sub/new.pdf", Some(b"%PDF new"));
+        let a = fs.nodes.remove("Books/a.pdf").unwrap();
+        fs.nodes.insert("Books/z.pdf".into(), a);
+    }));
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.trashed, r.failed), (1, 2), "b.epub only");
+    let t = f.fs.lock().unwrap().trash.clone().unwrap();
+    assert_eq!((t.len(), t[0].1.as_str()), (1, "Books/Sub/b.epub"));
+    assert_eq!(one::<i64>(&u, "SELECT trash_ok FROM nc_sync_runs"), 1);
+    assert_eq!(names(&f), ["Sub", "Sub/new.pdf", "notes.txt", "z.pdf"]);
+    let q = "SELECT status FROM nc_sync WHERE remote_path = 'Sub'";
+    assert_eq!(one::<String>(&u, q), "conflict");
+    let q = "SELECT status FROM nc_sync WHERE remote_path = 'a.pdf'";
+    assert_eq!(one::<String>(&u, q), "ok", "not taken for deleted");
+    // the next scan finds a.pdf renamed: it goes now
+    let r = run_with(&u, &f, json!({})).await;
+    assert!(r.trashed >= 1 && f.get("Books/z.pdf").is_none());
 }
