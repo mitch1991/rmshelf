@@ -43,29 +43,26 @@ fn load(st: &St, uid: &str, id: &str) -> R<(super::Integ, Cfg)> {
 async fn status(State(st): State<St>, w: WebUser, P(id): P<String>) -> R {
     let (_, cfg) = load(&st, &w.uid, &id)?;
     let c = st.db.c();
-    let run = "SELECT last_run, counts, last_error, failures, next_due, trash_ok FROM nc_sync_runs
-               WHERE integration_id = ?1 AND mapping_id = ?2";
-    let held = "SELECT count(*) FROM nc_sync WHERE integration_id = ?1 AND mapping_id = ?2
-                AND status = 'held'";
+    // one row per mapping, also before its first run, so every key is always there
+    let q = "SELECT r.last_run, coalesce(r.counts, '{}'), r.last_error, coalesce(r.failures, 0),
+               r.next_due, r.trash_ok, (SELECT count(*) FROM nc_sync WHERE integration_id = ?1
+               AND mapping_id = ?2 AND status = 'held')
+             FROM (SELECT 1) LEFT JOIN nc_sync_runs r ON r.integration_id = ?1 AND r.mapping_id = ?2";
     let mut maps = vec![];
     for m in &cfg.mappings {
         let mut v = c
-            .query_row(run, [&id, &m.id], |r| {
+            .query_row(q, [&id, &m.id], |r| {
                 let counts: String = r.get(1)?;
                 Ok(json!({"lastRun": r.get::<_, Option<String>>(0)?,
                     "counts": serde_json::from_str::<Value>(&counts).unwrap_or_default(),
                     "lastError": r.get::<_, Option<String>>(2)?, "failures": r.get::<_, i64>(3)?,
-                    "nextDue": r.get::<_, i64>(4)?, "trashOk": r.get::<_, Option<bool>>(5)?}))
+                    "nextDue": r.get::<_, Option<i64>>(4)?, "trashOk": r.get::<_, Option<bool>>(5)?,
+                    "held": r.get::<_, i64>(6)?}))
             })
-            .optional()
-            .map_err(e500)?
-            .unwrap_or_else(|| json!({"lastRun": null, "counts": {}, "lastError": null}));
+            .map_err(e500)?;
         v["id"] = json!(m.id);
         v["remotePath"] = json!(m.remote_path);
         v["rmFolder"] = json!(m.rm_folder);
-        v["held"] = json!(c
-            .query_row(held, [&id, &m.id], |r| r.get::<_, i64>(0))
-            .map_err(e500)?);
         maps.push(v);
     }
     let settings = serde_json::to_value(&cfg.sync).map_err(e500)?;
@@ -85,6 +82,10 @@ async fn now_(
     if cfg.sync.direction == Direction::Off {
         return Err(err_json(400, "Sync is off for this integration."));
     }
+    // pause is the admin's stop: a manual run would move and trash past it
+    if cfg.sync.paused {
+        return Err(err_json(409, "Sync is paused for this integration."));
+    }
     let Some(guard) = try_lock(&id) else {
         return Err(err_json(409, "A sync is already running."));
     };
@@ -92,7 +93,7 @@ async fn now_(
     let ids: Vec<String> = cfg.mappings.iter().map(|m| m.id.clone()).collect();
     tokio::spawn(async move {
         let _guard = guard;
-        run_mappings(&st, &uid, &id, &cfg, &ids, &ip).await;
+        run_mappings(&st, &uid, &id, &cfg, &ids, &ip, "manual").await;
     });
     Ok(empty(202))
 }
@@ -125,10 +126,14 @@ fn set_paused(st: St, w: WebUser, peer: SocketAddr, h: HeaderMap, id: String, on
     // only the flag: a whole-config rewrite through Cfg would drop keys it does not know
     let q = "UPDATE integrations SET config = json_set(config, '$.paused', json(?1))
              WHERE id = ?2 AND user_id = ?3";
-    st.db
+    let n = st
+        .db
         .c()
         .execute(q, params![on.to_string(), id, w.uid])
         .map_err(e500)?;
+    if n == 0 {
+        return Err(err_json(404, "not found"));
+    }
     let event = ["integration.sync.resumed", "integration.sync.paused"][on as usize];
     audit::log(&st.db, &w.uid, &ip(peer, &h), event, &i.label());
     Ok(Json(json!({ "paused": on })).into_response())
@@ -157,14 +162,33 @@ async fn conflicts(State(st): State<St>, w: WebUser, P(id): P<String>) -> R {
 }
 
 /// Clears the mark; the next run looks at the item again.
-async fn dismiss(State(st): State<St>, w: WebUser, P((id, row)): P<(String, i64)>) -> R {
-    load(&st, &w.uid, &id)?;
+async fn dismiss(
+    State(st): State<St>,
+    w: WebUser,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    P((id, row)): P<(String, i64)>,
+) -> R {
+    let (i, _) = load(&st, &w.uid, &id)?;
     let q = "UPDATE nc_sync SET status = 'ok' WHERE id = ?1 AND integration_id = ?2
-             AND status = 'conflict'";
-    match st.db.c().execute(q, params![row, id]).map_err(e500)? {
-        0 => Err(err_json(404, "not found")),
-        _ => Ok(empty(204)),
-    }
+             AND status = 'conflict' RETURNING mapping_id";
+    let m = st
+        .db
+        .c()
+        .query_row(q, params![row, id], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(e500)?
+        .ok_or_else(|| err_json(404, "not found"))?;
+    // ids only: a path is the user's file name
+    let d = format!("{} mapping {m} item {row}", i.label());
+    audit::log(
+        &st.db,
+        &w.uid,
+        &ip(peer, &h),
+        "integration.sync.conflict_dismissed",
+        &d,
+    );
+    Ok(empty(204))
 }
 
 #[derive(Deserialize)]

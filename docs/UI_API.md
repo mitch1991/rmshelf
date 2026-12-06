@@ -358,11 +358,11 @@ edited with `PUT /integrations/{id}` (admin), as `direction`, `intervalMin`, `de
 integration at a time; after a failed run the wait doubles per failure, up to 6 h.
 
 - `GET …/sync` → `{settings, running, mappings: [{id, remotePath, rmFolder, lastRun, counts, lastError, failures, nextDue, trashOk, held}]}`.
-- `POST …/sync/now` → `202` and the run goes on in the background; `409` while one is running, `400` when direction is `off`.
-- `POST …/sync/pause`, `POST …/sync/resume` (admin) → `{paused}`.
+- `POST …/sync/now` → `202` and the run goes on in the background; `409` while one is running or the sync is paused, `400` when direction is `off`.
+- `POST …/sync/pause`, `POST …/sync/resume` (admin) → `{paused}`. Pause stops the next runs; a run already going finishes.
 - `GET …/sync/conflicts` → `[{rowid, mapping, path, docId, docName, lastSynced}]`; `POST …/sync/conflicts/{rowid}/dismiss` → `204` (`404` if it is none).
 - `GET …/sync/history?before=&limit=` (limit 1-200, default 50) → `{items, next}`, newest first; pass `next` as `before` for the following page.
-- Audit: a run that moves or trashes something logs `integration.sync` (counts only), pause and resume `integration.sync.paused` / `integration.sync.resumed`. The sync log is pruned with the audit log.
+- Audit: a run that moves or trashes something logs `integration.sync` (counts only, scheduled or manual), pause and resume `integration.sync.paused` / `integration.sync.resumed`, a dismissed conflict `integration.sync.conflict_dismissed` (ids only). The sync log is pruned with the audit log.
 
 ### Screenshare — STUB
 

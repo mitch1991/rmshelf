@@ -193,6 +193,13 @@ async fn conflicts_dismiss_and_pause_resume_are_owner_and_admin_only() {
     assert_eq!(api(&u, &bob, "POST", &id, &url).await.status, 404);
     assert_eq!(api(&u, &admin, "POST", &id, &url).await.status, 204);
     assert_eq!(api(&u, &admin, "POST", &id, &url).await.status, 404);
+    let events = crate::audit::recent(&u.st.db, 50).unwrap();
+    let d: Vec<_> = events
+        .iter()
+        .filter(|e| e.event == "integration.sync.conflict_dismissed")
+        .collect();
+    assert_eq!(d.len(), 1);
+    assert!(d[0].detail.contains("mapping m item") && !d[0].detail.contains(PASS));
     let c = api(&u, &admin, "GET", &id, "/conflicts").await.json();
     assert!(c.as_array().unwrap().is_empty());
 
@@ -201,6 +208,11 @@ async fn conflicts_dismiss_and_pause_resume_are_owner_and_admin_only() {
     let v = api(&u, &admin, "GET", &id, "").await.json();
     assert_eq!(v["settings"]["paused"], true);
     assert_eq!(ticked(&u).await, 0, "paused: left alone");
+    assert_eq!(
+        api(&u, &admin, "POST", &id, "/now").await.status,
+        409,
+        "paused: no manual run"
+    );
     let events = crate::audit::recent(&u.st.db, 50).unwrap();
     assert!(events
         .iter()

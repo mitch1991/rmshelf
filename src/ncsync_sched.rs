@@ -92,7 +92,7 @@ pub fn tick(st: &St) -> Vec<JoinHandle<()>> {
         let st = st.clone();
         handles.push(tokio::spawn(async move {
             let _guard = guard;
-            run_mappings(&st, &uid, &int, &cfg, &due, "").await;
+            run_mappings(&st, &uid, &int, &cfg, &due, "", "scheduled").await;
         }));
     }
     handles
@@ -133,13 +133,30 @@ fn due(st: &St, int: &str, cfg: &Cfg, t: i64) -> Vec<String> {
 }
 
 /// Runs the mappings `ids` one after the other; the caller holds the integration's lock.
-pub async fn run_mappings(st: &St, uid: &str, int: &str, cfg: &Cfg, ids: &[String], ip: &str) {
+/// `trigger` ("scheduled" or "manual") names the run in the audit.
+pub async fn run_mappings(
+    st: &St,
+    uid: &str,
+    int: &str,
+    cfg: &Cfg,
+    ids: &[String],
+    ip: &str,
+    trigger: &str,
+) {
     for m in cfg.mappings.iter().filter(|m| ids.contains(&m.id)) {
-        run_mapping(st, uid, int, cfg, m, ip).await;
+        run_mapping(st, uid, int, cfg, m, ip, trigger).await;
     }
 }
 
-async fn run_mapping(st: &St, uid: &str, int: &str, cfg: &Cfg, m: &Mapping, ip: &str) {
+async fn run_mapping(
+    st: &St,
+    uid: &str,
+    int: &str,
+    cfg: &Cfg,
+    m: &Mapping,
+    ip: &str,
+    trigger: &str,
+) {
     // its own task: a panic in a run is a failed run with a backoff, not a mapping due every tick
     let job = {
         let (st, uid, int, cfg, m) = (
@@ -160,7 +177,7 @@ async fn run_mapping(st: &St, uid: &str, int: &str, cfg: &Cfg, m: &Mapping, ip: 
         if r.trashed + r.moved + r.held > 0 {
             // counts only: no paths, no names, nothing a server sent
             let d = format!(
-                "scheduled sync of integration {int} mapping {}: moved {}, trashed {}, held {}",
+                "{trigger} sync of integration {int} mapping {}: moved {}, trashed {}, held {}",
                 m.id, r.moved, r.trashed, r.held
             );
             audit::log(&st.db, uid, ip, "integration.sync", &d);
