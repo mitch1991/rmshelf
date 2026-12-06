@@ -9,15 +9,20 @@ argon2 = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
+bytes = "1"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 crc32c = "0.6"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 hmac = "0.12"
+httpdate = "1"
 jsonwebtoken = "9"
+percent-encoding = "2"
 object_store = { version = "0.12", default-features = false, features = ["aws"] }
 qrcodegen = "1.8"
+quick-xml = "0.38"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1", features = ["derive"] }
