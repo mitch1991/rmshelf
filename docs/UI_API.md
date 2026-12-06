@@ -326,7 +326,7 @@ Request `{"userid": "<JWT UserID>", "currentPassword": "...", "newPassword": "..
   Polled every 5 s, so it must stay cheap.
 - `POST .../:uuid/approve`, `DELETE .../:uuid` → `404 {"error":"not found"}`.
 
-### Integrations — MUST (provider `localfs` only)
+### Integrations — MUST (providers `localfs` and `nextcloud`)
 
 Integrations belong to the user who made them (Go `.userprofile` model). Only an admin can
 create or edit one, because a `localfs` integration exposes a server directory; an admin makes
@@ -343,12 +343,38 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
 - Errors (JSON `{"error": msg}`):
   - non-admin POST/PUT → `403 {"error":"Only an admin can add or change a directory integration."}`;
     non-admin `GET /integrations/root` → `403 {"error":"forbidden"}`.
-  - another provider → `501 {"error":"provider not supported"}`.
+  - another provider (not `localfs`, `nextcloud`) → `501 {"error":"provider not supported"}`.
   - empty name → `400 {"error":"Name is required."}`.
   - bad path (absolute, `..`, outside the root after symlinks) → `400 {"error":"Pick a folder inside the root. Do not use .. or start with /."}`.
 - `path` empty = the root itself. A missing folder is created (only under the checked part).
 - Audit: `integration.created`, `integration.updated`, `integration.deleted` (detail: name and
   relative path, never the absolute server path).
+
+### Nextcloud integration
+
+`provider: "nextcloud"` takes these fields in `POST`/`PUT /integrations` (`path` is not used):
+`url` (http(s), no user info, query or fragment), `user`, `appPassword` (write-only), `mappings`
+(`[{id?, remotePath, rmFolder}]`; `remotePath` like `Books/Shelf`, no `..`; `rmFolder` a folder
+id, `""` = all files, which only works as the single mapping; mappings may not overlap),
+`allowInsecureHttp`, and the sync settings (next section). `userId` is stored: create/update logs in
+once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: ..."}`.
+- Response: `{..., "Nextcloud": {url, user, userId, mappings, allowInsecureHttp, direction,
+  intervalMin, debounceMin, paused, keepVersions, secretSet}}`. `appPassword` is never returned;
+  `secretSet` says whether one is stored.
+- A blank or missing `appPassword` on `PUT` keeps the saved one only when `url` and `user` are
+  unchanged; otherwise `400 "Enter an app password."`. A missing `provider` on `PUT` keeps the saved one.
+- `http://` is refused (`400 "Use https:// or allow clear-text http explicitly."`) unless the host
+  is localhost or a private/link-local address, or `allowInsecureHttp` is true.
+- A mapping without `id` gets one; one that pairs the same two folders as before keeps its id and
+  its sync state. Changing the server, the account or a mapping's folders drops that state.
+- Settings (`direction` `off|nc_to_rm|rm_to_nc|both`, `intervalMin` 1-1440, `debounceMin` 0-1440,
+  `keepVersions` 0-1000, `paused`): new integrations default to `both`/15/10/0; omitted keys on `PUT`
+  keep their value; invalid → `400`.
+- `POST /integrations/test` (form as is) and `POST /integrations/:id/test` (a blank password is the
+  saved one) — admin only (`403`), other providers `400`, unknown id `404`. 10 s budget, `200`
+  `{"ok", "checks":[{"name","ok","message"}]}` with checks `Sign in`, `Trash bin`, one per mapping,
+  and `Clean up`. Messages never contain the app password.
+- Audit label: name and URL, never the password.
 
 ### Nextcloud sync
 

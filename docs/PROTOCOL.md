@@ -611,6 +611,23 @@ unchecked, so `..` escapes it. rmshelf:
   Over `INTEGRATIONS_MAX_UPLOAD_MB` (default 200) → `413`, and nothing is kept.
 - Audit event `integration.upload` with the integration name, relative path and size.
 
+**Nextcloud provider.** An integration of provider `nextcloud` (UI_API.md "Integrations") is served
+by the same tablet routes, ids and shapes; the tablet cannot tell it from `localfs`.
+- `providerType` is `localfs` and `provider` is `localfs` in the list: the tablet only knows that
+  type, and this is the compatible choice. Nothing else in the list changes.
+- `root` lists each mapping's Nextcloud folder (`remotePath`) as a top-level folder; a mapped
+  folder that does not exist is left out. The root name is `Nextcloud`.
+- Ids are the same base64 URL form of the path, relative to the Nextcloud files root. A path
+  outside every mapping → `404`. Dot files are skipped; only PDF/EPUB are listed. Redirects from
+  the server are never followed.
+- Download streams the WebDAV body (`Content-Length` is left out when Nextcloud sends none).
+- Upload: the body is spooled to `DATADIR/tmp` (WebDAV needs the length), then `PUT` with
+  `If-None-Match: *`. A `412` (name taken) retries `name (2).pdf`, `name (3).pdf` ... so nothing is
+  overwritten. Uploading to `root` writes into the first mapping's folder. Over
+  `INTEGRATIONS_MAX_UPLOAD_MB` → `413`.
+- Errors: a missing item → `404`; any other Nextcloud failure → `502` with a fixed text, so nothing
+  the server said (or the app password) reaches the tablet.
+
 ---
 
 ## 11. Legacy sync 1.0 — STUB
