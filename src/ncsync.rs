@@ -242,7 +242,8 @@ pub enum Op {
 
 /// `Wait`: a local edit is not settled. `Skip`: unsupported type, counted, never synced. `Pair`:
 /// a first run found the item on both sides; record it, copy nothing. `Unhold`: a held delete is
-/// moot, the doc is back. `Reconcile`: a `pending` row is the intent-log reconciliation's.
+/// moot, the doc is back (any `Apply` without `Hold` on a `held` row clears it too).
+/// `Reconcile`: a `pending` row is the intent-log reconciliation's.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Action {
     None,
@@ -269,17 +270,14 @@ pub fn supported(r: &Remote) -> bool {
 /// One side against the row: `None` = gone, else `(changed, moved)`.
 type Seen = Option<(bool, bool)>;
 
-/// The three-way decision for one item. `row` is `None` for an item never synced; both sides
-/// are then given only when the caller matched them by path on a first run.
+/// The decision for one item. `row` is `None` for an item never synced; both sides are then
+/// given only when matched by path on a first run, and pair on equal size (no content hash).
 #[allow(dead_code)] // used by the executor (PR5/PR6)
 pub fn decide(row: Option<&Row>, r: Option<&Remote>, l: Option<&Local>, cx: &Ctx) -> Action {
     filter(decide_both(row, r, l, cx), cx.cfg.direction)
 }
 
 fn decide_both(row: Option<&Row>, r: Option<&Remote>, l: Option<&Local>, cx: &Ctx) -> Action {
-    if r.is_some_and(|r| !supported(r)) {
-        return Action::Skip;
-    }
     // a local edit is exported once its hash stayed the same for the debounce
     let wait = i64::from(cx.cfg.debounce_min) * 60;
     let ready = l.is_some_and(|l| match row {
@@ -289,18 +287,19 @@ fn decide_both(row: Option<&Row>, r: Option<&Remote>, l: Option<&Local>, cx: &Ct
     let Some(row) = row else {
         return match (r, l) {
             (None, None) => Action::None,
+            (Some(r), _) if !supported(r) => Action::Skip,
             (Some(_), None) => apply(&[Op::Import], false),
-            (Some(r), Some(l))
-                if r.kind == l.kind && (r.kind == Kind::Folder || r.size == l.size) =>
-            {
-                Action::Pair
-            }
+            // a file and a folder at one path cannot be paired or versioned
+            (Some(r), Some(l)) if r.kind != l.kind => Action::Skip,
+            (Some(r), Some(l)) if r.kind == Kind::Folder || r.size == l.size => Action::Pair,
             (_, Some(_)) if !ready => Action::Wait,
             (None, Some(_)) => apply(&[Op::Export], false),
             // same path, different content: neither is older, keep both
             (Some(_), Some(_)) => apply(&[Op::ImportVersion, Op::ExportVersion], true),
         };
     };
+    // a synced file renamed to an unsupported type has left the synced set: it counts as gone
+    let r = r.filter(|r| supported(r));
     // a folder's etag changes with everything below it, so only its path counts
     let rs = r.map(|r| {
         let changed = r.kind == Kind::File && row.remote_etag.as_deref() != Some(&r.etag);
@@ -312,13 +311,8 @@ fn decide_both(row: Option<&Row>, r: Option<&Remote>, l: Option<&Local>, cx: &Ct
         (changed, at != (Some(&l.parent), Some(&l.name)))
     });
     // a one-way sync ignores the other side's edits: they neither conflict nor block the source
-    let mask = |s: Seen, d| {
-        if cx.cfg.direction == d {
-            s.map(|_| (false, false))
-        } else {
-            s
-        }
-    };
+    let keep = |d| cx.cfg.direction != d;
+    let mask = |s: Seen, d| s.map(|(c, m)| (c && keep(d), m && keep(d)));
     let (rs, ls) = (mask(rs, Direction::RmToNc), mask(ls, Direction::NcToRm));
     let a = match (row.status, rs, ls) {
         (Status::Pending, ..) => Action::Reconcile,
@@ -350,16 +344,14 @@ fn both_present(r: (bool, bool), l: (bool, bool), ready: bool) -> Action {
         (true, true) if ready => vec![Op::ImportVersion, Op::ExportVersion],
         (true, false) => vec![Op::ImportVersion],
         (false, true) if ready => vec![Op::ExportVersion],
+        // no half may go ahead alone: the executor would record the remote etag as synced
+        (true, true) => return Action::Wait,
         _ => vec![],
     };
-    let mut conflict = ops.len() == 2;
+    // moved on both sides: Nextcloud wins
+    let conflict = ops.len() == 2 || r_moved && l_moved;
     match (r_moved, l_moved) {
-        // Nextcloud wins
-        (true, true) => {
-            ops.push(Op::MoveLocal);
-            conflict = true;
-        }
-        (true, false) => ops.push(Op::MoveLocal),
+        (true, _) => ops.push(Op::MoveLocal),
         (false, true) => ops.push(Op::MoveRemote),
         (false, false) => {}
     }

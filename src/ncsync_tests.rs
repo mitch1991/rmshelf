@@ -179,6 +179,7 @@ fn first_run_pairs_same_path_and_size() {
     t!(None, rem(same), loc(|l| l.size = 101) => both, "different content: both kept");
     let folder = loc(|l| (l.kind, l.size) = (Kind::Folder, 7));
     t!(None, rem(|r| r.kind = Kind::Folder), folder => Action::Pair);
+    t!(None, rem(same), loc(|l| l.kind = Kind::Folder) => Action::Skip, "file vs folder");
 }
 
 #[test]
@@ -209,6 +210,8 @@ fn debounce_waits_for_a_stable_hash() {
 fn changed_on_both_sides_keeps_two_versions() {
     t!(row(SETTLED), rem(CHANGED), loc(EDITED) => apply(&[ImportVersion, ExportVersion], true));
     t!(row(same), rem(CHANGED), loc(EDITED) => Action::Wait, "local half settles first");
+    let r = rem(|r| (MOVED_R(r), CHANGED(r)).1);
+    t!(row(same), r, loc(EDITED) => Action::Wait, "a move does not take the import with it");
 }
 
 #[test]
@@ -241,6 +244,7 @@ fn moved_on_both_sides_nextcloud_wins() {
 #[test]
 fn deleted_in_nextcloud_trashes_the_doc() {
     t!(row(same), None, loc(same) => apply(&[TrashLocal], false));
+    t!(row(same), None, loc(MOVED_L) => apply(&[TrashLocal], false), "a move loses no content");
 }
 
 #[test]
@@ -250,6 +254,8 @@ fn deleted_in_rmshelf_deletes_into_the_trash_bin_or_holds_until_restored() {
     let held = row(|r| r.status = Status::Held);
     t!(held, rem(same), None => apply(&[DeleteRemote], false), "bin enabled later");
     t!(row(|r| r.status = Status::Held), rem(same), loc(same) => Action::Unhold, "doc restored");
+    let held = row(|r| (SETTLED(r), r.status = Status::Held).1);
+    t!(held, rem(same), loc(EDITED) => apply(&[ExportVersion], false), "restored, edited");
 }
 
 #[test]
@@ -301,13 +307,15 @@ fn superseded_version_edited_starts_a_new_version() {
 fn unsupported_types_are_skipped() {
     let docx = || rem(|r| r.path = "a/notes.docx".into());
     t!(None, docx(), None => Action::Skip);
-    t!(row(same), docx(), loc(same) => Action::Skip);
+    t!(row(same), docx(), loc(same) => apply(&[TrashLocal], false), "renamed out of the set");
     t!(None, rem(|r| r.path = "a/BOOK.EPUB".into()), None => apply(&[Import], false));
 }
 
 #[test]
 fn pending_rows_are_reconciled_first() {
-    t!(row(|r| r.status = Status::Pending), rem(CHANGED), None => Action::Reconcile);
+    let pending = || row(|r| r.status = Status::Pending);
+    t!(pending(), rem(CHANGED), None => Action::Reconcile);
+    t!(pending(), rem(|r| r.path = "a/X.pdf.bak".into()), loc(same) => Action::Reconcile);
 }
 
 #[test]
