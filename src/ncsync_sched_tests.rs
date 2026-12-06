@@ -1,9 +1,9 @@
-//! The Nextcloud sync scheduler, against the fake server.
-use crate::ncsync_sched::{backoff, tick, try_lock};
+//! The Nextcloud sync scheduler and its web API, through the real router against the fake server.
+use crate::ncsync_sched::{backoff, running, tick, try_lock};
 use crate::test_util_ui::*;
 use crate::util::now;
 use crate::webdav_fake::{Fake, PASS};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn backoff_doubles_per_failure_up_to_six_hours() {
@@ -16,10 +16,10 @@ fn backoff_doubles_per_failure_up_to_six_hours() {
 #[test]
 fn one_run_per_integration() {
     let g = try_lock("lock-test").unwrap();
-    assert!(try_lock("lock-test").is_none());
+    assert!(running("lock-test") && try_lock("lock-test").is_none());
     assert!(try_lock("lock-test-other").is_some());
     drop(g);
-    assert!(try_lock("lock-test").is_some());
+    assert!(!running("lock-test") && try_lock("lock-test").is_some());
 }
 
 /// A Nextcloud integration with `Books/a.pdf` to import.
@@ -104,4 +104,118 @@ async fn a_run_that_trashes_is_audited_with_counts_only() {
         d.contains("trashed 1") && !d.contains(PASS) && !d.contains(&f.url),
         "{d}"
     );
+}
+
+async fn api(u: &Ui, who: &str, m: &str, id: &str, p: &str) -> Res {
+    u.req(m, &format!("/ui/api/integrations/{id}/sync{p}"), who, "")
+        .await
+}
+
+/// The status once no run is in progress.
+async fn idle(u: &Ui, who: &str, id: &str) -> Value {
+    for _ in 0..200 {
+        let v = api(u, who, "GET", id, "").await.json();
+        if v["running"] == false {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the run did not finish")
+}
+
+#[tokio::test]
+async fn status_now_and_history_are_the_owners() {
+    let (u, f, id) = setup().await;
+    let admin = u.session("admin@x", "pw").await;
+    u.register("bob@x", "pw").await;
+    let bob = u.session("bob@x", "pw").await;
+    let v = api(&u, &admin, "GET", &id, "").await.json();
+    assert_eq!(v["settings"]["direction"], "both");
+    assert_eq!(
+        (&v["running"], &v["mappings"][0]["lastRun"]),
+        (&json!(false), &Value::Null)
+    );
+    assert_eq!(
+        api(&u, &bob, "GET", &id, "").await.status,
+        404,
+        "not the owner"
+    );
+    assert_eq!(api(&u, "", "GET", &id, "").await.status, 401);
+    assert_eq!(api(&u, &bob, "POST", &id, "/now").await.status, 404);
+
+    assert_eq!(api(&u, &admin, "POST", &id, "/now").await.status, 202);
+    let v = idle(&u, &admin, &id).await;
+    let m = &v["mappings"][0];
+    assert_eq!(m["counts"]["imported"], 1, "{v}");
+    assert!(m["lastRun"].is_string() && m["lastError"].is_null());
+
+    let g = try_lock(&id).unwrap();
+    assert_eq!(api(&u, &admin, "POST", &id, "/now").await.status, 409);
+    drop(g);
+
+    f.fs.lock().unwrap().nodes.retain(|k, _| k != "Books/a.pdf");
+    assert_eq!(api(&u, &admin, "POST", &id, "/now").await.status, 202);
+    let v = idle(&u, &admin, &id).await;
+    assert_eq!(v["mappings"][0]["counts"]["trashed"], 1);
+    let trashed = crate::audit::recent(&u.st.db, 50).unwrap();
+    assert_eq!(
+        trashed
+            .iter()
+            .filter(|e| e.event == "integration.sync")
+            .count(),
+        1
+    );
+
+    let h = api(&u, &admin, "GET", &id, "/history?limit=1").await.json();
+    let (items, next) = (h["items"].as_array().unwrap(), h["next"].as_i64().unwrap());
+    assert_eq!(items.len(), 1);
+    let p = format!("/history?limit=500&before={next}");
+    let h = api(&u, &admin, "GET", &id, &p).await.json();
+    assert!(
+        !h["items"].as_array().unwrap().is_empty() && h["items"][0]["id"].as_i64() < Some(next)
+    );
+    assert!(h["next"].is_null(), "the last page");
+    assert_eq!(api(&u, &bob, "GET", &id, "/history").await.status, 404);
+}
+
+#[tokio::test]
+async fn conflicts_dismiss_and_pause_resume_are_owner_and_admin_only() {
+    let (u, _f, id) = setup().await;
+    let admin = u.session("admin@x", "pw").await;
+    u.register("bob@x", "pw").await;
+    let bob = u.session("bob@x", "pw").await;
+    let q = "INSERT INTO nc_sync(integration_id, mapping_id, kind, lineage, origin, status, last_synced)
+             VALUES (?1, 'm', 'file', 'x', 'nextcloud', 'conflict', 'now')";
+    u.st.db.c().execute(q, [&id]).unwrap();
+    let c = api(&u, &admin, "GET", &id, "/conflicts").await.json();
+    assert_eq!(c.as_array().unwrap().len(), 1);
+    let url = format!("/conflicts/{}/dismiss", c[0]["rowid"].as_i64().unwrap());
+    assert_eq!(api(&u, &bob, "POST", &id, &url).await.status, 404);
+    assert_eq!(api(&u, &admin, "POST", &id, &url).await.status, 204);
+    assert_eq!(api(&u, &admin, "POST", &id, &url).await.status, 404);
+    let c = api(&u, &admin, "GET", &id, "/conflicts").await.json();
+    assert!(c.as_array().unwrap().is_empty());
+
+    assert_eq!(api(&u, &bob, "POST", &id, "/pause").await.status, 403);
+    assert_eq!(api(&u, &admin, "POST", &id, "/pause").await.status, 200);
+    let v = api(&u, &admin, "GET", &id, "").await.json();
+    assert_eq!(v["settings"]["paused"], true);
+    assert_eq!(ticked(&u).await, 0, "paused: left alone");
+    let events = crate::audit::recent(&u.st.db, 50).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event == "integration.sync.paused" && !e.detail.contains(PASS)));
+    assert_eq!(api(&u, &bob, "POST", &id, "/resume").await.status, 403);
+    assert_eq!(api(&u, &admin, "POST", &id, "/resume").await.status, 200);
+    let v = api(&u, &admin, "GET", &id, "").await.json();
+    assert_eq!(v["settings"]["paused"], false);
+    assert_eq!(
+        v["mappings"].as_array().unwrap().len(),
+        1,
+        "the rest of the config is kept"
+    );
+
+    let off = "UPDATE integrations SET config = json_set(config, '$.direction', 'off')";
+    u.st.db.c().execute(off, []).unwrap();
+    assert_eq!(api(&u, &admin, "POST", &id, "/now").await.status, 400);
 }

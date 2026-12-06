@@ -350,6 +350,20 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
 - Audit: `integration.created`, `integration.updated`, `integration.deleted` (detail: name and
   relative path, never the absolute server path).
 
+### Nextcloud sync
+
+Owner-only (anyone else's integration is a `404`); `{id}` is a Nextcloud integration. Settings are
+edited with `PUT /integrations/{id}` (admin), as `direction`, `intervalMin`, `debounceMin`,
+`keepVersions` and `paused`. A background tick (30 s) runs the due mappings, one run per
+integration at a time; after a failed run the wait doubles per failure, up to 6 h.
+
+- `GET …/sync` → `{settings, running, mappings: [{id, remotePath, rmFolder, lastRun, counts, lastError, failures, nextDue, trashOk, held}]}`.
+- `POST …/sync/now` → `202` and the run goes on in the background; `409` while one is running, `400` when direction is `off`.
+- `POST …/sync/pause`, `POST …/sync/resume` (admin) → `{paused}`.
+- `GET …/sync/conflicts` → `[{rowid, mapping, path, docId, docName, lastSynced}]`; `POST …/sync/conflicts/{rowid}/dismiss` → `204` (`404` if it is none).
+- `GET …/sync/history?before=&limit=` (limit 1-200, default 50) → `{items, next}`, newest first; pass `next` as `before` for the following page.
+- Audit: a run that moves or trashes something logs `integration.sync` (counts only), pause and resume `integration.sync.paused` / `integration.sync.resumed`. The sync log is pruned with the audit log.
+
 ### Screenshare — STUB
 
 - `GET /screenshare/room` → `404 {"error":"no active session"}`. The page polls it every
