@@ -1,9 +1,11 @@
-//! Integrations, provider `localfs` only: web CRUD (docs/UI_API.md "Integrations") and the tablet
-//! browse/download/upload endpoints (docs/PROTOCOL.md 10.1). Table `integrations` lives in db.rs SCHEMA.
-//! Every path is confined to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`).
+//! Integrations: web CRUD (docs/UI_API.md "Integrations") and the tablet browse/download/upload
+//! endpoints (docs/PROTOCOL.md 10.1). Table `integrations` lives in db.rs SCHEMA. File access goes
+//! through `Provider`; the tablet JSON shapes are built here so every provider answers alike.
+//! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`).
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
 use crate::{audit, St};
+use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path as P, Query, State};
 use axum::http::{header, HeaderMap};
@@ -12,6 +14,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
+use futures::stream::BoxStream;
 use futures::StreamExt;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -20,9 +23,11 @@ use std::collections::HashMap;
 use std::io::ErrorKind::{AlreadyExists, NotFound};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-type R = Result<Response, Response>;
+mod localfs;
+use localfs::LocalFs;
+
+type R<T = Response> = Result<T, Response>;
 
 const LOCALFS: &str = "localfs";
 const ROOT_ID: &str = "root";
@@ -101,13 +106,13 @@ fn enc(rel: &str) -> String {
     URL_SAFE.encode(rel)
 }
 
-/// Tablet id → path under the integration dir (`root` = the dir itself).
-fn dec(base: &Path, id: &str) -> Option<PathBuf> {
+/// Tablet id → path relative to the integration folder (`root` = `""`). The provider validates it.
+fn dec(id: &str) -> Option<String> {
     if id == ROOT_ID {
-        return Some(base.to_path_buf());
+        return Some(String::new());
     }
     let s = String::from_utf8(URL_SAFE.decode(id).ok()?).ok()?;
-    resolve(base, s.strip_prefix('/').unwrap_or(&s))
+    Some(s.strip_prefix('/').unwrap_or(&s).to_string())
 }
 
 fn mime(name: &str) -> Option<(&str, &str, &'static str)> {
@@ -144,18 +149,84 @@ fn max_upload_mb() -> u64 {
         .unwrap_or(200)
 }
 
+// ---------- providers ----------
+
+/// A file as a provider lists it. `rel` is `/`-rooted under the integration folder.
+#[derive(Debug)]
+pub struct FileMeta {
+    pub rel: String,
+    pub name: String,
+    pub size: u64,
+    /// Unix seconds.
+    pub modified: i64,
+}
+
+#[derive(Debug)]
+pub struct Folder {
+    pub rel: String,
+    pub name: String,
+    pub files: Vec<FileMeta>,
+    pub folders: Vec<Folder>,
+}
+
+impl Folder {
+    fn new(rel: &str, name: &str) -> Self {
+        Folder {
+            rel: rel.into(),
+            name: name.into(),
+            files: vec![],
+            folders: vec![],
+        }
+    }
+}
+
+pub type ByteStream = BoxStream<'static, std::io::Result<Bytes>>;
+/// Upload body; an `Err` (bad body, size cap) aborts the upload with that response.
+pub type UploadStream = BoxStream<'static, Result<Bytes, Response>>;
+
+/// File access of one integration. `rel` is relative to the integration folder (`""` = the folder);
+/// a provider refuses anything outside it with 404. Errors are ready-to-send responses.
+#[async_trait]
+pub trait Provider: Send + Sync {
+    /// `rel` and `depth` levels below it; only PDF/EPUB files, no dot files.
+    async fn tree(&self, rel: &str, depth: u32) -> R<Folder>;
+    async fn meta(&self, rel: &str) -> R<FileMeta>;
+    /// Length and content stream of a file.
+    async fn open(&self, rel: &str) -> R<(u64, ByteStream)>;
+    /// Stores `body` as `stem.ext` in folder `dir`, never overwriting (`stem (2).ext`, ...).
+    /// Returns the new file's `rel` and its size.
+    async fn put_new(
+        &self,
+        dir: &str,
+        stem: &str,
+        ext: &str,
+        body: UploadStream,
+    ) -> R<(String, u64)>;
+}
+
+/// The user's integration and its provider.
+fn provider(st: &St, uid: &str, int: &str) -> R<(Integ, Box<dyn Provider>)> {
+    let i = one(st, uid, int)?;
+    let p: Box<dyn Provider> = match i.provider.as_str() {
+        LOCALFS => Box::new(LocalFs::new(st, &i.path)?),
+        _ => return Err(err_json(501, "provider not supported")),
+    };
+    Ok((i, p))
+}
+
 // ---------- storage ----------
 
 struct Integ {
     id: String,
     name: String,
+    provider: String,
     path: String,
     created: String,
 }
 
 impl Integ {
     fn ui(&self) -> Value {
-        json!({"ID": self.id, "Name": self.name, "Provider": LOCALFS, "Path": self.path})
+        json!({"ID": self.id, "Name": self.name, "Provider": self.provider, "Path": self.path})
     }
 }
 
@@ -168,6 +239,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Integ> {
     Ok(Integ {
         id: r.get(0)?,
         name: r.get(1)?,
+        provider: r.get(4)?,
         path,
         created: r.get(3)?,
     })
@@ -176,7 +248,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Integ> {
 fn all(st: &St, uid: &str) -> Result<Vec<Integ>, Response> {
     let c = st.db.c();
     let mut s = c
-        .prepare("SELECT id, name, config, created_at FROM integrations WHERE user_id = ?1 ORDER BY created_at, rowid")
+        .prepare("SELECT id, name, config, created_at, provider FROM integrations WHERE user_id = ?1 ORDER BY created_at, rowid")
         .map_err(e500)?;
     let v: rusqlite::Result<Vec<Integ>> = s.query_map([uid], row).map_err(e500)?.collect();
     v.map_err(e500)
@@ -186,7 +258,7 @@ fn one(st: &St, uid: &str, id: &str) -> Result<Integ, Response> {
     st.db
         .c()
         .query_row(
-            "SELECT id, name, config, created_at FROM integrations WHERE user_id = ?1 AND id = ?2",
+            "SELECT id, name, config, created_at, provider FROM integrations WHERE user_id = ?1 AND id = ?2",
             [uid, id],
             row,
         )
@@ -262,6 +334,7 @@ async fn create(
     let i = Integ {
         id: uuid(),
         name,
+        provider: LOCALFS.into(),
         path,
         created: now_rfc3339(),
     };
@@ -333,22 +406,20 @@ async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     Ok(Json(json!({ "integrations": v })).into_response())
 }
 
-/// The user's integration and its directory (canonical, inside the root).
-fn dir(st: &St, uid: &str, int: &str) -> Result<(Integ, PathBuf), Response> {
-    let i = one(st, uid, int)?;
-    let root = root(st).map_err(e500)?;
-    let d = resolve(&root, &i.path)
-        .filter(|d| d.is_dir())
-        .ok_or_else(|| err_json(404, "integration folder is missing"))?;
-    Ok((i, d))
-}
-
 fn folder(id: &str, name: &str) -> Value {
     json!({"folderID": id, "id": id, "name": name, "path": "", "files": [], "subFolders": []})
 }
 
+fn modified(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 /// Go `visitDir`: `rel` is `/`-rooted under `base`. Skips symlinks, dot files and non-PDF/EPUB files.
-fn visit(base: &Path, rel: &str, depth: u32, out: &mut Value) -> std::io::Result<()> {
+fn visit(base: &Path, rel: &str, depth: u32, out: &mut Folder) -> std::io::Result<()> {
     if depth == 0 {
         return Ok(());
     }
@@ -364,26 +435,42 @@ fn visit(base: &Path, rel: &str, depth: u32, out: &mut Value) -> std::io::Result
             continue;
         }
         let p = format!("{}/{name}", rel.trim_end_matches('/'));
-        let id = enc(&p);
         if ft.is_dir() {
-            let mut f = folder(&id, &name);
+            let mut f = Folder::new(&p, &name);
             visit(base, &p, depth - 1, &mut f)?;
-            out["subFolders"].as_array_mut().unwrap().push(f);
-        } else if let Some((stem, ext, m)) = mime(&name) {
+            out.folders.push(f);
+        } else if mime(&name).is_some() {
             let md = e.metadata()?;
-            let t = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .unwrap_or_default();
-            out["files"].as_array_mut().unwrap().push(json!({
-                "dateChanged": rfc3339(t.as_secs() as i64, None), "fileExtension": ext,
-                "fileID": id, "fileType": ext, "id": id, "name": stem,
-                "providedFileType": m, "supportedFileTypes": [m], "size": md.len(),
-                "sourceFileType": m}));
+            out.files.push(FileMeta {
+                rel: p,
+                name,
+                size: md.len(),
+                modified: modified(&md),
+            });
         }
     }
     Ok(())
+}
+
+/// Go `visitDir` output: the tablet folder object for `f`, with id `id`.
+fn folder_json(id: &str, name: &str, f: &Folder) -> Value {
+    let mut out = folder(id, name);
+    for x in &f.files {
+        let Some((stem, ext, m)) = mime(&x.name) else {
+            continue;
+        };
+        let id = enc(&x.rel);
+        out["files"].as_array_mut().unwrap().push(json!({
+            "dateChanged": rfc3339(x.modified, None), "fileExtension": ext,
+            "fileID": id, "fileType": ext, "id": id, "name": stem,
+            "providedFileType": m, "supportedFileTypes": [m], "size": x.size,
+            "sourceFileType": m}));
+    }
+    for s in &f.folders {
+        let sub = folder_json(&enc(&s.rel), &s.name, s);
+        out["subFolders"].as_array_mut().unwrap().push(sub);
+    }
+    out
 }
 
 fn nf() -> Response {
@@ -396,33 +483,25 @@ async fn browse(
     P((int, id)): P<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> R {
-    let (_, base) = dir(&st, &d.uid, &int)?;
-    let p = dec(&base, &id).filter(|p| p.is_dir()).ok_or_else(nf)?;
-    let rel = format!("/{}", p.strip_prefix(&base).map_err(|_| nf())?.display());
-    let name = if id == ROOT_ID {
-        "LocalFS root".to_string()
-    } else {
-        p.file_name().unwrap_or_default().to_string_lossy().into()
-    };
+    let (_, p) = provider(&st, &d.uid, &int)?;
+    let rel = dec(&id).ok_or_else(nf)?;
     let depth = q
         .get("folderDepth")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(1)
         .clamp(1, MAX_DEPTH);
-    let mut out = folder(&id, &name);
-    visit(&base, &rel, depth, &mut out).map_err(e500)?;
-    Ok(Json(out).into_response())
-}
-
-/// A file id → existing regular file inside the integration dir.
-fn file(st: &St, uid: &str, int: &str, id: &str) -> Result<PathBuf, Response> {
-    let (_, base) = dir(st, uid, int)?;
-    dec(&base, id).filter(|p| p.is_file()).ok_or_else(nf)
+    let f = p.tree(&rel, depth).await?;
+    let name = if id == ROOT_ID {
+        "LocalFS root"
+    } else {
+        f.name.as_str()
+    };
+    Ok(Json(folder_json(&id, name, &f)).into_response())
 }
 
 async fn metadata(State(st): State<St>, d: DevUser, P((int, id)): P<(String, String)>) -> R {
-    let p = file(&st, &d.uid, &int, &id)?;
-    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let (_, p) = provider(&st, &d.uid, &int)?;
+    let name = p.meta(&dec(&id).ok_or_else(nf)?).await?.name;
     let (m, ext) = mime(&name).map_or(("", ""), |(_, e, m)| (m, e));
     Ok(Json(
         json!({"id": id, "name": name, "thumbnail": "", "sourceFileType": m,
@@ -432,21 +511,8 @@ async fn metadata(State(st): State<St>, d: DevUser, P((int, id)): P<(String, Str
 }
 
 async fn download(State(st): State<St>, d: DevUser, P((int, id)): P<(String, String)>) -> R {
-    let p = file(&st, &d.uid, &int, &id)?;
-    let f = tokio::fs::File::open(&p).await.map_err(e500)?;
-    let len = f.metadata().await.map_err(e500)?.len();
-    let s = futures::stream::unfold(Some(f), |f| async move {
-        let mut f = f?;
-        let mut b = vec![0; 64 * 1024];
-        match f.read(&mut b).await {
-            Ok(0) => None,
-            Ok(n) => {
-                b.truncate(n);
-                Some((Ok(Bytes::from(b)), Some(f)))
-            }
-            Err(e) => Some((Err(e), None)),
-        }
-    });
+    let (_, p) = provider(&st, &d.uid, &int)?;
+    let (len, s) = p.open(&dec(&id).ok_or_else(nf)?).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -467,10 +533,8 @@ async fn upload(
     Query(q): Query<HashMap<String, String>>,
     body: Body,
 ) -> R {
-    let (i, base) = dir(&st, &d.uid, &int)?;
-    let folder = dec(&base, &folder_id)
-        .filter(|p| p.is_dir())
-        .ok_or_else(nf)?;
+    let (i, p) = provider(&st, &d.uid, &int)?;
+    let dir = dec(&folder_id).ok_or_else(nf)?;
     let ext: String = q
         .get("fileType")
         .map(String::as_str)
@@ -485,7 +549,7 @@ async fn upload(
     let stem = safe_name(q.get("name").map(String::as_str).unwrap_or(""));
     let mb = max_upload_mb();
     let cap = mb.saturating_mul(1 << 20);
-    let too_big = || err_json(413, format!("File is larger than {mb} MB."));
+    let too_big = move || err_json(413, format!("File is larger than {mb} MB."));
     let declared = h
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
@@ -493,32 +557,21 @@ async fn upload(
         return Err(too_big());
     }
 
-    // stream to a temp file next to the target, then link it in under a free name
-    let tmp = folder.join(format!(".upload-{}.tmp", uuid()));
-    let mut f = tokio::fs::File::create(&tmp).await.map_err(e500)?;
+    // the cap is enforced here, so every provider gets a body that stops at the limit
     let mut size = 0u64;
-    let mut s = body.into_data_stream();
-    let res = async {
-        while let Some(c) = s.next().await {
+    let s = body
+        .into_data_stream()
+        .map(move |c| {
             let c = c.map_err(|e| err_json(400, e))?;
             size += c.len() as u64;
             if size > cap {
                 return Err(too_big());
             }
-            f.write_all(&c).await.map_err(e500)?;
-        }
-        f.sync_all().await.map_err(e500)
-    }
-    .await;
-    drop(f);
-    let placed = match res {
-        Ok(()) => place(&tmp, &folder, &stem, &ext),
-        Err(r) => Err(r),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    let target = placed?;
+            Ok(c)
+        })
+        .boxed();
+    let (rel, size) = p.put_new(&dir, &stem, &ext, s).await?;
 
-    let rel = format!("/{}", target.strip_prefix(&base).map_err(e500)?.display());
     let detail = format!("{:?} {:?} {size} bytes", i.name, rel);
     audit::log(&st.db, &d.uid, &ip(peer, &h), "integration.upload", &detail);
     Ok(Json(json!({ "id": enc(&rel) })).into_response())
