@@ -462,7 +462,7 @@ pub fn pdf(pages: &[(Option<Page>, String)]) -> Vec<u8> {
     labelled_pdf(pages, &[])
 }
 
-/// `pdf` with `labels[i]` printed in grey at the foot of page i.
+/// `pdf` with `labels[i]` printed in grey in a band added below page i, clear of its ink.
 pub fn labelled_pdf(pages: &[(Option<Page>, String)], labels: &[String]) -> Vec<u8> {
     let mut objs: Vec<Vec<u8>> = vec![
         vec![],
@@ -482,13 +482,14 @@ pub fn labelled_pdf(pages: &[(Option<Page>, String)], labels: &[String]) -> Vec<
             .iter()
             .flat_map(|s| s.pts.iter().map(|q| q.1 + s.width))
             .chain(p.text.iter().map(|t| t.y + lines.len() as f32 * LH))
-            .fold(H, f32::max);
+            .fold(H, f32::max)
+            + labels.get(i).map_or(0.0, |_| LH);
         let mut c = format!("{PT} 0 0 {} 0 {} cm 1 J 1 j\n", -PT, h * PT);
         template(&mut c, tpl, h);
         ink(&mut c, p, &lines, "A", "F1");
         if let Some(l) = labels.get(i) {
             // the page is drawn upside down (`cm` above): the text matrix turns it back
-            let y = h - FS;
+            let y = h - FS * 0.6;
             c += &format!(
                 "BT 0.5 g /F1 {FS} Tf 1 0 0 -1 {FS} {y:.1} Tm {} Tj ET\n",
                 pdf_str(l)

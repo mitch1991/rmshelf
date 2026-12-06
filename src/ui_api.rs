@@ -564,10 +564,27 @@ async fn read_pages(
         .collect()
 }
 
+/// Why the tablet's ink could not be drawn. `retry`: it may work next time (no free worker, a
+/// failed read); otherwise it fails the same way until the document changes.
+#[derive(Debug)]
+pub struct InkError {
+    pub retry: bool,
+    pub why: String,
+}
+
+impl From<Response> for InkError {
+    fn from(r: Response) -> Self {
+        let why = format!("a file of the document could not be read ({})", r.status());
+        InkError { retry: true, why }
+    }
+}
+
 /// PDF document `id` (index blob `hash`, original `pdf`) with the tablet's ink drawn on, cached
 /// like `notebook_pdf`. `None`: no page carries ink, so the original is the version as it is.
-/// A PDF over the size cap or one the renderer cannot read is a 500 (logged), never the original
-/// passed off as annotated. lopdf runs in a child process (`annotate::isolated`).
+/// A PDF over the size cap or one the renderer cannot read is an error (logged), never the
+/// original passed off as annotated. lopdf runs in a child process (`annotate::isolated`).
+/// `store`: cache the PDF; the empty no-ink/failed markers are always written, so each edit (a
+/// new index hash) is read and annotated at most once, by downloads and the sync alike.
 pub async fn annotated_pdf(
     st: &St,
     uid: &str,
@@ -576,7 +593,7 @@ pub async fn annotated_pdf(
     files: &[Entry],
     pdf: &Entry,
     store: bool,
-) -> Result<Option<Vec<u8>>, Response> {
+) -> Result<Option<Vec<u8>>, InkError> {
     let Some(content) = files.iter().find(|f| f.name.ends_with(".content")) else {
         return Ok(None);
     };
@@ -585,31 +602,36 @@ pub async fn annotated_pdf(
     if rms.iter().all(Option::is_none) {
         return Ok(None); // never written on: no PDF read at all
     }
-    let err = || err_json(500, "export failed: the PDF could not be annotated");
-    // markers, so that each edit (a new index hash) is read and annotated at most once
+    let failed = |retry, why: String| {
+        tracing::warn!(doc = id, "annotating the PDF failed: {why}");
+        InkError { retry, why }
+    };
     let exists = async |ext| tokio::fs::try_exists(cache_file(st, hash, ext)).await;
     if let Ok(b) = tokio::fs::read(cache_file(st, hash, "pdf")).await {
         return Ok(Some(b));
     } else if exists(NO_INK).await.unwrap_or(false) {
         return Ok(None);
     } else if exists(FAILED).await.unwrap_or(false) {
-        return Err(err());
+        let why = "the PDF could not be annotated (an earlier try failed)";
+        return Err(InkError {
+            retry: false,
+            why: why.into(),
+        });
     }
     let raw = read_pages(st, uid, rms).await?;
     let page = |b: &Option<Bytes>| b.as_deref().and_then(notebook::page);
     if !raw.iter().any(|b| page(b).is_some_and(|p| p.has_ink())) {
-        if store {
-            cache_put(st, hash, NO_INK, b"").await;
-        }
+        cache_put(st, hash, NO_INK, b"").await;
         return Ok(None);
     }
-    let failed = |e: String| {
-        tracing::warn!(doc = id, "annotating the PDF failed: {e}");
-        err()
-    };
     // the index entry's size is the tablet's word for it, so the blob is measured as well
     let cap = crate::integrations::max_upload_mb().saturating_mul(1 << 20);
-    let over = |n: u64| failed(format!("{n} bytes, over the {cap} byte cap"));
+    let over = |n: u64| {
+        failed(
+            false,
+            format!("the PDF is {n} bytes, over the {cap} byte cap"),
+        )
+    };
     if pdf.size > cap {
         return Err(over(pdf.size));
     }
@@ -618,16 +640,18 @@ pub async fn annotated_pdf(
         return Err(over(original.len() as u64));
     }
     let pages: Vec<_> = ids.into_iter().map(|p| p.1).zip(raw).collect();
-    let out = crate::integrations::TmpFile(blobs::tmp(st).map_err(e500)?);
+    let tmp = blobs::tmp(st).map_err(|e| failed(true, format!("no temp file: {e}")))?;
+    let out = crate::integrations::TmpFile(tmp);
     let pdf = crate::annotate::isolated(&original, &pages, landscape, &out.0).await;
     let pdf = match pdf {
         Ok(pdf) => pdf,
-        Err(WorkerError::Busy) => return Err(failed("no free worker".into())),
+        Err(WorkerError::Busy) => return Err(failed(true, "no free annotation worker".into())),
         Err(WorkerError::Failed(e)) => {
-            if store {
-                cache_put(st, hash, FAILED, b"").await;
-            }
-            return Err(failed(e));
+            cache_put(st, hash, FAILED, b"").await;
+            return Err(failed(
+                false,
+                format!("the PDF could not be annotated: {e}"),
+            ));
         }
     };
     if let (Some(b), true) = (&pdf, store) {
@@ -644,7 +668,7 @@ pub async fn epub_ink_pdf(
     uid: &str,
     id: &str,
     files: &[Entry],
-) -> Result<Option<Vec<u8>>, Response> {
+) -> Result<Option<Vec<u8>>, InkError> {
     let Some(content) = files.iter().find(|f| f.name.ends_with(".content")) else {
         return Ok(None);
     };

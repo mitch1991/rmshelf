@@ -535,8 +535,9 @@ async fn ink_on_an_epub_goes_as_a_pdf_of_its_inked_pages() {
     ];
     raw(&u, "e", "Book", &files).await;
     let r = run_with(&u, &f, json!({})).await;
-    assert_eq!((r.exported, r.failed), (1, 0));
-    assert_eq!(names(&f).len(), 1, "never the EPUB: {:?}", names(&f));
+    assert_eq!((r.exported, r.failed), (2, 0));
+    assert_eq!(names(&f).len(), 2, "{:?}", names(&f));
+    assert_eq!(data(&f, "Book.epub"), b"epub", "the book itself goes too");
     let v = version(&f, "Book");
     let ps = v.get_pages();
     assert_eq!(ps.len(), 1, "only the page with ink");
@@ -546,6 +547,36 @@ async fn ink_on_an_epub_goes_as_a_pdf_of_its_inked_pages() {
         "its page number on the tablet: {c}"
     );
     assert_eq!(run_with(&u, &f, json!({})).await.exported, 0, "no echo");
+}
+
+#[tokio::test]
+async fn a_pdf_the_ink_cannot_be_drawn_on_is_skipped_once_per_edit() {
+    let (u, f) = (ui(), Fake::start().await);
+    let bad = b"%PDF-1.7 not really";
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/a.pdf", Some(bad));
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 0, 0, 0, 0]);
+    let a = docs(&u).await["a"].0.clone();
+    let (content, ink) = (pages("pdf", &["p"]), crate::notebook::tests::v6());
+    let files = [(".content", &content[..]), (".pdf", bad), ("/p.rm", &ink)];
+    raw(&u, &a, "a", &files).await;
+    // never on Nextcloud yet: the original still goes
+    raw(&u, "b", "b", &files).await;
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.exported, r.skipped, r.failed), (1, 1, 0));
+    assert_eq!(data(&f, "b.pdf"), bad);
+    assert_eq!(names(&f).len(), 2, "no version: {:?}", names(&f));
+    let cache = u.st.cfg.datadir.join("export-cache");
+    let marked = || std::fs::read_dir(&cache).unwrap().count();
+    assert_eq!(marked(), 2, "a failed marker per edit");
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!(
+        (r.exported, r.skipped, r.failed),
+        (0, 1, 0),
+        "not tried again"
+    );
+    let q = "SELECT count(*) FROM nc_sync_log WHERE detail LIKE '%could not be annotated%'";
+    assert_eq!(one::<i64>(&u, q), 3, "the cause is logged");
 }
 
 #[tokio::test]
