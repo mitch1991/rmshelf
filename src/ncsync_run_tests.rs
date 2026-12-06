@@ -1,6 +1,6 @@
 //! A Nextcloud sync run (ncsync_run.rs) against the fake WebDAV server.
 use crate::integrations::nextcloud::Cfg;
-use crate::ncsync_run::run_once;
+use crate::ncsync_run::{run_once, Report};
 use crate::sync::{self, Entry};
 use crate::test_util_ui::{ui, Ui};
 use crate::webdav_fake::{Fake, PASS, USER};
@@ -15,22 +15,15 @@ fn cfg(f: &Fake) -> Cfg {
     serde_json::from_value(c).unwrap()
 }
 
-/// `[paired, imported, moved, trashed, skipped, waiting, to_nextcloud, failed]`; the text file
-/// is always skipped.
+/// `[paired, imported, moved, trashed, skipped, waiting, exported, failed]`; the text file is
+/// always skipped.
 async fn run(u: &Ui, f: &Fake) -> [u32; 8] {
     let c = cfg(f);
     let r = run_once(&u.st, UID, "i1", &c, &c.mappings[0])
         .await
         .unwrap();
     [
-        r.paired,
-        r.imported,
-        r.moved,
-        r.trashed,
-        r.skipped,
-        r.waiting,
-        r.to_nextcloud,
-        r.failed,
+        r.paired, r.imported, r.moved, r.trashed, r.skipped, r.waiting, r.exported, r.failed,
     ]
 }
 
@@ -50,8 +43,23 @@ async fn doc(u: &Ui, id: &str, name: &str, data: Option<&[u8]>, parent: &str) {
             sync::write_doc(st, UID, id, vec![m.unwrap()]).await
         }
     };
-    let e = &e.unwrap();
-    let r = sync::commit(st, UID, "t", |mut es: Vec<Entry>| async move {
+    add(u, e.unwrap()).await;
+}
+
+/// A doc of `files` (name suffix, bytes) and its metadata, in the library's top folder.
+async fn raw(u: &Ui, id: &str, name: &str, files: &[(&str, &[u8])]) {
+    let m = sync::metadata(name, "DocumentType", "");
+    let mut es = vec![sync::file_entry(&u.st, UID, &format!("{id}.metadata"), m).await];
+    for (x, b) in files {
+        es.push(sync::file_entry(&u.st, UID, &format!("{id}{x}"), b.to_vec()).await);
+    }
+    let es = es.into_iter().collect::<Result<_, _>>().unwrap();
+    add(u, sync::write_doc(&u.st, UID, id, es).await.unwrap()).await;
+}
+
+async fn add(u: &Ui, e: Entry) {
+    let e = &e;
+    let r = sync::commit(&u.st, UID, "t", |mut es: Vec<Entry>| async move {
         es.retain(|x| x.name != e.name);
         es.push(e.clone());
         Ok(es)
@@ -91,8 +99,9 @@ async fn first_run_pairs_by_path_and_counts_the_rest() {
     assert_eq!(run(&u, &f).await, [3, 1, 0, 0, 1, 0, 1, 0]);
     let q = "SELECT doc_parent FROM nc_sync WHERE remote_path = 'Sub/n.pdf'";
     assert_eq!(one::<String>(&u, q), "sub");
-    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 4);
-    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0], "pairs once");
+    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 5);
+    assert!(f.get("Books/mine.pdf").is_some());
+    assert_eq!(run(&u, &f).await, QUIET, "pairs and exports once");
 }
 
 #[tokio::test]
@@ -114,8 +123,8 @@ async fn changes_on_both_sides_are_detected() {
     assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
     assert_eq!(docs(&u).await["a2"].0, "a");
 
-    // a is now annotated here (a version for Nextcloud, not applied yet); b's old version,
-    // which tracks rmshelf only, went to the trash here
+    // a is now edited here (a version for Nextcloud); b's old version, which tracks rmshelf
+    // only, went to the trash here
     let seen = "SELECT seen_hash FROM nc_sync WHERE doc_id = 'a'";
     let before: String = one(&u, seen);
     doc(&u, "a", "a2", Some(b"%PDF a, annotated"), "").await;
@@ -129,8 +138,9 @@ async fn changes_on_both_sides_are_detected() {
 
     // b's old version's row was dropped; deleted there, its new version goes to the trash here
     f.dav().delete("Books/Sub/b.pdf", None).await.unwrap();
-    assert_eq!(run(&u, &f).await, [0, 0, 0, 1, 1, 0, 1, 0]);
-    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 3);
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 1, 1, 0, 0, 0]);
+    // a's old Nextcloud file now tracks Nextcloud only, a its version
+    assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 4);
     let v = docs(&u).await.into_values().find(|d| d.1 == "trash");
     assert!(v.is_some(), "b's new version is in the trash");
 }
@@ -329,4 +339,141 @@ async fn an_unchanged_folder_is_not_listed_again() {
         .put("Books/Sub/b.epub", Some(b"epub b3"));
     assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
     assert_eq!(run(&u, &f).await, QUIET);
+}
+
+/// One run with `extra` laid over the test config.
+async fn run_with(u: &Ui, f: &Fake, extra: serde_json::Value) -> Report {
+    let mut c = serde_json::to_value(cfg(f)).unwrap();
+    for (k, v) in extra.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    let c: Cfg = serde_json::from_value(c).unwrap();
+    run_once(&u.st, UID, "i1", &c, &c.mappings[0])
+        .await
+        .unwrap()
+}
+
+/// Nextcloud file names below the mapped folder.
+fn names(f: &Fake) -> Vec<String> {
+    let fs = f.fs.lock().unwrap();
+    let ks = fs.nodes.keys().filter_map(|k| k.strip_prefix("Books/"));
+    ks.map(String::from).collect()
+}
+
+fn data(f: &Fake, p: &str) -> Vec<u8> {
+    f.get(&format!("Books/{p}")).unwrap().data.unwrap()
+}
+
+const NOTEBOOK: &[u8] = br#"{"fileType":"notebook","pages":["p1"]}"#;
+const EMPTY: &[u8] = br#"{"fileType":"notebook"}"#;
+
+#[tokio::test]
+async fn new_docs_are_exported_never_over_a_nextcloud_file() {
+    let (u, f) = (ui(), Fake::start().await);
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/x.pdf", Some(b"%PDF x"));
+    doc(&u, "notes", "Notes", None, "").await;
+    doc(&u, "p", "p", Some(b"%PDF p"), "notes").await;
+    doc(&u, "x1", "x", Some(b"%PDF x"), "").await;
+    doc(&u, "x2", "x", Some(b"%PDF y"), "").await;
+    doc(&u, "s", " a/b\\c ", Some(b"%PDF s"), "").await;
+    raw(&u, "empty", "empty", &[(".content", EMPTY)]).await;
+    let epub = sync::content("epub");
+    let e = [(".content", epub.as_bytes()), (".epub", b"epub")];
+    raw(&u, "e", "e", &e).await;
+    raw(&u, "nb", "nb", &[(".content", NOTEBOOK)]).await;
+    let pdf = sync::content("pdf");
+    let ann = [
+        (".content", pdf.as_bytes()),
+        (".pdf", b"%PDF"),
+        ("/p1.rm", b"x"),
+    ];
+    raw(&u, "ann", "ann", &ann).await;
+
+    // one x pairs with x.pdf (same size), the other finds the name taken; no pages: skipped
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.paired, r.exported, r.skipped, r.failed), (1, 6, 2, 0));
+    let want = [
+        "Notes",
+        "Notes/p.pdf",
+        "a_b_c.pdf",
+        "e.epub",
+        "nb.pdf",
+        "x (2).pdf",
+        "x.pdf",
+    ];
+    assert_eq!(names(&f), want, "the annotated PDF waits for PR7/PR8");
+    assert_eq!(data(&f, "x.pdf"), b"%PDF x", "never written over");
+    assert_eq!(data(&f, "Notes/p.pdf"), b"%PDF p");
+    assert_eq!(data(&f, "e.epub"), b"epub");
+    assert!(data(&f, "nb.pdf").starts_with(b"%PDF-"), "rendered");
+    let q = "SELECT count(*) FROM nc_sync WHERE origin = 'rmshelf' AND remote_fileid IS NOT NULL";
+    assert_eq!(one::<i64>(&u, q), 6);
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.exported, r.skipped, r.failed), (0, 2, 0), "no echo");
+}
+
+#[tokio::test]
+async fn edits_on_both_sides_give_two_versions_on_both_sides() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    doc(&u, &a, "a", Some(b"%PDF a, mine"), "").await;
+    f.fs.lock()
+        .unwrap()
+        .put("Books/a.pdf", Some(b"%PDF a, theirs"));
+    let r = run_with(&u, &f, json!({})).await;
+    assert_eq!((r.imported, r.exported, r.failed), (1, 1, 0));
+    let v = names(&f).into_iter().find(|n| n.starts_with("a (rmshelf "));
+    let v = v.expect("a version beside a.pdf");
+    assert!(v.ends_with(" UTC).pdf") && v.len() == "a (rmshelf 2026-12-06 10.00 UTC).pdf".len());
+    assert_eq!(data(&f, &v), b"%PDF a, mine");
+    assert_eq!(data(&f, "a.pdf"), b"%PDF a, theirs");
+    let d = docs(&u).await;
+    assert_eq!(d["a"].0, a, "the edited doc stays");
+    assert!(d.keys().any(|n| n.starts_with("a (Nextcloud ")));
+    let q = "SELECT count(*) FROM nc_sync WHERE status = 'conflict'";
+    assert_eq!(one::<i64>(&u, q), 2);
+    assert_eq!(run(&u, &f).await, QUIET);
+}
+
+#[tokio::test]
+async fn an_edit_is_exported_once_it_settled() {
+    let (u, f) = imported().await;
+    raw(&u, "nb", "nb", &[(".content", NOTEBOOK)]).await;
+    let wait = json!({"debounceMin": 10});
+    let r = run_with(&u, &f, wait.clone()).await;
+    assert_eq!(r.waiting, 1, "a new doc waits too");
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0]);
+    let nb = [(".content", NOTEBOOK), ("/p1.rm", b"a stroke")];
+    raw(&u, "nb", "nb", &nb).await;
+    let r = run_with(&u, &f, wait.clone()).await;
+    assert_eq!((r.waiting, r.exported), (1, 0));
+    let q = "UPDATE nc_sync SET seen_at = seen_at - 600";
+    u.st.db.c().execute(q, []).unwrap();
+    let r = run_with(&u, &f, wait.clone()).await;
+    assert_eq!((r.waiting, r.exported, r.failed), (0, 1, 0));
+    assert!(names(&f).iter().any(|n| n.starts_with("nb (rmshelf ")));
+    assert!(
+        data(&f, "nb.pdf").starts_with(b"%PDF-"),
+        "the old one stays"
+    );
+    assert_eq!(run_with(&u, &f, wait).await.exported, 0);
+}
+
+#[tokio::test]
+async fn one_way_a_version_lands_beside_the_renamed_nextcloud_file() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    f.dav()
+        .mv("Books/a.pdf", "Books/Sub/a2.pdf", None)
+        .await
+        .unwrap();
+    doc(&u, &a, "a", Some(b"%PDF a, mine"), "").await;
+    let r = run_with(&u, &f, json!({"direction": "rm_to_nc"})).await;
+    assert_eq!((r.moved, r.exported, r.failed), (0, 1, 0));
+    let v = names(&f)
+        .into_iter()
+        .find(|n| n.starts_with("Sub/a (rmshelf "));
+    assert_eq!(data(&f, &v.expect("beside Sub/a2.pdf")), b"%PDF a, mine");
+    assert_eq!(data(&f, "Sub/a2.pdf"), b"%PDF a");
 }

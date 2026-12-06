@@ -1,7 +1,8 @@
 //! One sync run of one Nextcloud mapping: scan both sides, pair items with their `nc_sync` rows
 //! (Nextcloud by fileid, rmshelf by doc id), `decide`, and apply Nextcloud's changes to rmshelf
-//! (new files and versions, moves, trash) in batched `sync::commit`s (one SyncComplete each).
-//! Nextcloud-side ops are counted until their executor lands (PR6).
+//! (new files and versions, moves, trash) in batched `sync::commit`s (one SyncComplete each),
+//! and rmshelf's new docs and versions to Nextcloud. Nextcloud moves and deletes are counted
+//! until their executor lands (PR6b).
 //!
 //! Restart safety: an import's row is `pending` with the new doc's id until after the commit; a
 //! leftover one adopts that doc, or redoes the import under the same id: never a duplicate.
@@ -10,8 +11,9 @@ use crate::integrations::{max_upload_mb, TmpFile};
 use crate::ncsync::*;
 use crate::sync::{self, DocInfo, Entry};
 use crate::util::*;
-use crate::webdav::Dav;
-use crate::{blobs, St};
+use crate::webdav::{Dav, DavError, Put};
+use crate::{blobs, ui_api, St};
+use axum::body::Bytes;
 use futures::StreamExt;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ use tokio::io::AsyncWriteExt;
 const MAX_DEPTH: usize = 16;
 const BATCH: usize = 200;
 const BIG: &str = "the file is larger than INTEGRATIONS_MAX_UPLOAD_MB";
+const NO_PAGES: &str = "the notebook has no pages";
 const DROP: &str = "DELETE FROM nc_sync WHERE id = ?1";
 
 #[derive(Default, Debug, PartialEq, serde::Serialize)]
@@ -31,6 +34,8 @@ pub struct Report {
     pub trashed: u32,
     pub skipped: u32,
     pub waiting: u32,
+    pub exported: u32,
+    /// Nextcloud-side moves and deletes, not applied yet
     pub to_nextcloud: u32,
     pub failed: u32,
 }
@@ -43,6 +48,8 @@ struct DbRow {
     fileid: Option<String>,
     size: u64,
     lineage: String,
+    /// `origin` is rmshelf: an export created it (written on insert only)
+    ours: bool,
     row: Row,
 }
 
@@ -83,6 +90,17 @@ impl What {
     }
 }
 
+/// What an export reads: the doc's index blob, its files and its payload's extension (`None`:
+/// a notebook, rendered).
+struct Src {
+    index: String,
+    files: Vec<Entry>,
+    ext: Option<String>,
+}
+
+/// A live doc, its path below the mapped folder and what an export reads.
+type Lo = (Local, String, Src);
+
 type Docs = HashMap<String, DocInfo>;
 /// Nextcloud folder path → its doc.
 type Dirs = HashMap<String, String>;
@@ -103,6 +121,8 @@ struct Run<'a> {
     trashing: HashSet<String>,
     /// Doc → parent in the library, as the run found it.
     parents: HashMap<String, String>,
+    /// Synced folder doc → its Nextcloud path now: where an export goes.
+    rdirs: HashMap<String, String>,
 }
 
 const STATUS: [(Status, &str); 6] = [
@@ -128,6 +148,25 @@ fn stem(r: &Remote) -> String {
     match r.kind {
         Kind::Folder => b.into(),
         Kind::File => b.rsplit_once('.').map_or(b, |(s, _)| s).into(),
+    }
+}
+
+/// A doc name as a Nextcloud name: no `/` or control characters, and no dot file (a scan skips
+/// those, so it would be exported again on every run).
+fn safe(name: &str) -> String {
+    let bad = |c: char| matches!(c, '/' | '\\') || c.is_control();
+    let s: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
+    let mut s = s.trim().to_string();
+    if s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    // Nextcloud allows 255 bytes: room for a version suffix, ` (n)` and the extension
+    while s.len() > 200 {
+        s.pop();
+    }
+    match s.trim_end() {
+        "" => "Untitled".into(),
+        t => t.into(),
     }
 }
 
@@ -180,6 +219,7 @@ pub async fn run_once(
         steps: vec![],
         trashing: HashSet::new(),
         parents: HashMap::new(),
+        rdirs: HashMap::new(),
     };
     let r = run.go(cfg).await;
     let e = r.as_ref().err();
@@ -211,6 +251,7 @@ impl Run<'_> {
         let mut rows = self.rows().map_err(err)?;
         let (rems, listed) = self.remote(&dav, &rows).await?;
         let (locs, all) = self.local().await?;
+        self.rdirs = HashMap::from([(self.map.rm_folder.clone(), String::new())]);
         self.parents = all
             .values()
             .map(|d| (d.id.clone(), d.parent.clone()))
@@ -252,10 +293,11 @@ impl Run<'_> {
         for id in locs.keys().filter(|id| !seen_l.contains(*id)) {
             items.push((None, None, Some(id.clone())));
         }
-        // parents first, so a folder is in the library before what goes into it
+        // parents first, so a folder is on the other side before what goes into it
         let depth = |i: &Item| {
             let p = i.1.map(|r| r.r.path.clone());
-            p.or_else(|| i.0.as_ref()?.row.remote_path.clone())
+            let p = p.or_else(|| i.0.as_ref()?.row.remote_path.clone());
+            p.or_else(|| Some(locs.get(i.2.as_ref()?)?.1.clone()))
                 .map_or(0, |p| p.matches('/').count())
         };
         items.sort_by_key(depth);
@@ -267,6 +309,7 @@ impl Run<'_> {
             // is new below it, one trashed or moved out here nothing
             if let (Some(r), Some(d)) = (r.filter(|r| r.r.kind == Kind::Folder), &l) {
                 dirs.insert(r.r.path.clone(), d.clone());
+                self.rdirs.insert(d.clone(), r.r.path.clone());
             }
             match decide(x.as_ref().map(|x| &x.row), r.map(|r| &r.r), lo, &cx) {
                 Action::None => {}
@@ -321,8 +364,17 @@ impl Run<'_> {
                                 }
                                 self.steps.push((edit, fin, What::Trash));
                             }
+                            (Op::Export | Op::ExportVersion, _, Some((_, id))) => {
+                                let flags = [op == Op::ExportVersion, conflict];
+                                self.export(&dav, &mut cur, r, (id, &locs[id]), flags).await
+                            }
                             (
-                                Op::Import | Op::ImportVersion | Op::MoveLocal | Op::TrashLocal,
+                                Op::Import
+                                | Op::ImportVersion
+                                | Op::MoveLocal
+                                | Op::TrashLocal
+                                | Op::Export
+                                | Op::ExportVersion,
                                 ..,
                             ) => self.fail("apply", path, "the item is missing on one side"),
                             _ => self.rep.to_nextcloud += 1,
@@ -388,7 +440,7 @@ impl Run<'_> {
         let c = self.st.db.c();
         let mut s = c.prepare(
             "SELECT id, remote_fileid, remote_path, remote_etag, doc_id, doc_hash, doc_parent,
-             doc_name, status, seen_hash, seen_at, kind, remote_size, lineage
+             doc_name, status, seen_hash, seen_at, kind, remote_size, lineage, origin
              FROM nc_sync WHERE integration_id = ?1 AND mapping_id = ?2",
         )?;
         let q = s.query_map([self.int, &self.map.id], |x| {
@@ -399,6 +451,7 @@ impl Run<'_> {
                 fileid: x.get(1)?,
                 size: x.get::<_, Option<i64>>(12)?.unwrap_or(0) as u64,
                 lineage: x.get(13)?,
+                ours: x.get::<_, String>(14)? == "rmshelf",
                 row: Row {
                     remote_path: x.get(2)?,
                     remote_etag: x.get(3)?,
@@ -430,12 +483,14 @@ impl Run<'_> {
         let status = STATUS.iter().find(|s| s.0 == r.status);
         let status = status.map_or("ok", |s| s.1);
         let kind = ["file", "folder"][(x.kind == Kind::Folder) as usize];
+        let origin = ["nextcloud", "rmshelf"][x.ours as usize];
+        let n = cols.len() + 2;
         c.execute(
-            &format!("INSERT INTO nc_sync(id, {COLS}, origin) VALUES (?1, {}, 'nextcloud') ON CONFLICT(id) DO UPDATE SET {}",
+            &format!("INSERT INTO nc_sync(id, {COLS}, origin) VALUES (?1, {}, ?{n}) ON CONFLICT(id) DO UPDATE SET {}",
                      ph.join(", "), set.join(", ")),
             params![x.id, kind, x.fileid, r.remote_path, r.remote_etag, x.size as i64, r.doc_id,
                     r.doc_hash, r.doc_parent, r.doc_name, x.lineage, status, r.seen_hash,
-                    r.seen_at, now_rfc3339(), self.int, self.map.id],
+                    r.seen_at, now_rfc3339(), self.int, self.map.id, origin],
         )?;
         Ok(x.id.unwrap_or_else(|| c.last_insert_rowid()))
     }
@@ -525,8 +580,9 @@ impl Run<'_> {
             return None;
         }
         *cur = sup;
-        if r.r.kind == Kind::Folder {
-            dirs.extend(new.row.doc_id.clone().map(|d| (r.r.path.clone(), d)));
+        if let Some(d) = new.row.doc_id.clone().filter(|_| r.r.kind == Kind::Folder) {
+            self.rdirs.insert(d.clone(), r.r.path.clone());
+            dirs.insert(r.r.path.clone(), d);
         }
         Some(new)
     }
@@ -544,6 +600,192 @@ impl Run<'_> {
             }
             Err(e) => self.fail("import", Some(&r.r.path), &e),
         }
+    }
+
+    /// Writes doc `id` to Nextcloud as a new file (a folder: MKCOL), never over anything, and
+    /// records what the server answered in the same step: the next run sees no change. A version
+    /// goes beside the Nextcloud file `r` where it is now, else into the folder of the doc's
+    /// parent; the row it takes over from then tracks Nextcloud only.
+    async fn export(
+        &mut self,
+        dav: &Dav,
+        cur: &mut DbRow,
+        r: Option<&Rem>,
+        (id, (l, rel, src)): (&str, &Lo),
+        [version, conflict]: [bool; 2],
+    ) {
+        // annotations cannot be drawn into the original yet (PR7/PR8): held back, counted
+        if src.ext.is_some() && src.files.iter().any(|f| f.name.ends_with(".rm")) {
+            self.rep.skipped += 1;
+            return;
+        }
+        let dir = match r {
+            Some(r) => Some(r.r.path.rsplit_once('/').map_or("", |d| d.0).to_string()),
+            None => self.rdirs.get(&l.parent).cloned(),
+        };
+        let Some(dir) = dir else {
+            return self.fail("export", Some(rel), "its folder is not synced");
+        };
+        let lin = match cur.lineage.as_str() {
+            "" => lineage(&l.name),
+            s => s.to_string(),
+        };
+        let now = now().as_secs() as i64;
+        let stem = match version {
+            true => version_name(&safe(&lin), Side::Rmshelf, now)
+                .trim_end_matches(".pdf")
+                .into(),
+            false => safe(&l.name),
+        };
+        let res = match (l.kind, src.ext.as_deref().unwrap_or("pdf")) {
+            (Kind::Folder, _) => self.create(dav, &dir, &stem, None).await,
+            (Kind::File, ext) => match self.body(id, src).await {
+                Ok(b) => self.create(dav, &dir, &stem, Some((ext, b))).await,
+                Err(e) => Err(e),
+            },
+        };
+        let (path, fileid, etag, size) = match res {
+            Ok(x) => x,
+            // it would fail the same way every run: counted and logged, no failure
+            Err(e) if e == BIG || e == NO_PAGES => {
+                self.rep.skipped += 1;
+                return self.log("export", Some(rel), Some(&e));
+            }
+            Err(e) => return self.fail("export", Some(rel), &e),
+        };
+        let mut old = None;
+        let mut new = match version && cur.fileid.is_some() {
+            true => {
+                // the Nextcloud file stays as it is; its etag stays too, so an edit there that
+                // was not imported is still seen
+                let mut sup = cur.clone();
+                sup.row = Row {
+                    remote_path: r.map(|r| r.r.path.clone()).or(sup.row.remote_path),
+                    remote_etag: sup.row.remote_etag,
+                    status: Status::Superseded,
+                    ..Default::default()
+                };
+                old = Some(sup);
+                DbRow::default()
+            }
+            false => cur.clone(),
+        };
+        (new.kind, new.fileid, new.size, new.lineage) = (l.kind, Some(fileid), size, lin);
+        new.ours |= new.id.is_none();
+        (new.row.remote_path, new.row.remote_etag) = (Some(path.clone()), etag);
+        (new.row.doc_id, new.row.doc_name) = (Some(id.into()), Some(l.name.clone()));
+        new.row.doc_parent = Some(l.parent.clone());
+        let h = Some(l.hash.clone());
+        (new.row.doc_hash, new.row.seen_hash, new.row.seen_at) = (h.clone(), h, now);
+        new.row.status = [Status::Ok, Status::Conflict][conflict as usize];
+        let res = self.st.db.c().transaction().and_then(|tx| {
+            old.as_ref().map(|o| self.put(&tx, o)).transpose()?;
+            new.id = Some(self.put(&tx, &new)?);
+            tx.commit()
+        });
+        if let Err(e) = res {
+            // without a row it would be exported again beside itself; a folder pairs by path
+            let full = format!("{}/{path}", self.map.remote_path);
+            let back = match &new.row.remote_etag {
+                Some(etag) => dav.remove(&full, Some(etag)).await.is_ok(),
+                None => false,
+            };
+            let left = if back { "" } else { "; left on Nextcloud" };
+            return self.fail("export", Some(&path), &format!("{e}{left}"));
+        }
+        if l.kind == Kind::Folder {
+            self.rdirs.insert(id.into(), path.clone());
+        }
+        *cur = new;
+        self.rep.exported += 1;
+        self.log("export", Some(&path), None);
+    }
+
+    /// What an export writes: the PDF/EPUB as stored, a notebook rendered.
+    /// `BIG` and `NO_PAGES` are not failures.
+    async fn body(&self, id: &str, src: &Src) -> Result<Bytes, String> {
+        let (st, uid) = (self.st, self.uid);
+        let cap = max_upload_mb().saturating_mul(1 << 20);
+        // blobs::read logs the details
+        let gone = |r: axum::response::Response| {
+            format!("the document could not be read ({})", r.status())
+        };
+        let b = match &src.ext {
+            Some(x) => {
+                let x = format!(".{x}");
+                let f = src.files.iter().find(|f| f.name.ends_with(&x));
+                let f = f.ok_or_else(|| "the document has no file".to_string())?;
+                if f.size > cap {
+                    return Err(BIG.into());
+                }
+                blobs::read(st, uid, &f.hash).await.map_err(gone)?
+            }
+            None => ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false)
+                .await
+                .map_err(gone)?
+                .ok_or(NO_PAGES)?
+                .into(),
+        };
+        match b.len() as u64 > cap {
+            true => Err(BIG.into()),
+            false => Ok(b),
+        }
+    }
+
+    /// Creates `stem` (with a body `stem.ext`, else a folder) in Nextcloud folder `dir` under the
+    /// first free name, ` (2)` and up: its path, fileid, etag (files only) and size.
+    async fn create(
+        &self,
+        dav: &Dav,
+        dir: &str,
+        stem: &str,
+        body: Option<(&str, Bytes)>,
+    ) -> Result<(String, String, Option<String>, u64), String> {
+        for n in 1..100 {
+            let name = match n {
+                1 => stem.to_string(),
+                _ => format!("{stem} ({n})"),
+            };
+            let name = body
+                .as_ref()
+                .map_or(name.clone(), |b| format!("{name}.{}", b.0));
+            let p = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            let full = format!("{}/{p}", self.map.remote_path);
+            let res = match &body {
+                Some((_, b)) => {
+                    dav.put(&full, Put::New, b.len() as u64, b.clone().into())
+                        .await
+                }
+                None => dav.mkcol(&full).await.map(|_| Default::default()),
+            };
+            let w = match res {
+                // the name is taken: never written over
+                Err(DavError::Precondition) => continue,
+                Err(DavError::Status(405)) if body.is_none() => continue,
+                r => r.map_err(err)?,
+            };
+            // OC-FileId is the zero-padded id plus the instance id; listings carry the number
+            let num = w.fileid.as_deref().and_then(|f| {
+                let d: String = f.chars().take_while(char::is_ascii_digit).collect();
+                d.parse::<u64>().ok()
+            });
+            let (fileid, etag) = match (num, w.etag) {
+                (Some(n), e) if body.is_none() || e.is_some() => (n.to_string(), e),
+                _ => {
+                    let e = dav.list(&full, 0).await.map_err(err)?.into_iter().next();
+                    let e = e.and_then(|e| Some((e.fileid?, e.etag)));
+                    e.ok_or_else(|| "Nextcloud did not report the new file".to_string())?
+                }
+            };
+            // a folder's etag is recorded at the end of a clean run
+            let etag = etag.filter(|_| body.is_some());
+            return Ok((p, fileid, etag, body.map_or(0, |b| b.1.len() as u64)));
+        }
+        Err("too many files with this name".into())
     }
 
     /// Finalizes the row of an edit that is in the library.
@@ -773,7 +1015,7 @@ impl Run<'_> {
 
     /// Live docs below the mapped folder by id, with their path there (`.pdf`/`.epub` on files),
     /// and every doc in the library. A doc in the trash or moved out counts as gone.
-    async fn local(&self) -> Result<(HashMap<String, (Local, String)>, Docs), String> {
+    async fn local(&self) -> Result<(HashMap<String, Lo>, Docs), String> {
         let (st, uid, top) = (self.st, self.uid, self.map.rm_folder.as_str());
         let lib = |_| "could not read the library".to_string();
         let all: Docs = sync::docs(st, uid)
@@ -826,7 +1068,9 @@ impl Run<'_> {
                 size: payload.map_or(0, |f| f.size),
                 modified: d.modified_ms / 1000,
             };
-            out.insert(d.id.clone(), (l, rel));
+            let ext = payload.map(|_| d.typ.clone());
+            let index = e.hash;
+            out.insert(d.id.clone(), (l, rel, Src { index, files, ext }));
         }
         Ok((out, all))
     }
