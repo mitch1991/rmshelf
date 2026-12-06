@@ -4,6 +4,10 @@
 //! and rmshelf's new docs, versions, moves and deletes to Nextcloud (MOVE and DELETE only if the
 //! item is as scanned: an edit there in between wins and is kept).
 //!
+//! The tablet's ink goes to Nextcloud as a new `… (rmshelf … UTC).pdf`, never into the original:
+//! a PDF with the ink drawn on; an EPUB as its inked pages on blank paper, labelled with their
+//! page numbers on the tablet (the book's text is missing: rmshelf cannot lay out an EPUB).
+//!
 //! Restart safety: an import's row is `pending` with the new doc's id until after the commit; a
 //! leftover one adopts that doc, or redoes the import under the same id: never a duplicate. An
 //! export's row is `pending` from before its upload, and adopts the file it wrote (`adopt`).
@@ -77,6 +81,14 @@ enum Edit {
 
 /// An edit and its row, written once the commit went through.
 type Step = (Edit, DbRow, What);
+
+/// Why an export has no body. `Skip` and `Undrawn` (the ink cannot be drawn on this edit) would
+/// fail the same way every run: counted and logged, no failure.
+enum Why {
+    Skip(String),
+    Undrawn(String),
+    Fail(String),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum What {
@@ -849,14 +861,10 @@ impl Run<'_> {
         dav: &Dav,
         cur: &mut DbRow,
         r: Option<&Rem>,
-        (id, (l, rel, src)): (&str, &Lo),
+        (id, lo): (&str, &Lo),
         [version, conflict]: [bool; 2],
     ) {
-        // annotations cannot be drawn into the original yet (PR7/PR8): held back, counted
-        if src.ext.is_some() && src.files.iter().any(|f| f.name.ends_with(".rm")) {
-            self.rep.skipped += 1;
-            return;
-        }
+        let (l, rel, src) = lo;
         let dir = match r {
             Some(r) => Some(r.r.path.rsplit_once('/').map_or("", |d| d.0).to_string()),
             None => self.rdirs.get(&l.parent).cloned(),
@@ -864,29 +872,84 @@ impl Run<'_> {
         let Some(dir) = dir else {
             return self.fail("export", Some(rel), "its folder is not synced");
         };
+        let first = cur.fileid.is_none();
+        let mut body = match l.kind {
+            Kind::Folder => Ok(None),
+            Kind::File => self.body(id, src, true).await.map(Some),
+        };
+        if let (Err(Why::Undrawn(e)), true) = (&body, first) {
+            // the original still goes, under its own name; the ink waits for the next edit
+            self.log("export", Some(rel), Some(e));
+            body = self.body(id, src, false).await.map(Some);
+        }
+        let body = match body {
+            Ok(b) => b,
+            // it would fail the same way every run: counted and logged, no failure
+            Err(Why::Skip(e) | Why::Undrawn(e)) => {
+                self.rep.skipped += 1;
+                return self.log("export", Some(rel), Some(&e));
+            }
+            Err(Why::Fail(e)) => return self.fail("export", Some(rel), &e),
+        };
+        let ink = body.as_ref().is_some_and(|b| b.2);
+        if ink && first {
+            // written on before it reached Nextcloud: the original goes first, under its own name
+            let orig = match self.body(id, src, false).await {
+                Ok((x, b, _)) => (x, b),
+                Err(Why::Skip(e) | Why::Undrawn(e)) => {
+                    self.rep.skipped += 1;
+                    return self.log("export", Some(rel), Some(&e));
+                }
+                Err(Why::Fail(e)) => return self.fail("export", Some(rel), &e),
+            };
+            let to = (dir.as_str(), safe(&l.name), [false, true]);
+            if !self
+                .send(dav, cur, r, to, Some(orig), (id, lo), conflict)
+                .await
+            {
+                return;
+            }
+        }
+        let stem = match version || ink {
+            // the tablet's ink always goes as a version: the plain name stays the original's
+            true => {
+                let lin = match cur.lineage.as_str() {
+                    "" => lineage(&l.name),
+                    s => s.to_string(),
+                };
+                let v = version_name(&safe(&lin), Side::Rmshelf, now().as_secs() as i64);
+                v.trim_end_matches(".pdf").into()
+            }
+            false => safe(&l.name),
+        };
+        // after the original, `r` is no longer where the doc is on Nextcloud
+        let r = r.filter(|_| !(ink && first));
+        let to = (dir.as_str(), stem, [version || (ink && first), false]);
+        let body = body.map(|(x, b, _)| (x, b));
+        self.send(dav, cur, r, to, body, (id, lo), conflict).await;
+    }
+
+    /// Writes `body` (`None`: a folder) for doc `id` into Nextcloud folder `dir` as `stem`, and
+    /// makes the row of the result `cur`. `version`: `cur`'s Nextcloud file stays, its row now
+    /// tracks Nextcloud only. `part`: only the original of an inked doc, so the row records no
+    /// hash of this edit and the ink is still sent if the run stops before it. `false`: it failed
+    /// (counted and logged).
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        &mut self,
+        dav: &Dav,
+        cur: &mut DbRow,
+        r: Option<&Rem>,
+        (dir, stem, [version, part]): (&str, String, [bool; 2]),
+        body: Option<(&str, Bytes)>,
+        (id, (l, rel, _)): (&str, &Lo),
+        conflict: bool,
+    ) -> bool {
         let lin = match cur.lineage.as_str() {
             "" => lineage(&l.name),
             s => s.to_string(),
         };
         let now = now().as_secs() as i64;
-        let stem = match version {
-            true => version_name(&safe(&lin), Side::Rmshelf, now)
-                .trim_end_matches(".pdf")
-                .into(),
-            false => safe(&l.name),
-        };
-        let body = match (l.kind, src.ext.as_deref().unwrap_or("pdf")) {
-            (Kind::Folder, _) => None,
-            (Kind::File, ext) => match self.body(id, src).await {
-                Ok(b) => Some((ext, b)),
-                // it would fail the same way every run: counted and logged, no failure
-                Err(e) if e == BIG || e == NO_PAGES => {
-                    self.rep.skipped += 1;
-                    return self.log("export", Some(rel), Some(&e));
-                }
-                Err(e) => return self.fail("export", Some(rel), &e),
-            },
-        };
         let mut old = None;
         let mut new = match version && cur.fileid.is_some() {
             true => {
@@ -911,7 +974,11 @@ impl Run<'_> {
         (new.row.doc_id, new.row.doc_name) = (Some(id.into()), Some(l.name.clone()));
         new.row.doc_parent = Some(l.parent.clone());
         let h = Some(l.hash.clone());
-        (new.row.doc_hash, new.row.seen_hash, new.row.seen_at) = (h.clone(), h, now);
+        // a part: changed (no doc hash) and settled long ago (it was exported), so it goes again
+        (new.row.doc_hash, new.row.seen_hash, new.row.seen_at) = match part {
+            true => (None, h, 0),
+            false => (h.clone(), h, now),
+        };
         // the intent, before the upload: a crash after it finds the file by this row (`adopt`)
         new.row.status = Status::Pending;
         let res = self.st.db.c().transaction().and_then(|tx| {
@@ -920,9 +987,10 @@ impl Run<'_> {
             tx.commit()
         });
         if let Err(e) = res {
-            return self.fail("export", Some(rel), &e.to_string());
+            self.fail("export", Some(rel), &e.to_string());
+            return false;
         }
-        let (path, fileid, etag, _) = match self.create(dav, &dir, &stem, body, new.id).await {
+        let (path, fileid, etag, _) = match self.create(dav, dir, &stem, body, new.id).await {
             Ok(x) => x,
             Err(e) => {
                 // the rows as they were: the doc is exported again next run
@@ -934,7 +1002,8 @@ impl Run<'_> {
                     tx.commit()
                 });
                 let e = res.err().map_or(e.clone(), |re| format!("{e}; {re}"));
-                return self.fail("export", Some(rel), &e);
+                self.fail("export", Some(rel), &e);
+                return false;
             }
         };
         (new.fileid, new.row.remote_path, new.row.remote_etag) =
@@ -943,7 +1012,8 @@ impl Run<'_> {
         let res = self.put(&self.st.db.c(), &new);
         if let Err(e) = res {
             // still pending with this path: adopted next run
-            return self.fail("export", Some(&path), &e.to_string());
+            self.fail("export", Some(&path), &e.to_string());
+            return false;
         }
         if l.kind == Kind::Folder {
             self.rdirs.insert(id.into(), path.clone());
@@ -951,36 +1021,58 @@ impl Run<'_> {
         *cur = new;
         self.rep.exported += 1;
         self.log("export", Some(&path), None);
+        true
     }
 
-    /// What an export writes: the PDF/EPUB as stored, a notebook rendered.
-    /// `BIG` and `NO_PAGES` are not failures.
-    async fn body(&self, id: &str, src: &Src) -> Result<Bytes, String> {
+    /// What an export writes, with its extension: the PDF/EPUB as stored, a notebook rendered.
+    /// `draw`: one with the tablet's ink is a PDF (`true`): a PDF with the ink drawn on; an EPUB
+    /// only its inked pages on blank paper (`ui_api::epub_ink_pdf`).
+    async fn body<'s>(
+        &self,
+        id: &str,
+        src: &'s Src,
+        draw: bool,
+    ) -> Result<(&'s str, Bytes, bool), Why> {
         let (st, uid) = (self.st, self.uid);
         let cap = max_upload_mb().saturating_mul(1 << 20);
-        // blobs::read logs the details
+        // blobs::read and the renderers log the details
         let gone = |r: axum::response::Response| {
-            format!("the document could not be read ({})", r.status())
+            Why::Fail(format!("the document could not be read ({})", r.status()))
         };
-        let b = match &src.ext {
+        let (ext, b, ink) = match src.ext.as_deref() {
             Some(x) => {
-                let x = format!(".{x}");
-                let f = src.files.iter().find(|f| f.name.ends_with(&x));
-                let f = f.ok_or_else(|| "the document has no file".to_string())?;
+                let dot = format!(".{x}");
+                let f = src.files.iter().find(|f| f.name.ends_with(&dot));
+                let f = f.ok_or_else(|| Why::Fail("the document has no file".into()))?;
                 if f.size > cap {
-                    return Err(BIG.into());
+                    return Err(Why::Skip(BIG.into()));
                 }
-                blobs::read(st, uid, &f.hash).await.map_err(gone)?
+                // never written on: no page file read at all
+                let rm = draw && src.files.iter().any(|f| f.name.ends_with(".rm"));
+                let ink = match (x, rm) {
+                    (_, false) => Ok(None),
+                    ("pdf", _) => {
+                        let (ix, fs) = (&src.index, &src.files);
+                        ui_api::annotated_pdf(st, uid, id, ix, fs, f, false).await
+                    }
+                    _ => ui_api::epub_ink_pdf(st, uid, id, &src.files).await,
+                };
+                match ink {
+                    Ok(Some(b)) => ("pdf", b.into(), true),
+                    Ok(None) => (x, blobs::read(st, uid, &f.hash).await.map_err(gone)?, false),
+                    Err(e) if e.retry => return Err(Why::Fail(e.why)),
+                    Err(e) => return Err(Why::Undrawn(e.why)),
+                }
             }
-            None => ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false)
-                .await
-                .map_err(gone)?
-                .ok_or(NO_PAGES)?
-                .into(),
+            None => {
+                let b = ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false);
+                let b = b.await.map_err(gone)?;
+                ("pdf", b.ok_or(Why::Skip(NO_PAGES.into()))?.into(), false)
+            }
         };
         match b.len() as u64 > cap {
-            true => Err(BIG.into()),
-            false => Ok(b),
+            true => Err(Why::Skip(BIG.into())),
+            false => Ok((ext, b, ink)),
         }
     }
 
