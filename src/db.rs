@@ -36,8 +36,11 @@ CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY, state TEXT NOT NULL, 
   finished_at TEXT);
 CREATE TABLE IF NOT EXISTS doc_cache(user_id TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL,
   info TEXT NOT NULL, PRIMARY KEY(user_id, name, hash));
+-- nc_sync*: the owner is the integration's. Times shown to people (last_synced, at, last_run)
+-- are RFC 3339 like audit; times the scheduler and debounce compute with (seen_at, next_due)
+-- are unix seconds.
 CREATE TABLE IF NOT EXISTS nc_sync(id INTEGER PRIMARY KEY, integration_id TEXT NOT NULL,
-  mapping_id TEXT NOT NULL, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')),
+  mapping_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')),
   remote_path TEXT, remote_fileid TEXT, remote_parent_fileid TEXT, remote_etag TEXT, remote_size INTEGER,
   doc_id TEXT, doc_hash TEXT, doc_parent TEXT, doc_name TEXT, lineage TEXT NOT NULL,
   origin TEXT NOT NULL CHECK(origin IN ('nextcloud', 'rmshelf')),
@@ -215,6 +218,33 @@ impl Db {
         Ok(n == 1)
     }
 
+    /// Saves an edited integration. Sync state of mappings not in `keep` is dropped in the same
+    /// transaction: it describes another server, account or folder and would mislead the next
+    /// run. The log stays as history. `false` = not found.
+    pub fn update_integration(
+        &self,
+        uid: &str,
+        id: &str,
+        (name, provider, cfg): (&str, &str, &str),
+        keep: &[String],
+    ) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE integrations SET name = ?3, provider = ?4, config = ?5 WHERE user_id = ?1 AND id = ?2",
+            params![uid, id, name, provider, cfg],
+        )?;
+        let keep = serde_json::to_string(keep).unwrap_or_default();
+        for t in ["nc_sync", "nc_sync_runs"] {
+            tx.execute(
+                &format!("DELETE FROM {t} WHERE integration_id = ?1 AND ?2 = 1 AND mapping_id NOT IN (SELECT value FROM json_each(?3))"),
+                params![id, n, keep],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     /// Root write with expected generation `g`. `Ok(None)` = stale generation (HTTP 412).
     pub fn cas_root(&self, uid: &str, g: i64, hash: &str) -> Result<Option<i64>> {
         let mut c = self.c();
@@ -287,56 +317,91 @@ mod tests {
         assert!(db.doc_cache("other").unwrap().is_empty());
     }
 
+    /// Integrations i1 and i2 of user u, each with sync, run and log rows for mappings a and b.
+    fn seeded() -> Db {
+        let db = Db::open(":memory:");
+        let mut sql = String::new();
+        for i in ["i1", "i2"] {
+            sql += &format!(
+                "INSERT INTO integrations VALUES ('{i}', 'u', 'n', 'nextcloud', '{{}}', 't');"
+            );
+            for m in ["a", "b"] {
+                sql += &format!(
+                    "INSERT INTO nc_sync(integration_id, mapping_id, kind, remote_fileid, lineage, origin,
+                       status, last_synced) VALUES ('{i}', '{m}', 'file', 'f1', 'X', 'nextcloud', 'ok', 't');
+                     INSERT INTO nc_sync_runs(integration_id, mapping_id) VALUES ('{i}', '{m}');
+                     INSERT INTO nc_sync_log(integration_id, mapping_id, run_id, at, action, result)
+                       VALUES ('{i}', '{m}', 'r', 't', 'import', 'ok');"
+                );
+            }
+        }
+        db.c().execute_batch(&sql).unwrap();
+        db
+    }
+
+    /// `(integration_id, mapping_id)` rows left in table `t`.
+    fn left(db: &Db, t: &str) -> Vec<String> {
+        let c = db.c();
+        let q = format!("SELECT integration_id || mapping_id FROM {t} ORDER BY 1");
+        let mut q = c.prepare(&q).unwrap();
+        let v = q
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        v
+    }
+
     #[test]
     fn deleting_an_integration_deletes_its_sync_rows() {
-        let db = Db::open(":memory:");
+        let db = seeded();
+        let row = |m, f, st| {
+            format!("INSERT INTO nc_sync(integration_id, mapping_id, kind, remote_fileid, lineage, origin,
+                     status, last_synced) VALUES ('i1', '{m}', 'file', '{f}', 'Y', 'rmshelf', '{st}', 't')")
+        };
         let c = db.c();
-        for (id, uid) in [("i1", "u"), ("i2", "u")] {
-            c.execute(
-                "INSERT INTO integrations(id, user_id, name, provider, config, created_at)
-                 VALUES (?1, ?2, 'n', 'nextcloud', '{}', 't')",
-                [id, uid],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, remote_fileid, lineage,
-                 origin, status, last_synced) VALUES (?1, 'm', ?2, 'file', 'f1', 'X', 'nextcloud', 'ok', 't')",
-                [id, uid],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO nc_sync_log(integration_id, mapping_id, run_id, at, action, result)
-                 VALUES (?1, 'm', 'r', 't', 'import', 'ok')",
-                [id],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO nc_sync_runs(integration_id, mapping_id) VALUES (?1, 'm')",
-                [id],
-            )
-            .unwrap();
-        }
-        let dup = "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, remote_fileid, lineage,
-                   origin, status, last_synced) VALUES ('i1', 'm', 'u', 'file', 'f1', 'Y', 'rmshelf', 'ok', 't')";
-        assert!(c.execute(dup, []).is_err(), "one row per remote file id");
-        let bad = "INSERT INTO nc_sync(integration_id, mapping_id, user_id, kind, lineage, origin, status,
-                   last_synced) VALUES ('i1', 'm', 'u', 'file', 'Y', 'rmshelf', 'gone', 't')";
-        assert!(c.execute(bad, []).is_err(), "status is checked");
+        assert!(
+            c.execute(&row("a", "f1", "ok"), []).is_err(),
+            "one row per remote file id"
+        );
+        assert!(
+            c.execute(&row("a", "f9", "gone"), []).is_err(),
+            "status is checked"
+        );
+        assert!(
+            c.execute(&row("c", "f1", "ok"), []).is_ok(),
+            "unique per mapping only"
+        );
         drop(c);
         assert!(!db.del_integration("other", "i1").unwrap(), "owner only");
         assert!(db.del_integration("u", "i1").unwrap());
-        let c = db.c();
         for t in ["nc_sync", "nc_sync_log", "nc_sync_runs"] {
-            let q = format!("SELECT integration_id FROM {t}");
-            let left: Vec<String> = c
-                .prepare(&q)
-                .unwrap()
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(left, ["i2"], "{t}");
+            assert_eq!(left(&db, t), ["i2a", "i2b"], "{t}");
         }
+    }
+
+    #[test]
+    fn update_drops_sync_state_of_changed_mappings() {
+        let db = seeded();
+        let new = ("n2", "nextcloud", "{}");
+        assert!(
+            !db.update_integration("other", "i1", new, &[]).unwrap(),
+            "owner only"
+        );
+        assert_eq!(left(&db, "nc_sync").len(), 4, "nothing dropped");
+        assert!(db
+            .update_integration("u", "i1", new, &["a".into()])
+            .unwrap());
+        for t in ["nc_sync", "nc_sync_runs"] {
+            assert_eq!(left(&db, t), ["i1a", "i2a", "i2b"], "{t}");
+        }
+        assert_eq!(left(&db, "nc_sync_log").len(), 4, "history stays");
+        db.update_integration("u", "i1", new, &[]).unwrap();
+        assert_eq!(
+            left(&db, "nc_sync"),
+            ["i2a", "i2b"],
+            "other server: all dropped"
+        );
     }
 
     #[test]

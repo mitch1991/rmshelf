@@ -418,13 +418,23 @@ async fn update(
     let old = one(&st, &w.uid, &id);
     let (name, provider, cfg) = validate(&st, &w, &b, Some(old.as_ref().ok())).await?;
     let mut i = old?;
-    st.db
-        .c()
-        .execute(
-            "UPDATE integrations SET name = ?3, provider = ?4, config = ?5 WHERE user_id = ?1 AND id = ?2",
-            params![w.uid, id, name, provider, cfg.to_string()],
-        )
-        .map_err(e500)?;
+    let as_nc = |p: &str, c: &Value| {
+        let c = (p == NEXTCLOUD).then(|| serde_json::from_value::<nextcloud::Cfg>(c.clone()));
+        c.and_then(Result::ok)
+    };
+    // sync state survives only for a mapping that still pairs the same two folders
+    let keep = match (as_nc(&i.provider, &i.cfg), as_nc(&provider, &cfg)) {
+        (Some(o), Some(n)) => nextcloud::kept_mappings(&o, &n),
+        _ => vec![],
+    };
+    let row = (name.as_str(), provider.as_str(), &*cfg.to_string());
+    if !st
+        .db
+        .update_integration(&w.uid, &id, row, &keep)
+        .map_err(e500)?
+    {
+        return Err(err_json(404, "not found"));
+    }
     i.path = cfg["path"].as_str().unwrap_or("").into();
     (i.name, i.provider, i.cfg) = (name, provider, cfg);
     audit::log(
@@ -444,8 +454,11 @@ async fn remove(
     h: HeaderMap,
     P(id): P<String>,
 ) -> R {
+    // looked up for the audit label; a concurrent delete makes the second one a 404
     let i = one(&st, &w.uid, &id)?;
-    st.db.del_integration(&w.uid, &id).map_err(e500)?;
+    if !st.db.del_integration(&w.uid, &id).map_err(e500)? {
+        return Err(err_json(404, "not found"));
+    }
     audit::log(
         &st.db,
         &w.uid,

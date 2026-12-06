@@ -13,7 +13,6 @@ mod integrations;
 mod integrations_nc_tests;
 #[cfg(test)]
 mod integrations_tests;
-#[allow(dead_code)] // naming helpers; the decision table and executor use them in later PRs
 mod ncsync;
 #[cfg(test)]
 mod ncsync_tests;

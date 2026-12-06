@@ -1,5 +1,6 @@
 //! Sync settings and version naming in ncsync.rs.
 use crate::ncsync::*;
+use serde_json::Value;
 
 #[test]
 fn version_names_are_built_from_the_lineage() {
@@ -24,10 +25,34 @@ fn version_names_are_built_from_the_lineage() {
 }
 
 #[test]
-fn settings_default_and_validate() {
-    let s: Settings = serde_json::from_str("{}").unwrap();
-    assert_eq!(s, Settings::default());
-    let want = (Direction::Both, 15, 10, false, 0);
+fn version_names_survive_clashes_and_odd_input() {
+    let clash = "Report (rmshelf 2026-12-06 14.30 UTC) (2).pdf";
+    assert_eq!(lineage(clash), "Report", "put_new's same-minute counter");
+    let own = "Report (2)";
+    assert_eq!(
+        lineage(&format!("{own}.pdf")),
+        own,
+        "a user's own counter stays"
+    );
+    for empty in [".pdf", " (rmshelf 2026-12-06 14.30 UTC).pdf", "  "] {
+        assert_eq!(lineage(empty), "Untitled", "{empty:?}");
+    }
+    for bad in [i64::MIN, -1, i64::MAX] {
+        let n = version_name("X", Side::Nextcloud, bad);
+        assert_eq!(lineage(&n), "X", "{n}");
+    }
+    assert_eq!(
+        version_name("X", Side::Nextcloud, -5),
+        "X (Nextcloud 1970-01-01 00.00 UTC)"
+    );
+}
+
+#[test]
+fn settings_merge_validates_keeps_old_and_defaults_new_to_both() {
+    use serde_json::json;
+    let merge = |v: Value, old| Settings::merge(&mut v.clone(), old);
+    let mut v = json!({"url": "u", "paused": true});
+    let s = Settings::merge(&mut v, None).unwrap();
     let got = (
         s.direction,
         s.interval_min,
@@ -35,24 +60,33 @@ fn settings_default_and_validate() {
         s.paused,
         s.keep_versions,
     );
-    assert_eq!(got, want);
-    let s: Settings = serde_json::from_str(r#"{"direction":"nc_to_rm","intervalMin":5}"#).unwrap();
-    assert_eq!(
-        (s.direction, s.interval_min, s.check()),
-        (Direction::NcToRm, 5, Ok(()))
-    );
-    for d in ["off", "rm_to_nc", "both"] {
-        let v = serde_json::json!({ "direction": d });
-        assert!(serde_json::from_value::<Settings>(v).is_ok(), "{d}");
-    }
-    assert!(serde_json::from_str::<Settings>(r#"{"direction":"sideways"}"#).is_err());
-    for bad in [
-        r#"{"intervalMin":0}"#,
-        r#"{"intervalMin":1441}"#,
-        r#"{"debounceMin":1441}"#,
-        r#"{"keepVersions":1001}"#,
+    assert_eq!(got, (Direction::Both, 15, 10, true, 0));
+    assert_eq!(v, json!({"url": "u"}), "sync keys are taken out");
+    // a config stored before sync existed loads as Off and stays Off on edit
+    let stored: Settings = serde_json::from_str("{}").unwrap();
+    assert_eq!(stored, Settings::default());
+    let s = merge(json!({"intervalMin": 30}), Some(&stored)).unwrap();
+    assert_eq!((s.direction, s.interval_min), (Direction::Off, 30));
+    for (d, want) in [
+        ("off", Direction::Off),
+        ("nc_to_rm", Direction::NcToRm),
+        ("rm_to_nc", Direction::RmToNc),
     ] {
-        let s: Settings = serde_json::from_str(bad).unwrap();
-        assert!(s.check().is_err(), "{bad}");
+        assert_eq!(
+            merge(json!({ "direction": d }), None).map(|s| s.direction),
+            Ok(want)
+        );
+    }
+    let dir = "Sync direction must be off, nc_to_rm, rm_to_nc or both.";
+    assert_eq!(merge(json!({"direction": "sideways"}), None), Err(dir));
+    let num = merge(json!({"intervalMin": "x"}), None).unwrap_err();
+    assert!(num.starts_with("Sync interval, edit delay"));
+    for bad in [
+        json!({"intervalMin": 0}),
+        json!({"intervalMin": 1441}),
+        json!({"debounceMin": 1441}),
+        json!({"keepVersions": 1001}),
+    ] {
+        assert!(merge(bad.clone(), None).is_err(), "{bad}");
     }
 }

@@ -4,6 +4,7 @@
 //! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{Provider, TmpFile, UploadStream, R};
+use crate::ncsync::Settings;
 use crate::util::*;
 use crate::webdav::{Dav, DavError, Entry, Put};
 use crate::St;
@@ -29,7 +30,7 @@ pub struct Cfg {
     pub mappings: Vec<Mapping>,
     pub allow_insecure_http: bool,
     #[serde(flatten)]
-    pub sync: crate::ncsync::Settings,
+    pub sync: Settings,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -100,7 +101,10 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
 /// Form input → config, without any request. A blank `appPassword` keeps `old`'s, but only for
 /// the same server and login, so editing the URL cannot send the saved password to another host.
 pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
-    let mut c: Cfg = serde_json::from_value(v.clone()).map_err(bad)?;
+    let mut v = v.clone();
+    let sync = Settings::merge(&mut v, old.map(|o| &o.sync)).map_err(bad)?;
+    let mut c: Cfg = serde_json::from_value(v).map_err(bad)?;
+    c.sync = sync;
     let u = Url::parse(c.url.trim())
         .map_err(|_| bad("Enter the Nextcloud URL, e.g. https://cloud.example.com."))?;
     if !matches!(u.scheme(), "http" | "https")
@@ -128,7 +132,6 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
             .map(|o| o.app_password.clone())
             .ok_or_else(|| bad("Enter an app password."))?;
     }
-    c.sync.check().map_err(bad)?;
     if c.mappings.is_empty() {
         return Err(bad("Add at least one folder mapping."));
     }
@@ -142,7 +145,11 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
             return Err(bad("Pick an rmshelf folder."));
         }
         if m.id.is_empty() || !id_ok(&m.id) || ids.contains(&m.id) {
-            m.id = uuid();
+            // the id keys the mapping's sync state: a client that leaves it out keeps it
+            let same = |o: &&Mapping| o.remote_path == m.remote_path && o.rm_folder == m.rm_folder;
+            let mut prev = old.into_iter().flat_map(|o| &o.mappings).filter(same);
+            let prev = prev.find(|o| !ids.contains(&o.id));
+            m.id = prev.map_or_else(uuid, |o| o.id.clone());
         }
         ids.push(m.id.clone());
         let m = &c.mappings[i];
@@ -160,6 +167,20 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
         }
     }
     Ok(c)
+}
+
+/// Mapping ids whose sync state still describes the same two folders after an edit from `old`
+/// to `new`: same server and account, and the mapping's folders unchanged on both sides.
+pub fn kept_mappings(old: &Cfg, new: &Cfg) -> Vec<String> {
+    if old.url != new.url || old.user_id != new.user_id {
+        return vec![];
+    }
+    let same = |m: &&Mapping| {
+        let o = old.mappings.iter().find(|o| o.id == m.id);
+        o.is_some_and(|o| o.remote_path == m.remote_path && o.rm_folder == m.rm_folder)
+    };
+    let kept = new.mappings.iter().filter(same);
+    kept.map(|m| m.id.clone()).collect()
 }
 
 /// The whole connection test gets this long; what finished before is still reported.
