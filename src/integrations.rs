@@ -11,7 +11,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path as P, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -43,6 +43,8 @@ pub fn routes() -> Router<St> {
         .route("/ui/api/integrations", get(list).post(create))
         .route("/ui/api/integrations/root", get(root_info))
         .route("/ui/api/integrations/{id}", put(update).delete(remove))
+        .route("/ui/api/integrations/test", post(test_new))
+        .route("/ui/api/integrations/{id}/test", post(test_saved))
         .route("/integrations/v1/", get(dev_list))
         .route("/integrations/v2/instances", get(dev_list));
     for p in ["/integrations/v1", "/integrations/v2/storage"] {
@@ -458,6 +460,31 @@ async fn remove(
         &i.label(),
     );
     Ok(empty(202))
+}
+
+/// Test connection of the form as it stands (unsaved edits too), for a new integration or a saved
+/// one, whose app password a blank one stands for. Nextcloud only; nothing is stored.
+async fn test_new(w: WebUser, b: Bytes) -> R {
+    test(&w, None, &b).await
+}
+
+async fn test_saved(State(st): State<St>, w: WebUser, P(id): P<String>, b: Bytes) -> R {
+    let old = one(&st, &w.uid, &id);
+    test(&w, Some(old.as_ref().ok()), &b).await
+}
+
+async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
+    if !w.is_admin {
+        return Err(err_json(403, "Only an admin can test an integration."));
+    }
+    if matches!(old, Some(None)) {
+        return Err(nf());
+    }
+    let v: Value = serde_json::from_slice(b).map_err(|e| err_json(400, e))?;
+    let prev = old.flatten().filter(|o| o.provider == NEXTCLOUD);
+    let prev = prev.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
+    let c = nextcloud::parse(&v, prev.as_ref())?;
+    Ok(Json(nextcloud::test(&c).await).into_response())
 }
 
 // ---------- tablet ----------

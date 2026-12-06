@@ -82,10 +82,22 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-/// Create/update input → stored config. A blank `appPassword` keeps `old`'s, but only for the same
-/// server and login, so editing the URL cannot send the saved password to another host. Logs in
-/// once to learn the user ID, so a wrong password fails here.
+/// Create/update input → stored config. Logs in once to learn the user ID, so a wrong password
+/// fails here.
 pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
+    let mut c = parse(v, old)?;
+    let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
+    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
+    let id = id.unwrap_or(Err(DavError::Timeout));
+    c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
+    // the ID becomes a URL segment: refuse here what the real client would refuse later
+    Dav::new(&c.url, &c.user_id, &c.app_password).map_err(bad)?;
+    Ok(c)
+}
+
+/// Form input → config, without any request. A blank `appPassword` keeps `old`'s, but only for
+/// the same server and login, so editing the URL cannot send the saved password to another host.
+pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let mut c: Cfg = serde_json::from_value(v.clone()).map_err(bad)?;
     let u = Url::parse(c.url.trim())
         .map_err(|_| bad("Enter the Nextcloud URL, e.g. https://cloud.example.com."))?;
@@ -142,13 +154,95 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
             }
         }
     }
-    let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
-    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
-    let id = id.unwrap_or(Err(DavError::Timeout));
-    c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
-    // the ID becomes a URL segment: refuse here what the real client would refuse later
-    Dav::new(&c.url, &c.user_id, &c.app_password).map_err(bad)?;
     Ok(c)
+}
+
+/// The whole connection test gets this long; what finished before is still reported.
+const TEST_BUDGET: Duration = Duration::from_secs(10);
+
+/// Connection test for the admin form: sign in, trash bin, and per mapping that the folder exists
+/// and takes a write. `{"ok", "checks": [{"name", "ok", "message"}]}`; messages never carry the
+/// app password.
+pub async fn test(c: &Cfg) -> Value {
+    let mut out = vec![];
+    if tokio::time::timeout(TEST_BUDGET, checks(c, &mut out))
+        .await
+        .is_err()
+    {
+        out.push(check(c, "Nextcloud", Err(DavError::Timeout)));
+    }
+    let ok = out.iter().all(|x| x["ok"] == true);
+    json!({ "ok": ok, "checks": out })
+}
+
+async fn checks(c: &Cfg, out: &mut Vec<Value>) {
+    let id = match Dav::new(&c.url, &c.user, &c.app_password) {
+        Ok(login) => login.user_id().await,
+        Err(e) => Err(e),
+    };
+    let dav = match id.and_then(|id| Dav::new(&c.url, &id, &c.app_password)) {
+        Ok(d) => d,
+        // nothing else can work without a login
+        Err(e) => return out.push(check(c, "Sign in", Err(e))),
+    };
+    out.push(check(c, "Sign in", Ok(format!("Signed in as {}.", c.user))));
+    let trash = match dav.trash_enabled().await {
+        Ok(false) => Err(DavError::NoTrash),
+        r => r,
+    };
+    let on = trash.is_ok();
+    out.push(check(c, "Trash bin", trash.map(|_| "Enabled.".into())));
+    for m in &c.mappings {
+        let r = probe(&dav, &m.remote_path, on).await;
+        out.push(check(c, &format!("Folder {}", m.remote_path), r));
+    }
+}
+
+/// `dir` is a folder and takes a new file: a probe is created, deleted, and its trash bin entry
+/// (matched by original path, the name is unique) purged, so the test leaves nothing behind.
+async fn probe(dav: &Dav, dir: &str, trash: bool) -> crate::webdav::Res<String> {
+    let v = dav.list(dir, 0).await?;
+    if !v.iter().any(|e| e.path == dir && e.dir) {
+        return Err(DavError::NotFound);
+    }
+    let p = format!("{dir}/.rmshelf-probe-{}", uuid());
+    let w = dav.put(&p, Put::New, 0, Vec::new().into()).await?;
+    dav.remove(&p, w.etag.as_deref()).await?;
+    if trash {
+        let ours = |e: &&Entry| e.orig.as_deref().map(|o| o.trim_start_matches('/')) == Some(&p);
+        for e in dav.trash().await?.iter().filter(ours) {
+            dav.trash_purge(&e.path).await?;
+        }
+    }
+    Ok("Exists and is writable.".into())
+}
+
+fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
+    let (ok, msg) = match r {
+        Ok(m) => (true, m),
+        Err(e) => (false, hint(&e)),
+    };
+    let msg = crate::storage::scrub(&msg, &[&c.app_password]);
+    json!({ "name": name, "ok": ok, "message": msg })
+}
+
+fn hint(e: &DavError) -> String {
+    match e {
+        DavError::Auth => {
+            "Wrong user name or app password. Create an app password in Nextcloud under Settings → Security."
+        }
+        DavError::NotFound => "Folder not found on Nextcloud.",
+        DavError::Forbidden => "Nextcloud denied access; the folder needs write permission.",
+        DavError::Tls => {
+            "The server's TLS certificate is not trusted (self-signed, expired or for another name)."
+        }
+        DavError::Timeout => "Nextcloud did not answer within 10 seconds.",
+        DavError::NoTrash => {
+            "The trash bin app is disabled; rmshelf will not delete anything on Nextcloud until it is enabled."
+        }
+        e => return e.to_string(),
+    }
+    .into()
 }
 
 /// One constant text per error, so nothing the server sent (hosts, paths, status lines) can reach

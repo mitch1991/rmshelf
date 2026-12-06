@@ -218,3 +218,19 @@
   @media (prefers-reduced-motion: reduce) { .avatar, .tile, .text > span { animation: none; } }
 }
 @keyframes pulse { to { opacity: .45; } }
+
+// Nextcloud: clear-text warning, folder mappings, connection test results
+.warn { display: flex; gap: 6px; color: var(--danger); svg { flex: none; margin-top: 2px; } }
+.mapsLabel { align-self: start; padding-top: 8px; }
+.maps { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.map { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.addMap { align-self: flex-start; padding: 0; display: inline-flex; align-items: center; gap: 4px; font-size: 14px; }
+.checks {
+  grid-column: 1 / -1; list-style: none; margin: 0; padding: 10px 12px; border-radius: var(--r-md);
+  background: var(--wash-2); font-size: 13px; line-height: 18px; display: flex; flex-direction: column; gap: 6px;
+  li { display: flex; gap: 8px; align-items: flex-start; svg { flex: none; margin-top: 1px; } }
+  strong { font-weight: 500; }
+  .ok svg { color: var(--blue); }
+  .fail svg { color: var(--danger); }
+}
+.testBtn { margin-right: auto !important; }

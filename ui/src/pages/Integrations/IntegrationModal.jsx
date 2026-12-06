@@ -1,19 +1,26 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Form from "react-bootstrap/Form";
 import { Button, Modal } from "react-bootstrap";
-import { LuInfo } from "react-icons/lu";
+import { LuCheck, LuInfo, LuPlus, LuAlertTriangle, LuX } from "react-icons/lu";
 import s from "./settings.module.scss";
 import apiService from "../../services/api.service";
+import { useSWR } from "../../lib/swr";
+import { clearText, folderOptions, ncBody, ncForm } from "../../lib/nextcloud";
 
 const SOON = ["WebDAV", "FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
 
-// New (no `integration`) or edit. Only "Directory in file system" works today (docs/UI_API.md).
+// New (no `integration`) or edit: a directory on this server or a Nextcloud account (docs/UI_API.md).
 export default function IntegrationModal({ integration, onSave, onClose }) {
   const [name, setName] = useState(integration?.Name || "");
+  const [provider, setProvider] = useState(integration?.Provider || "localfs");
   const [path, setPath] = useState(integration?.Path || "");
+  const [nc, setNc] = useState(() => ncForm(integration?.Nextcloud));
   const [root, setRoot] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [test, setTest] = useState(null); // null | "busy" | {ok, checks}
+  const { data: docs } = useSWR(provider === "nextcloud" ? "documents" : null);
+  const folders = useMemo(() => folderOptions(docs?.Entries), [docs]);
 
   useEffect(() => {
     apiService.integrationroot()
@@ -21,18 +28,32 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
       .catch(() => setError({ info: true, text: "Only an admin can add or change a directory integration." }));
   }, []);
 
+  const touched = () => { if (!error?.info) setError(null); setTest(null); };
+  const setField = (k, v) => { setNc((f) => ({ ...f, [k]: v })); touched(); };
+  const setMap = (i, k, v) => setField("mappings", nc.mappings.map((m, j) => (j === i ? { ...m, [k]: v } : m)));
+  const body = () => (provider === "nextcloud" ? ncBody(name, nc) : { name: name.trim(), provider, path: path.trim() });
+
   async function handleSubmit(event) {
     event.preventDefault();
     if (!name.trim()) return setError({ text: "Name is required." });
-    const body = { name: name.trim(), provider: "localfs", path: path.trim() };
     setBusy(true);
     try {
-      if (integration) await apiService.updateintegration({ id: integration.ID, ...body });
-      else await apiService.createintegration(body);
+      if (integration) await apiService.updateintegration({ id: integration.ID, ...body() });
+      else await apiService.createintegration(body());
       onSave();
     } catch (e) {
       setError({ text: e.message || String(e), info: e.unavailable });
       setBusy(false);
+    }
+  }
+
+  async function runTest() {
+    setTest("busy");
+    try {
+      setTest(await apiService.testintegration(integration?.ID, body()));
+    } catch (e) {
+      setTest(null);
+      setError({ text: e.message || String(e) });
     }
   }
 
@@ -50,22 +71,89 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
 
         <Form.Label htmlFor="int-name">Name</Form.Label>
         <Form.Control id="int-name" placeholder="Books" value={name} autoFocus
-          onChange={(e) => { setName(e.target.value); if (!error?.info) setError(null); }} />
+          onChange={(e) => { setName(e.target.value); touched(); }} />
 
         <Form.Label htmlFor="int-provider">Provider</Form.Label>
-        <Form.Select id="int-provider" value="localfs" onChange={() => {}}>
+        <Form.Select id="int-provider" value={provider} disabled={!!integration}
+          onChange={(e) => { setProvider(e.target.value); touched(); }}>
           <option value="localfs">Directory in file system</option>
+          <option value="nextcloud">Nextcloud</option>
           {SOON.map((p) => <option key={p} disabled>{p} (coming soon)</option>)}
         </Form.Select>
 
-        <Form.Label htmlFor="int-path">Folder</Form.Label>
-        <Form.Control id="int-path" placeholder="Leave empty for the whole root" value={path}
-          aria-describedby="int-path-hint" onChange={(e) => { setPath(e.target.value); if (!error?.info) setError(null); }} />
-        <div id="int-path-hint" className={s.hint}>
-          {root ? <>Folders live under <code>{root}</code>. A new folder is created for you.</> : " "}
-        </div>
+        {provider === "localfs" ? (
+          <>
+            <Form.Label htmlFor="int-path">Folder</Form.Label>
+            <Form.Control id="int-path" placeholder="Leave empty for the whole root" value={path}
+              aria-describedby="int-path-hint" onChange={(e) => { setPath(e.target.value); touched(); }} />
+            <div id="int-path-hint" className={s.hint}>
+              {root ? <>Folders live under <code>{root}</code>. A new folder is created for you.</> : " "}
+            </div>
+          </>
+        ) : (
+          <>
+            <Form.Label htmlFor="int-url">Server URL</Form.Label>
+            <Form.Control id="int-url" type="url" placeholder="https://cloud.example.com" value={nc.url}
+              onChange={(e) => setField("url", e.target.value)} />
+            {clearText(nc.url) && (
+              <>
+                <div className={`${s.hint} ${s.warn}`} role="alert">
+                  <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the app password crosses the network
+                  unencrypted. It is only accepted for this machine or a private network unless you allow it.
+                </div>
+                <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={nc.allowInsecureHttp}
+                  onChange={(e) => setField("allowInsecureHttp", e.target.checked)} />
+              </>
+            )}
+
+            <Form.Label htmlFor="int-user">User name</Form.Label>
+            <Form.Control id="int-user" value={nc.user} onChange={(e) => setField("user", e.target.value)} />
+
+            <Form.Label htmlFor="int-pass">App password</Form.Label>
+            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={nc.appPassword}
+              placeholder={integration && nc.secretSet ? "Saved; leave empty to keep it" : ""}
+              aria-describedby="int-pass-hint" onChange={(e) => setField("appPassword", e.target.value)} />
+            <div id="int-pass-hint" className={s.hint}>Create one in Nextcloud under Settings → Security.</div>
+
+            <Form.Label as="span" className={s.mapsLabel}>Folders</Form.Label>
+            <div className={s.maps}>
+              {nc.mappings.map((m, i) => (
+                <div key={i} className={s.map}>
+                  <Form.Control aria-label="Nextcloud folder" placeholder="Nextcloud folder, e.g. Books" value={m.remotePath}
+                    onChange={(e) => setMap(i, "remotePath", e.target.value)} />
+                  <Form.Select aria-label="rmshelf folder" value={m.rmFolder} onChange={(e) => setMap(i, "rmFolder", e.target.value)}>
+                    {folders.map((o) => <option key={o.id} value={o.id}>{"\u00a0\u00a0".repeat(o.depth)}{o.label}</option>)}
+                  </Form.Select>
+                  <Button variant="link" aria-label="Remove folder" disabled={nc.mappings.length < 2}
+                    onClick={() => setField("mappings", nc.mappings.filter((_, j) => j !== i))}><LuX size={16} /></Button>
+                </div>
+              ))}
+              <Button variant="link" className={s.addMap}
+                onClick={() => setField("mappings", [...nc.mappings, { id: "", remotePath: "", rmFolder: "" }])}>
+                <LuPlus size={14} /> Add folder
+              </Button>
+            </div>
+
+            {test && test !== "busy" && (
+              <ul className={s.checks} aria-label="Connection test">
+                {test.checks.map((c) => (
+                  <li key={c.name} className={c.ok ? s.ok : s.fail}>
+                    {c.ok ? <LuCheck size={16} aria-label="passed" /> : <LuX size={16} aria-label="failed" />}
+                    <span><strong>{c.name}</strong> {c.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
       </Modal.Body>
       <Modal.Footer className={s.footer}>
+        {provider === "nextcloud" && (
+          <Button variant="outline-secondary" className={s.testBtn} onClick={runTest}
+            disabled={test === "busy" || !root} aria-busy={test === "busy"}>
+            {test === "busy" ? "Testing…" : "Test connection"}
+          </Button>
+        )}
         <Button variant="secondary" onClick={onClose}>Cancel</Button>
         <Button variant="primary" type="submit" disabled={busy || !root} aria-busy={busy}>
           {busy ? "Saving…" : "Save"}
