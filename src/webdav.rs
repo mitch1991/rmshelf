@@ -128,12 +128,21 @@ impl Dav {
                 .push("");
             Ok::<_, DavError>(u)
         };
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| other(&e.to_string(), pass))?;
+        // one client for every Dav: a tablet request builds a Dav, and must reuse pooled
+        // connections instead of a new TLS setup each time
+        static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let http = match HTTP.get() {
+            Some(c) => c.clone(),
+            None => {
+                let c = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(10))
+                    .read_timeout(Duration::from_secs(30))
+                    .build()
+                    .map_err(|e| other(&e.to_string(), pass))?;
+                HTTP.get_or_init(|| c).clone()
+            }
+        };
         let mut dav = base.clone();
         let segs = ["remote.php", "dav", ""];
         dav.path_segments_mut()
