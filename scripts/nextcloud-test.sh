@@ -5,10 +5,10 @@
 # both ways (Nextcloud trash bin over DAV, rmshelf trash), simultaneous edits -> versions on both sides,
 # and trash bin disabled -> deletes held, reported in the status and in Test connection.
 # Usage: scripts/nextcloud-test.sh   (needs docker, curl, python3, cargo; ports NC_PORT (8089) and PORT (3126))
-# IMAGE: pinned Nextcloud (apache variant, auto-installs on sqlite).
-set -euo pipefail +B
+# IMAGE: Nextcloud image (apache variant, auto-installs on sqlite); the CI job reads the default from here.
+set -Eeuo pipefail +B
 cd "$(dirname "$0")/.."
-IMAGE=${IMAGE:-nextcloud:30.0.11-apache}
+IMAGE=${IMAGE:-nextcloud:32-apache}
 NAME=rmshelf-nextcloud
 NC_PORT=${NC_PORT:-8089}
 PORT=${PORT:-3126}
@@ -26,37 +26,51 @@ trap cleanup EXIT
 
 pass=0
 ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
-fail() { printf 'FAIL %s\n' "$1" >&2; [ ! -f "$T/server.log" ] || tail -n 40 "$T/server.log" >&2; exit 1; }
+# the log is masked: the app password must never reach the CI output
+fail() {
+  trap - ERR
+  printf 'FAIL %s\n' "$1" >&2
+  [ ! -f "$T/server.log" ] || tail -n 40 "$T/server.log" | sed "s/${TOKEN:-@@none@@}/***/g" >&2
+  exit 1
+}
+trap 'fail "line $LINENO: $BASH_COMMAND"' ERR
 expect() { [ "$2" = "$3" ] && ok "$1" || fail "$1: expected [$3], got [$2]"; }
 
 # --- Nextcloud
 docker rm -f -v $NAME >/dev/null 2>&1 || true
+# the build overlaps with the Nextcloud install
 docker run -d --name $NAME --label rmshelf-test=nextcloud -p "127.0.0.1:$NC_PORT:80" \
   -e SQLITE_DATABASE=nc -e NEXTCLOUD_ADMIN_USER=admin -e NEXTCLOUD_ADMIN_PASSWORD="$ADMIN_PW" \
   -e NEXTCLOUD_TRUSTED_DOMAINS="127.0.0.1:$NC_PORT" "$IMAGE" >/dev/null
+cargo build -q
 occ() { docker exec -u www-data "$@" ; }
 for _ in $(seq 120); do
   occ $NAME php occ status 2>/dev/null | grep -q 'installed: true' && break
   sleep 2
 done
 occ $NAME php occ status 2>/dev/null | grep -q 'installed: true' || { docker logs $NAME 2>&1 | tail -n 30; fail "Nextcloud did not install"; }
-occ -e OC_PASS="$USER_PW" $NAME php occ user:add --password-from-env --display-name=Alice alice >/dev/null
-TOKEN=$(occ -e OC_PASS="$USER_PW" $NAME php occ user:auth-tokens:add --password-from-env alice | tail -n 1 | tr -d '[:space:]')
-[ -n "$TOKEN" ] || fail "no app password"
+# the entrypoint goes on after the install (trusted domains, Apache): wait until HTTP answers too
+for _ in $(seq 60); do curl -sf "$NC/status.php" | grep -q '"installed":true' && break; sleep 1; done
+curl -sf "$NC/status.php" | grep -q '"installed":true' || fail "Nextcloud does not answer over HTTP"
+occ -e NC_PASS="$USER_PW" -e OC_PASS="$USER_PW" $NAME php occ user:add --password-from-env --display-name=Alice alice >/dev/null
+TOKEN=$(occ -e NC_PASS="$USER_PW" -e OC_PASS="$USER_PW" $NAME php occ user:auth-tokens:add --password-from-env alice | tail -n 1 | tr -d '[:space:]')
+[[ $TOKEN =~ ^[A-Za-z0-9]{72}$ ]] || fail "no app password in the occ output"
 ok "Nextcloud $IMAGE up, user alice with an app password"
 
-dav() { m=$1; p=$2; shift 2; curl -s -o "$T/dav" -w '%{http_code}' -X "$m" -u "alice:$TOKEN" "$@" "$NC/remote.php/dav/$p"; }
+# the password goes through a file, not the command line
+printf 'machine 127.0.0.1 login alice password %s\n' "$TOKEN" >"$T/netrc"
+dav() { m=$1; p=$2; shift 2; curl -s -o "$T/dav" -w '%{http_code}' -X "$m" --netrc-file "$T/netrc" "$@" "$NC/remote.php/dav/$p"; }
 dav_ok() { c=$(dav "$@") || true; case $c in 2*) ;; *) fail "DAV $1 $2: $c" ;; esac; }
 # names under a Nextcloud folder, one per line
-ls_nc() { dav PROPFIND "files/alice/$1" -H 'Depth: 1' >/dev/null; python3 -I -c '
+ls_nc() { c=$(dav PROPFIND "files/alice/$1" -H 'Depth: 1') || true; [ "$c" = 207 ] || fail "PROPFIND $1: $c"; python3 -I -c '
 import re,sys,urllib.parse as u
 for h in re.findall(r"<d:href>([^<]*)</d:href>", open(sys.argv[1]).read()): print(u.unquote(h).rstrip("/").split("/")[-1])' "$T/dav"; }
-trash_nc() { dav PROPFIND trashbin/alice/trash -H 'Depth: 1' >/dev/null; cat "$T/dav"; }
+trash_nc() { c=$(dav PROPFIND trashbin/alice/trash -H 'Depth: 1') || true; [ "$c" = 207 ] || fail "trash PROPFIND: $c"; cat "$T/dav"; }
 
 # --- rmshelf
-cargo build -q
 PORT=$PORT DATADIR="$T/data" JWT_SECRET_KEY=nc-test RATE_LIMIT_PER_MIN=0 target/debug/rmshelf >"$T/server.log" 2>&1 & PID=$!
-until curl -s -o /dev/null "$B/health"; do kill -0 $PID || fail "rmshelf exited"; sleep 0.25; done
+for _ in $(seq 120); do curl -sf -o /dev/null "$B/health" && break; kill -0 $PID || fail "rmshelf exited"; sleep 0.25; done
+curl -sf -o /dev/null "$B/health" || fail "rmshelf does not answer"
 U=$B/ui/api
 json='content-type: application/json'
 curl -sf -o /dev/null -H "$json" -d '{"email":"admin@x","password":"pw"}' "$U/register"
@@ -103,7 +117,7 @@ B, TOK, ID, NAME, FT, PAGES, INK, PDF, RM = sys.argv[1:10]
 def call(m, p, data=None, h=None):
     r = ur.Request(B + p, data=data, method=m, headers=dict(h or {}, Authorization="Bearer " + TOK))
     try:
-        return ur.urlopen(r).read()
+        return ur.urlopen(r, timeout=30).read()
     except ue.HTTPError as e:
         if e.code == 404: return None
         raise
@@ -122,13 +136,20 @@ for n in sorted(files):
     call("PUT", "/sync/v3/files/" + sha(files[n]), files[n], {"rm-filename": n})
 index = "3\n" + lines; dh = hashlib.sha256(digest).hexdigest()
 call("PUT", "/sync/v3/files/" + dh, index.encode())
-root = json.loads(call("GET", "/sync/v4/root"))
-old = call("GET", "/sync/v3/files/" + root["hash"]) or b"3\n"
-keep = [l for l in old.decode().split("\n")[1:] if l and l.split(":")[2] != ID]
-keep.append("%s:80000000:%s:%d:%d" % (dh, ID, len(files), sum(map(len, files.values()))))
-new = ("3\n" + "\n".join(keep) + "\n").encode()
-call("PUT", "/sync/v3/files/" + sha(new), new)
-call("PUT", "/sync/v3/root", json.dumps({"generation": root["generation"], "hash": sha(new), "broadcast": True}).encode())
+for _ in range(5):  # the root is a compare-and-swap: a lost race is read again, as xochitl does
+    root = json.loads(call("GET", "/sync/v4/root"))
+    old = call("GET", "/sync/v3/files/" + root["hash"]) or b"3\n"
+    keep = [l for l in old.decode().split("\n")[1:] if l and l.split(":")[2] != ID]
+    keep.append("%s:80000000:%s:%d:%d" % (dh, ID, len(files), sum(map(len, files.values()))))
+    new = ("3\n" + "\n".join(keep) + "\n").encode()
+    call("PUT", "/sync/v3/files/" + sha(new), new)
+    try:
+        call("PUT", "/sync/v3/root", json.dumps({"generation": root["generation"], "hash": sha(new), "broadcast": True}).encode())
+        break
+    except ue.HTTPError as e:
+        if e.code not in (409, 412): raise
+else:
+    sys.exit("root generation kept changing")
 PY
 printf '%s' 'cmVNYXJrYWJsZSAubGluZXMgZmlsZSwgdmVyc2lvbj02ICAgICAgICAgIFMAAAAAAgIFHwABLwABPwABTwABVAAAAABsPQAAAAMUEQAAACQAAAAAOAAAAAAAAPA/RAAAAABcHAAAAACAL8QAAEhCAAAIAAD/AADIQgAASEIAAAgAAP9vAAE=' | base64 -d >"$T/ink.rm"
 # tablet ID NAME FILETYPE PAGES INKPAGES [PDF]
@@ -137,7 +158,8 @@ uuid() { python3 -I -c 'import uuid; print(uuid.uuid4())'; }
 mkpdf() { python3 -I "$T/tablet.py" pdf "$1" "$2"; }
 
 # --- integration: Books <-> top level, both ways, no edit delay
-curl -sf -o /dev/null -b "$T/jar" -H "$json" -d "{\"name\":\"Cloud\",\"provider\":\"nextcloud\",\"url\":\"$NC\",\"user\":\"alice\",\"appPassword\":\"$TOKEN\",\"direction\":\"both\",\"debounceMin\":0,\"mappings\":[{\"remotePath\":\"Books\",\"rmFolder\":\"\"}]}" "$U/integrations"
+printf '{"name":"Cloud","provider":"nextcloud","url":"%s","user":"alice","appPassword":"%s","direction":"both","debounceMin":0,"mappings":[{"remotePath":"Books","rmFolder":""}]}' "$NC" "$TOKEN" >"$T/integration.json"
+curl -sf -o /dev/null -b "$T/jar" -H "$json" -d "@$T/integration.json" "$U/integrations"
 IID=$(web GET /integrations | J 'd[0]["ID"]')
 S=/integrations/$IID/sync
 dav_ok MKCOL files/alice/Books
@@ -203,8 +225,9 @@ mkpdf "$T/c.pdf" "Gamma"; mkpdf "$T/c2.pdf" "Gamma on Nextcloud"
 dav_ok PUT files/alice/Books/c.pdf --data-binary "@$T/c.pdf"
 sync_ok
 CID=$(docid c)
-tablet "$CID" c pdf p1 p1 "$T/c.pdf"
+# Nextcloud first: remote edits are only seen by a poll, but a tablet edit can start a run by itself
 dav_ok PUT files/alice/Books/c.pdf --data-binary "@$T/c2.pdf"
+tablet "$CID" c pdf p1 p1 "$T/c.pdf"
 sync_ok
 ls_nc Books | grep -q '^c (rmshelf .* UTC)\.pdf$' && ok "conflict: rmshelf's edit is a version in Nextcloud" || fail "conflict: no rmshelf version"
 docs | awk -F'\t' '$2 ~ /^c \(Nextcloud / && $4 == "entries" { f = 1 } END { exit !f }' && ok "conflict: Nextcloud's edit is a version in rmshelf" || fail "conflict: no Nextcloud version"

@@ -67,8 +67,6 @@ jobs:
     name: nextcloud
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      NC_IMAGE: nextcloud:30.0.11-apache
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/ui
@@ -76,18 +74,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # throwaway Nextcloud + rmshelf: import, export, rename/move, trash both ways, conflicts, trash bin off
       - run: scripts/nextcloud-test.sh
-        env:
-          IMAGE: ${{ env.NC_IMAGE }}
-      # nothing stays allocated on the runner, also after a failure or a cancel
+      # nothing stays allocated on the runner, also after a failure or a cancel (the script's own
+      # temp dir is removed by its trap)
       - name: cleanup
         if: always()
         run: |
-          docker rm -f -v rmshelf-nextcloud || true
           docker ps -aq --filter label=rmshelf-test=nextcloud | xargs -r docker rm -f -v
-          docker volume prune -f
-          docker rmi -f "$NC_IMAGE" || true
-          docker image prune -af
-          rm -rf "${TMPDIR:-/tmp}"/tmp.* || true
+          image=$(sed -n 's/^IMAGE=${IMAGE:-\(.*\)}$/\1/p' scripts/nextcloud-test.sh)
+          docker rmi -f "$image" || true
 
   scripts:
     name: scripts
