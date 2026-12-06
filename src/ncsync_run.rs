@@ -1,7 +1,7 @@
 //! One sync run of one Nextcloud mapping: scan both sides, pair items with their `nc_sync` rows
-//! (Nextcloud by fileid, rmshelf by doc id), `decide`, and import new files and versions into
-//! rmshelf in batched `sync::commit`s (one SyncComplete each). Other ops are counted until their
-//! executors land (rmshelf moves and trash PR5c, Nextcloud side PR6).
+//! (Nextcloud by fileid, rmshelf by doc id), `decide`, and apply Nextcloud's changes to rmshelf
+//! (new files and versions, moves, trash) in batched `sync::commit`s (one SyncComplete each).
+//! Nextcloud-side ops are counted until their executor lands (PR6).
 //!
 //! Restart safety: an import's row is `pending` with the new doc's id until after the commit; a
 //! leftover one adopts that doc, or redoes the import under the same id: never a duplicate.
@@ -27,10 +27,10 @@ const DROP: &str = "DELETE FROM nc_sync WHERE id = ?1";
 pub struct Report {
     pub paired: u32,
     pub imported: u32,
+    pub moved: u32,
+    pub trashed: u32,
     pub skipped: u32,
     pub waiting: u32,
-    /// Move and trash ops for rmshelf, left for their executor.
-    pub to_rmshelf: u32,
     pub to_nextcloud: u32,
     pub failed: u32,
 }
@@ -54,8 +54,34 @@ struct Rem {
     modified: i64,
 }
 
-/// A doc to add in the next commit and its row, written once the commit went through.
-type Step = (Entry, DbRow);
+/// A library edit for the next commit.
+enum Edit {
+    Add(Entry),
+    /// doc id, new parent and name (`None` keeps the name)
+    Move(String, String, Option<String>),
+    /// into the trash with this folder, in the same commit
+    Along(String),
+    /// already done: a redone move
+    Keep,
+}
+
+/// An edit and its row, written once the commit went through.
+type Step = (Edit, DbRow, What);
+
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    Import,
+    Move,
+    Trash,
+    /// only the Nextcloud path changed (with its folder): neither counted nor logged
+    Path,
+}
+
+impl What {
+    fn as_str(self) -> &'static str {
+        ["import", "move", "trash", "move"][self as usize]
+    }
+}
 
 type Docs = HashMap<String, DocInfo>;
 /// Nextcloud folder path → its doc.
@@ -71,8 +97,12 @@ struct Run<'a> {
     map: &'a Mapping,
     run: String,
     rep: Report,
-    /// Imported docs waiting for the next commit, with their rows to write after it.
+    /// Edits waiting for the next commit, with their rows to write after it.
     steps: Vec<Step>,
+    /// Folders going to the trash in this run.
+    trashing: HashSet<String>,
+    /// Doc → parent in the library, as the run found it.
+    parents: HashMap<String, String>,
 }
 
 const STATUS: [(Status, &str); 6] = [
@@ -148,6 +178,8 @@ pub async fn run_once(
         run: uuid(),
         rep,
         steps: vec![],
+        trashing: HashSet::new(),
+        parents: HashMap::new(),
     };
     let r = run.go(cfg).await;
     let e = r.as_ref().err();
@@ -167,12 +199,22 @@ pub async fn run_once(
     r.map(|_| run.rep)
 }
 
+/// `p` and the folders above it in the library, up to the top or the trash.
+fn ancestors<'a>(up: &'a HashMap<String, String>, p: &'a str) -> impl Iterator<Item = &'a str> {
+    let next = |p: &&'a str| up.get(*p).map(String::as_str).filter(|p| !p.is_empty());
+    std::iter::successors(Some(p), next).take(64)
+}
+
 impl Run<'_> {
     async fn go(&mut self, cfg: &Cfg) -> Result<(), String> {
         let dav = Dav::new(&cfg.url, &cfg.user_id, &cfg.app_password).map_err(err)?;
         let mut rows = self.rows().map_err(err)?;
-        let rems = self.remote(&dav).await?;
+        let (rems, listed) = self.remote(&dav, &rows).await?;
         let (locs, all) = self.local().await?;
+        self.parents = all
+            .values()
+            .map(|d| (d.id.clone(), d.parent.clone()))
+            .collect();
         let now = now().as_secs() as i64;
         // the trash bin only matters for Nextcloud deletes, which the export executor checks
         let cx = Ctx {
@@ -246,7 +288,7 @@ impl Run<'_> {
                                 (Status::Ok, h.clone(), h);
                             (x.row.doc_parent, x.row.doc_name) =
                                 (Some(d.parent.clone()), Some(d.name.clone()));
-                            self.done(&x);
+                            self.done(&x, What::Import);
                         }
                         (None, Some(r)) => self.import(&dav, x, r, false).await,
                         (None, None) => self.exec(Some(x), None, DROP),
@@ -254,17 +296,35 @@ impl Run<'_> {
                 }
                 Action::Apply { ops, conflict } => {
                     let mut cur = x.unwrap_or_default();
+                    // the move goes last: after a new version, `cur` is the old doc's row
+                    let mut ops = ops;
+                    ops.sort_by_key(|o| *o == Op::MoveLocal);
                     for op in ops {
-                        match (op, r) {
-                            (Op::Import | Op::ImportVersion, Some(r)) => {
+                        match (op, r, lo.zip(l.as_deref())) {
+                            (Op::Import | Op::ImportVersion, Some(r), _) => {
                                 if let Some(new) = self.intend(&mut cur, &mut dirs, op, r) {
                                     self.import(&dav, new, r, conflict).await;
                                 }
                             }
+                            (Op::MoveLocal, Some(r), Some(l)) => {
+                                self.move_local(&cur, &dirs, r, l, conflict)
+                            }
+                            (Op::TrashLocal, _, Some((l, id))) => {
+                                let mut fin = cur.clone();
+                                fin.row.status = Status::Trashed;
+                                let edit = match self.trashing.contains(&l.parent) {
+                                    true => Edit::Along(l.parent.clone()),
+                                    false => Edit::Move(id.into(), "trash".into(), None),
+                                };
+                                if l.kind == Kind::Folder {
+                                    self.trashing.insert(id.into());
+                                }
+                                self.steps.push((edit, fin, What::Trash));
+                            }
                             (
                                 Op::Import | Op::ImportVersion | Op::MoveLocal | Op::TrashLocal,
-                                _,
-                            ) => self.rep.to_rmshelf += 1,
+                                ..,
+                            ) => self.fail("apply", path, "the item is missing on one side"),
                             _ => self.rep.to_nextcloud += 1,
                         }
                     }
@@ -277,7 +337,51 @@ impl Run<'_> {
         if !self.steps.is_empty() {
             self.commit().await;
         }
+        // an unchanged folder skips its listing next time only if all below it is in sync here
+        let to_rm = matches!(cfg.sync.direction, Direction::Both | Direction::NcToRm);
+        if to_rm && self.rep.failed == 0 && self.rep.waiting == 0 {
+            let q = "UPDATE nc_sync SET remote_etag = ?1 WHERE integration_id = ?2
+                     AND mapping_id = ?3 AND remote_fileid = ?4 AND kind = 'folder'";
+            let mut c = self.st.db.c();
+            let res = c.transaction().and_then(|tx| {
+                let mut s = tx.prepare(q)?;
+                for (fileid, etag) in listed {
+                    s.execute(params![etag, self.int, self.map.id, fileid])?;
+                }
+                drop(s);
+                tx.commit()
+            });
+            if let Err(e) = res {
+                self.fail("row", None, &e.to_string());
+            }
+        }
         Ok(())
+    }
+
+    /// Moves doc `l` to where `r` is on Nextcloud; only its place and the path are recorded.
+    fn move_local(&mut self, cur: &DbRow, dirs: &Dirs, r: &Rem, l: (&Local, &str), c: bool) {
+        let path = Some(r.r.path.as_str());
+        let dir = r.r.path.rsplit_once('/').map_or("", |d| d.0);
+        let Some(parent) = dirs.get(dir).cloned() else {
+            return self.fail("move", path, "its folder is not synced");
+        };
+        let (mut fin, name) = (cur.clone(), stem(&r.r));
+        // a superseded row tracks rmshelf only
+        if fin.fileid.is_some() {
+            fin.row.remote_path = Some(r.r.path.clone());
+            fin.row.status = [Status::Ok, Status::Conflict][c as usize];
+        }
+        (fin.row.doc_parent, fin.row.doc_name) = (Some(parent.clone()), Some(name.clone()));
+        // a redone move finds the doc already there; one that only followed its folder changes
+        // no more than the path
+        let here = l.0.parent == parent && l.0.name == name;
+        let at = (cur.row.doc_parent.as_ref(), cur.row.doc_name.as_ref());
+        let what = [What::Move, What::Path][(here && at == (Some(&parent), Some(&name))) as usize];
+        let edit = match here {
+            true => Edit::Keep,
+            false => Edit::Move(l.1.into(), parent, Some(name)),
+        };
+        self.steps.push((edit, fin, what));
     }
 
     fn rows(&self) -> rusqlite::Result<Vec<DbRow>> {
@@ -436,20 +540,25 @@ impl Run<'_> {
                 fin.row.status = [Status::Ok, Status::Conflict][conflict as usize];
                 (fin.row.doc_hash, fin.row.seen_hash) = (Some(hash.clone()), Some(hash));
                 fin.row.seen_at = now().as_secs() as i64;
-                self.steps.push((add, fin));
+                self.steps.push((Edit::Add(add), fin, What::Import));
             }
             Err(e) => self.fail("import", Some(&r.r.path), &e),
         }
     }
 
-    /// Finalizes the row of an import that is in the library.
-    fn done(&mut self, x: &DbRow) {
+    /// Finalizes the row of an edit that is in the library.
+    fn done(&mut self, x: &DbRow, what: What) {
         let (res, path) = (self.put(&self.st.db.c(), x), x.row.remote_path.as_deref());
-        match res {
-            Ok(_) => self.rep.imported += 1,
-            Err(e) => return self.fail("import", path, &e.to_string()),
+        if let Err(e) = res {
+            return self.fail(what.as_str(), path, &e.to_string());
         }
-        self.log("import", path, None);
+        *match what {
+            What::Import => &mut self.rep.imported,
+            What::Move => &mut self.rep.moved,
+            What::Trash => &mut self.rep.trashed,
+            What::Path => return,
+        } += 1;
+        self.log(what.as_str(), path, None);
     }
 
     /// GET → temp file → blob store → the doc (or folder) of row `x`, and its content hash.
@@ -500,44 +609,100 @@ impl Run<'_> {
         Ok((doc.map_err(err)?, ch))
     }
 
-    /// Adds the waiting docs in one root commit, then finalizes their rows. Each CAS attempt checks
-    /// again: a doc already there is done (redo), one whose parent is gone stays pending.
+    /// Applies the waiting edits in one root commit, then finalizes their rows. Each CAS attempt
+    /// checks again: a doc already there is done (redo), one whose doc or folder is gone waits.
     async fn commit(&mut self) {
         let steps = std::mem::take(&mut self.steps);
-        let mut ok = vec![];
-        let r = sync::commit(self.st, self.uid, &self.run, |mut es| {
-            ok.clear();
+        // only redone moves: no empty commit, no SyncComplete
+        if steps.iter().all(|s| matches!(s.0, Edit::Keep)) {
+            return steps.iter().for_each(|s| self.done(&s.1, s.2));
+        }
+        let ok = std::sync::Mutex::new(vec![]);
+        let (st, uid, steps_r, ok_r) = (self.st, self.uid, &steps, &ok);
+        let parents = &self.parents;
+        let r = sync::commit(st, uid, &self.run, |mut es| async move {
             let mut names: HashSet<String> = es.iter().map(|e| e.name.clone()).collect();
-            names.insert(String::new());
-            for s in &steps {
-                let done = names.contains(&s.0.name);
-                let fits = !done && names.contains(s.1.row.doc_parent.as_deref().unwrap_or(""));
-                if fits {
-                    names.insert(s.0.name.clone());
-                    es.push(s.0.clone());
+            names.extend([String::new(), "trash".into()]);
+            let (mut failed, mut res, mut up) = (HashSet::new(), vec![], parents.clone());
+            const GONE: &str = "it or its folder is no longer in the library";
+            for (edit, x, _) in steps_r {
+                let done = match edit {
+                    Edit::Add(d) if names.contains(&d.name) => Ok(()),
+                    Edit::Add(d) => {
+                        let fits = names.contains(x.row.doc_parent.as_deref().unwrap_or(""));
+                        if fits {
+                            names.insert(d.name.clone());
+                            es.push(d.clone());
+                        }
+                        fits.then_some(()).ok_or(GONE)
+                    }
+                    Edit::Move(id, p, name) => match es.iter().position(|e| e.name == *id) {
+                        // never into itself, below itself or into a folder in the trash
+                        Some(_)
+                            if p != "trash"
+                                && ancestors(&up, p).any(|a| a == id || a == "trash") =>
+                        {
+                            Err("the target folder is inside it or in the trash")
+                        }
+                        Some(i) if names.contains(p) => {
+                            match sync::retarget(st, uid, &es[i], name.as_deref(), p).await {
+                                Ok(e) => {
+                                    es[i] = e;
+                                    up.insert(id.clone(), p.clone());
+                                    Ok(())
+                                }
+                                Err(_) => Err("its metadata could not be rewritten"),
+                            }
+                        }
+                        _ => Err(GONE),
+                    },
+                    Edit::Along(f) => (!failed.contains(f)).then_some(()).ok_or(GONE),
+                    Edit::Keep => Ok(()),
+                };
+                if done.is_err() {
+                    failed.extend(x.row.doc_id.clone());
                 }
-                ok.push(done || fits);
+                res.push(done);
             }
-            std::future::ready(Ok(es))
+            *ok_r.lock().unwrap_or_else(|e| e.into_inner()) = res;
+            Ok(es)
         })
         .await;
-        for (s, ok) in steps.iter().zip(ok.iter().chain(std::iter::repeat(&false))) {
-            let path = s.1.row.remote_path.as_deref();
-            if r.is_err() {
-                self.fail("import", path, "the library could not be saved");
-            } else if !ok {
-                self.fail("import", path, "its folder is no longer in the library");
-            } else {
-                self.done(&s.1);
+        let ok = ok.into_inner().unwrap_or_else(|e| e.into_inner());
+        let none = std::iter::repeat(&Err("the library could not be saved"));
+        for (s, ok) in steps.iter().zip(ok.iter().chain(none)) {
+            let (path, what) = (s.1.row.remote_path.as_deref(), s.2);
+            let ok = r
+                .as_ref()
+                .map_err(|_| "the library could not be saved")
+                .and(*ok);
+            match ok {
+                Ok(()) => self.done(&s.1, what),
+                Err(e) => {
+                    // what is in it moves to the trash on its own, in a later batch
+                    s.1.row.doc_id.as_ref().map(|d| self.trashing.remove(d));
+                    self.fail(what.as_str(), path, e);
+                }
             }
         }
     }
 
-    /// The mapped folder, listed level by level. A listing error or a tree deeper than
-    /// `MAX_DEPTH` fails the run: a partial scan would read as deletes.
-    async fn remote(&self, dav: &Dav) -> Result<Vec<Rem>, String> {
+    /// The mapped folder, listed level by level, and its folders' `(fileid, etag)`. A folder whose
+    /// path and etag match its row is not listed again (its etag changes with anything below it):
+    /// its rows stand in. A listing error or a tree deeper than `MAX_DEPTH` fails the run: a
+    /// partial scan would read as deletes.
+    async fn remote(
+        &self,
+        dav: &Dav,
+        rows: &[DbRow],
+    ) -> Result<(Vec<Rem>, Vec<(String, String)>), String> {
         let root = self.map.remote_path.as_str();
         let (mut out, mut level) = (vec![], vec![root.to_string()]);
+        let (mut kept, mut dirs) = (HashSet::new(), vec![]);
+        let by_id: HashMap<&str, &DbRow> = rows
+            .iter()
+            .filter_map(|x| Some((x.fileid.as_deref()?, x)))
+            .collect();
         for depth in 0..=MAX_DEPTH {
             for d in std::mem::take(&mut level) {
                 if depth == MAX_DEPTH {
@@ -553,7 +718,17 @@ impl Run<'_> {
                         continue;
                     }
                     if e.dir {
-                        level.push(e.path);
+                        let x = by_id.get(fileid.as_str());
+                        let same = x.is_some_and(|x| {
+                            x.row.remote_path.as_ref() == Some(&rel)
+                                && x.row.remote_etag.as_ref() == Some(&etag)
+                        });
+                        if same {
+                            kept.insert(rel.clone());
+                        } else {
+                            level.push(e.path);
+                        }
+                        dirs.push((fileid.clone(), etag.clone()));
                     }
                     let kind = if e.dir { Kind::Folder } else { Kind::File };
                     let r = Remote {
@@ -572,7 +747,28 @@ impl Run<'_> {
                 }
             }
         }
-        Ok(out)
+        let under = |p: &str| p.match_indices('/').any(|(i, _)| kept.contains(&p[..i]));
+        // a trashed row's file was gone when last seen
+        let live = rows
+            .iter()
+            .filter(|x| x.fileid.is_some() && x.row.status != Status::Trashed);
+        for x in live.filter(|x| x.row.remote_path.as_deref().is_some_and(under)) {
+            let (path, etag) = (x.row.remote_path.clone(), x.row.remote_etag.clone());
+            let [path, etag, fileid] =
+                [path, etag, x.fileid.clone()].map(Option::unwrap_or_default);
+            let r = Remote {
+                kind: x.kind,
+                path,
+                etag,
+                size: x.size,
+            };
+            out.push(Rem {
+                r,
+                fileid,
+                modified: 0,
+            });
+        }
+        Ok((out, dirs))
     }
 
     /// Live docs below the mapped folder by id, with their path there (`.pdf`/`.epub` on files),

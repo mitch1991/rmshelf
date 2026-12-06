@@ -609,30 +609,8 @@ async fn update(State(st): State<St>, w: WebUser, b: Bytes) -> R {
             .iter()
             .position(|e| e.name == r.id)
             .ok_or_else(|| err_json(404, "document not found"))?;
-        let mut files = parse(&blobs::read(st, uid, &es[i].hash).await?).map_err(e500)?;
-        let m = files
-            .iter_mut()
-            .find(|f| f.name.ends_with(".metadata"))
-            .ok_or_else(|| e500("document has no metadata"))?;
-        let mut meta: Value =
-            serde_json::from_slice(&blobs::read(st, uid, &m.hash).await?).map_err(e500)?;
-        if !meta.is_object() {
-            return Err(e500("metadata is not an object"));
-        }
-        if !r.name.is_empty() {
-            meta["visibleName"] = r.name.clone().into();
-        }
-        meta["parent"] = r.parent.clone().into();
-        meta["version"] = (meta["version"].as_i64().unwrap_or(0) + 1).into();
-        *m = file_entry(
-            st,
-            uid,
-            &m.name.clone(),
-            serde_json::to_vec(&meta).map_err(e500)?,
-        )
-        .await
-        .map_err(e500)?;
-        es[i] = write_doc(st, uid, &r.id, files).await.map_err(e500)?;
+        let name = (!r.name.is_empty()).then_some(r.name.as_str());
+        es[i] = sync::retarget(st, uid, &es[i], name, &r.parent).await?;
         Ok(es)
     })
     .await?;

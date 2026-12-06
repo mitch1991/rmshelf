@@ -241,6 +241,11 @@ impl Db {
                 params![id, n, keep],
             )?;
         }
+        // a skipped folder hides what has no row below it: list everything again under new settings
+        tx.execute(
+            "UPDATE nc_sync SET remote_etag = NULL WHERE integration_id = ?1 AND ?2 = 1 AND kind = 'folder'",
+            params![id, n],
+        )?;
         tx.commit()?;
         Ok(n == 1)
     }
@@ -383,18 +388,26 @@ mod tests {
     #[test]
     fn update_drops_sync_state_of_changed_mappings() {
         let db = seeded();
+        let etags = "UPDATE nc_sync SET kind = 'folder', remote_etag = 'e'";
+        db.c().execute_batch(etags).unwrap();
+        let listed = |db: &Db| -> i64 {
+            let q = "SELECT count(*) FROM nc_sync WHERE remote_etag IS NOT NULL";
+            db.c().query_row(q, [], |r| r.get(0)).unwrap()
+        };
         let new = ("n2", "nextcloud", "{}");
         assert!(
             !db.update_integration("other", "i1", new, &[]).unwrap(),
             "owner only"
         );
         assert_eq!(left(&db, "nc_sync").len(), 4, "nothing dropped");
+        assert_eq!(listed(&db), 4);
         assert!(db
             .update_integration("u", "i1", new, &["a".into()])
             .unwrap());
         for t in ["nc_sync", "nc_sync_runs"] {
             assert_eq!(left(&db, t), ["i1a", "i2a", "i2b"], "{t}");
         }
+        assert_eq!(listed(&db), 2, "folders of i1 are listed again");
         assert_eq!(left(&db, "nc_sync_log").len(), 4, "history stays");
         db.update_integration("u", "i1", new, &[]).unwrap();
         assert_eq!(

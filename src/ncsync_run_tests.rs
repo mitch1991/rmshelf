@@ -15,9 +15,9 @@ fn cfg(f: &Fake) -> Cfg {
     serde_json::from_value(c).unwrap()
 }
 
-/// `[paired, imported, skipped, waiting, to_rmshelf, to_nextcloud, failed]`; the text file is
-/// always skipped.
-async fn run(u: &Ui, f: &Fake) -> [u32; 7] {
+/// `[paired, imported, moved, trashed, skipped, waiting, to_nextcloud, failed]`; the text file
+/// is always skipped.
+async fn run(u: &Ui, f: &Fake) -> [u32; 8] {
     let c = cfg(f);
     let r = run_once(&u.st, UID, "i1", &c, &c.mappings[0])
         .await
@@ -25,15 +25,16 @@ async fn run(u: &Ui, f: &Fake) -> [u32; 7] {
     [
         r.paired,
         r.imported,
+        r.moved,
+        r.trashed,
         r.skipped,
         r.waiting,
-        r.to_rmshelf,
         r.to_nextcloud,
         r.failed,
     ]
 }
 
-const QUIET: [u32; 7] = [0, 0, 1, 0, 0, 0, 0];
+const QUIET: [u32; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 
 /// Puts doc `id` (a folder when `data` is `None`) into the library, replacing one with that id.
 async fn doc(u: &Ui, id: &str, name: &str, data: Option<&[u8]>, parent: &str) {
@@ -87,11 +88,11 @@ async fn first_run_pairs_by_path_and_counts_the_rest() {
     f.fs.lock().unwrap().put("Books/Sub/n.pdf", Some(b"%PDF n"));
     doc(&u, "mine", "mine", Some(b"%PDF mine"), "").await;
     // a, Sub and Sub/b pair; Sub/n.pdf goes into the folder paired just now
-    assert_eq!(run(&u, &f).await, [3, 1, 1, 0, 0, 1, 0]);
+    assert_eq!(run(&u, &f).await, [3, 1, 0, 0, 1, 0, 1, 0]);
     let q = "SELECT doc_parent FROM nc_sync WHERE remote_path = 'Sub/n.pdf'";
     assert_eq!(one::<String>(&u, q), "sub");
     assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 4);
-    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 0, 1, 0], "pairs once");
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0], "pairs once");
 }
 
 #[tokio::test]
@@ -103,20 +104,23 @@ async fn changes_on_both_sides_are_detected() {
     f.fs.lock()
         .unwrap()
         .put("Books/Sub/b.pdf", Some(b"%PDF b2"));
-    assert_eq!(run(&u, &f).await, [0, 1, 1, 0, 0, 0, 0], "new version of b");
+    // a new version of b
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
     f.dav()
         .mv("Books/a.pdf", "Books/a2.pdf", None)
         .await
         .unwrap();
-    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0], "and a renamed");
+    // and a renamed here
+    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(docs(&u).await["a2"].0, "a");
 
-    // a is now annotated here and renamed there (a version for Nextcloud, a rename here, not
-    // applied yet); b's old version, which tracks rmshelf only, went to the trash here
+    // a is now annotated here (a version for Nextcloud, not applied yet); b's old version,
+    // which tracks rmshelf only, went to the trash here
     let seen = "SELECT seen_hash FROM nc_sync WHERE doc_id = 'a'";
     let before: String = one(&u, seen);
-    doc(&u, "a", "a", Some(b"%PDF a, annotated"), "").await;
+    doc(&u, "a", "a2", Some(b"%PDF a, annotated"), "").await;
     doc(&u, "b", "b", Some(b"%PDF b"), "trash").await;
-    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 1, 0]);
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0]);
     assert_ne!(
         one::<String>(&u, seen),
         before,
@@ -125,8 +129,10 @@ async fn changes_on_both_sides_are_detected() {
 
     // b's old version's row was dropped; deleted there, its new version goes to the trash here
     f.dav().delete("Books/Sub/b.pdf", None).await.unwrap();
-    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 2, 1, 0]);
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 1, 1, 0, 1, 0]);
     assert_eq!(one::<i64>(&u, "SELECT count(*) FROM nc_sync"), 3);
+    let v = docs(&u).await.into_values().find(|d| d.1 == "trash");
+    assert!(v.is_some(), "b's new version is in the trash");
 }
 
 #[tokio::test]
@@ -168,7 +174,7 @@ async fn imported() -> (Ui, Fake) {
     ] {
         f.fs.lock().unwrap().put(p, d);
     }
-    assert_eq!(run(&u, &f).await, [0, 3, 1, 0, 0, 0, 0]);
+    assert_eq!(run(&u, &f).await, [0, 3, 0, 0, 1, 0, 0, 0]);
     (u, f)
 }
 
@@ -192,7 +198,7 @@ async fn imports_in_one_commit_then_new_versions_beside_untouched_docs() {
     let entry = |es: Vec<Entry>| es.into_iter().find(|e| e.name == a);
     let before = entry(sync::root_entries(&u.st, UID).await.unwrap().0);
     f.fs.lock().unwrap().put("Books/a.pdf", Some(b"%PDF a v2"));
-    assert_eq!(run(&u, &f).await, [0, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
     let after = entry(sync::root_entries(&u.st, UID).await.unwrap().0);
     assert_eq!(after, before, "the old doc is byte-identical");
     let v = docs(&u)
@@ -226,14 +232,14 @@ async fn a_crash_between_intent_and_finalize_leaves_no_duplicate() {
 
     // committed, never finalized: the docs are adopted
     pending("");
-    assert_eq!(run(&u, &f).await, [0, 3, 1, 0, 0, 0, 0]);
+    assert_eq!(run(&u, &f).await, [0, 3, 0, 0, 1, 0, 0, 0]);
     assert_eq!((docs(&u).await.len(), generation(&u)), (3, 1));
     assert_eq!(run(&u, &f).await, QUIET, "adopted rows are final");
 
     // intent written, library never committed: redone under the same id
     forget(&u, &a).await;
     pending(&only_a);
-    assert_eq!(run(&u, &f).await, [0, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
     assert_eq!((docs(&u).await.len(), &docs(&u).await["a"].0), (3, &a));
     assert_eq!(run(&u, &f).await, QUIET);
 
@@ -244,4 +250,83 @@ async fn a_crash_between_intent_and_finalize_leaves_no_duplicate() {
     run(&u, &f).await;
     let q = format!("SELECT count(*) FROM nc_sync{only_a}");
     assert_eq!(one::<i64>(&u, &q), 0);
+}
+
+#[tokio::test]
+async fn renames_moves_and_deletes_follow_into_the_library() {
+    let (u, f) = imported().await;
+    let d = docs(&u).await;
+    let (a, sub) = (d["a"].0.clone(), d["Sub"].0.clone());
+    let dav = f.dav();
+    dav.mkcol("Books/New").await.unwrap();
+    dav.mv("Books/a.pdf", "Books/New/a2.pdf", None)
+        .await
+        .unwrap();
+    dav.mv("Books/Sub", "Books/Sub2", None).await.unwrap();
+    // New is imported, a and Sub move; b's row only follows its folder: not counted
+    assert_eq!(run(&u, &f).await, [0, 1, 2, 0, 1, 0, 0, 0]);
+    let d = docs(&u).await;
+    assert_eq!((&d["a2"].0, &d["a2"].1), (&a, &d["New"].0));
+    assert_eq!((&d["Sub2"].0, &d["b"].1), (&sub, &sub));
+    assert_eq!(run(&u, &f).await, QUIET, "the second run is a no-op");
+
+    // a redone move whose commit went through edits nothing; that run recorded no folder etags
+    let q =
+        format!("UPDATE nc_sync SET doc_name = 'a', remote_path = 'a.pdf' WHERE doc_id = '{a}'");
+    u.st.db.c().execute(&q, []).unwrap();
+    let q = "UPDATE nc_sync SET remote_etag = NULL WHERE kind = 'folder'";
+    u.st.db.c().execute(q, []).unwrap();
+    let g = generation(&u);
+    assert_eq!(run(&u, &f).await, [0, 0, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(generation(&u), g);
+
+    // a folder deleted there goes to the trash here, its content along with it
+    dav.delete("Books/Sub2", None).await.unwrap();
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 2, 1, 0, 0, 0]);
+    let d = docs(&u).await;
+    assert_eq!((d["Sub2"].1.as_str(), &d["b"].1), ("trash", &sub));
+    let q = "SELECT count(*) FROM nc_sync WHERE status = 'trashed'";
+    assert_eq!(one::<i64>(&u, q), 2);
+    assert_eq!(run(&u, &f).await, QUIET);
+}
+
+#[tokio::test]
+async fn a_new_version_follows_a_rename_and_the_old_doc_moves_too() {
+    let (u, f) = imported().await;
+    let a = docs(&u).await["a"].0.clone();
+    f.fs.lock().unwrap().put("Books/a.pdf", Some(b"%PDF a v2"));
+    f.dav()
+        .mv("Books/a.pdf", "Books/Sub/a2.pdf", None)
+        .await
+        .unwrap();
+    assert_eq!(run(&u, &f).await, [0, 1, 1, 0, 1, 0, 0, 0]);
+    let d = docs(&u).await;
+    let sub = &d["Sub"].0;
+    assert_eq!((&d["a2"].0, &d["a2"].1), (&a, sub), "the old doc moved");
+    let v = d.iter().find(|d| d.0.starts_with("a2 (Nextcloud "));
+    assert_eq!(v.map(|v| &v.1 .1), Some(sub), "the version is beside it");
+    let q =
+        format!("SELECT doc_parent FROM nc_sync WHERE doc_id = '{a}' AND status = 'superseded'");
+    assert_eq!(&one::<String>(&u, &q), sub);
+    assert_eq!(run(&u, &f).await, QUIET);
+}
+
+#[tokio::test]
+async fn an_unchanged_folder_is_not_listed_again() {
+    let (u, f) = imported().await;
+    assert_eq!(run(&u, &f).await, QUIET, "records the folder etags");
+    // an edit that leaves the folder's etag alone is not seen: the folder was not listed
+    let etag = f.get("Books/Sub").unwrap().etag;
+    {
+        let mut fs = f.fs.lock().unwrap();
+        fs.put("Books/Sub/b.epub", Some(b"epub b2"));
+        fs.nodes.get_mut("Books/Sub").unwrap().etag = etag;
+    }
+    assert_eq!(run(&u, &f).await, QUIET);
+    // a real edit changes it
+    f.fs.lock()
+        .unwrap()
+        .put("Books/Sub/b.epub", Some(b"epub b3"));
+    assert_eq!(run(&u, &f).await, [0, 1, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(run(&u, &f).await, QUIET);
 }
