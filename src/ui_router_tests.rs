@@ -245,6 +245,76 @@ async fn notebook_pages_query_renders_only_the_first_pages_and_skips_the_cache()
     assert!(part.body.contains("/Count 2"));
 }
 
+/// A .rmdoc of two-page PDF `pdf` with ink on the pages `ink` says.
+fn pdf_rmdoc(id: &str, pdf: &[u8], ink: [bool; 2]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file(format!("{id}.metadata"), o).unwrap();
+    z.write_all(br#"{"visibleName":"P","type":"DocumentType","parent":""}"#)
+        .unwrap();
+    z.start_file(format!("{id}.content"), o).unwrap();
+    z.write_all(br#"{"fileType":"pdf","cPages":{"pages":[{"id":"a","idx":{"value":"a"},"redir":{"value":0}},{"id":"b","idx":{"value":"b"},"redir":{"value":1}}]}}"#).unwrap();
+    z.start_file(format!("{id}.pdf"), o).unwrap();
+    z.write_all(pdf).unwrap();
+    for (p, ink) in ["a", "b"].into_iter().zip(ink) {
+        if ink {
+            z.start_file(format!("{id}/{p}.rm"), o).unwrap();
+            z.write_all(&crate::notebook::tests::v6()).unwrap();
+        }
+    }
+    z.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn pdf_download_has_the_ink_drawn_on_cached_and_falls_back_to_the_original() {
+    let u = ui();
+    u.register("a@x", "p").await;
+    let c = u.session("a@x", "p").await;
+    let pdf = crate::annotate::tests::pdf(&[(None, None, 0), (None, None, 90)]);
+    let lossy = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let get = async |id: &str| {
+        u.req("GET", &format!("/ui/api/documents/{id}"), &c, "")
+            .await
+    };
+    let docs = [
+        ("plain", pdf_rmdoc("plain", &pdf, [false, false])),
+        ("inked", pdf_rmdoc("inked", &pdf, [false, true])),
+        (
+            "bad",
+            pdf_rmdoc("bad", b"%PDF-1.7 not really", [true, true]),
+        ),
+    ];
+    for (id, z) in &docs {
+        let r = u.upload(&c, "root", &[(&format!("{id}.rmdoc"), z)]).await;
+        assert_eq!(r.status, 200, "{id}: {}", r.body);
+    }
+    // no ink: the original, byte for byte, and nothing cached
+    assert_eq!(get("plain").await.body, lossy(&pdf));
+    let cache = u.st.cfg.datadir.join("export-cache");
+    assert!(!cache.exists());
+    // ink: drawn on page 2 in a child process, and the result cached by the index hash
+    let r = get("inked").await;
+    assert_eq!(r.status, 200);
+    let cached: Vec<_> = std::fs::read_dir(&cache).unwrap().collect();
+    let [Ok(f)] = &cached[..] else {
+        panic!("{cached:?}")
+    };
+    let out = std::fs::read(f.path()).unwrap();
+    assert_eq!(r.body, lossy(&out));
+    assert_ne!(out, pdf);
+    assert_eq!(
+        lopdf::Document::load_mem(&out).unwrap().get_pages().len(),
+        2
+    );
+    std::fs::write(f.path(), b"%PDF cached").unwrap();
+    assert_eq!(get("inked").await.body, "%PDF cached");
+    // the worker fails on a PDF it cannot read: the original is served, nothing cached
+    let r = get("bad").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "%PDF-1.7 not really"));
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+}
+
 #[tokio::test]
 async fn duplicate_upload_is_409_with_doc_id_then_delete_and_retry_works() {
     let u = ui();

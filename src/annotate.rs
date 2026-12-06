@@ -11,6 +11,13 @@ use crate::notebook::{self, Page, H, W};
 use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 /// Inheritable page attributes (PDF 32000 7.7.3.4), copied onto each page as the tree is flattened.
 const INHERITED: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Rotate", b"Resources"];
@@ -267,15 +274,185 @@ fn draw(doc: &mut Document, id: ObjectId, p: &Page, c: &mut Cache) -> lopdf::Res
     Ok(())
 }
 
+/// A worker still running after this is killed; even a large PDF takes seconds.
+const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `annotate_pdf` in a child process (this binary run as `annotate-worker <out>`): the release
+/// build aborts on panic, so a PDF that makes lopdf panic, loop or overflow its stack must take
+/// down the child only, never the server. `pages` carry the raw `.rm` files, decoded in the
+/// child. `out`: where the child writes the result (the caller removes it).
+pub async fn isolated(
+    original: &[u8],
+    pages: &[(Option<usize>, Option<impl AsRef<[u8]>>)],
+    landscape: bool,
+    out: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    // each worker holds a whole PDF in memory: a burst of downloads waits instead
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    let input = encode(original, pages, landscape);
+    run(worker(), input, out, WORKER_TIMEOUT).await
+}
+
+#[cfg(not(test))]
+fn worker() -> Command {
+    let mut c = Command::new(std::env::current_exe().unwrap_or_else(|_| "rmshelf".into()));
+    c.arg("annotate-worker");
+    c
+}
+
+/// Under `cargo test` this binary is the test harness: it runs the `worker` test instead.
 #[cfg(test)]
-mod tests {
+fn worker() -> Command {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["annotate::tests::worker", "--exact", "--quiet"]);
+    c.env("RMSHELF_ANNOTATE_WORKER", "1");
+    c
+}
+
+async fn run(
+    mut cmd: Command,
+    input: Vec<u8>,
+    out: &Path,
+    limit: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    cmd.arg(out).stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut child = (cmd.kill_on_drop(true).spawn()).map_err(|e| format!("worker: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("worker: no stdin")?;
+    let feed = async move { stdin.write_all(&input).await }; // dropping stdin ends the input
+    let done = async { tokio::join!(feed, child.wait()) };
+    // on timeout `child` is dropped here, which kills it
+    let (fed, status) = (tokio::time::timeout(limit, done).await)
+        .map_err(|_| format!("worker: no result after {}s", limit.as_secs()))?;
+    let status = status.map_err(|e| format!("worker: {e}"))?;
+    if !status.success() {
+        return Err(format!("worker failed: {status}"));
+    }
+    fed.map_err(|e| format!("worker input: {e}"))?;
+    let b = tokio::fs::read(out).await;
+    let b = b.map_err(|e| format!("worker output: {e}"))?;
+    Ok((!b.is_empty()).then_some(b))
+}
+
+/// `[landscape u8][page count u64]`, per page `[redir u64][.rm length u64][.rm]` (u64::MAX:
+/// none), then the original PDF.
+fn encode(
+    original: &[u8],
+    pages: &[(Option<usize>, Option<impl AsRef<[u8]>>)],
+    landscape: bool,
+) -> Vec<u8> {
+    let mut b = vec![u8::from(landscape)];
+    b.extend((pages.len() as u64).to_le_bytes());
+    for (redir, rm) in pages {
+        b.extend(redir.map_or(u64::MAX, |r| r as u64).to_le_bytes());
+        let rm = rm.as_ref().map(AsRef::as_ref);
+        b.extend(rm.map_or(u64::MAX, |r| r.len() as u64).to_le_bytes());
+        b.extend(rm.unwrap_or_default());
+    }
+    b.extend(original);
+    b
+}
+
+type Job<'a> = (Vec<(Option<usize>, Option<Page>)>, bool, &'a [u8]);
+
+fn decode(mut b: &[u8]) -> Option<Job<'_>> {
+    fn num(b: &mut &[u8]) -> Option<u64> {
+        let (n, rest) = b.split_first_chunk::<8>()?;
+        *b = rest;
+        Some(u64::from_le_bytes(*n))
+    }
+    let (&landscape, rest) = b.split_first()?;
+    b = rest;
+    let mut pages = vec![];
+    for _ in 0..num(&mut b)? {
+        let redir = num(&mut b)?;
+        let ink = match num(&mut b)? {
+            u64::MAX => None,
+            n => {
+                let (rm, rest) = b.split_at_checked(usize::try_from(n).ok()?)?;
+                b = rest;
+                notebook::page(rm)
+            }
+        };
+        pages.push(((redir != u64::MAX).then_some(redir as usize), ink));
+    }
+    Some((pages, landscape == 1, b))
+}
+
+/// The child side of `isolated`: the job on stdin, the PDF (empty: nothing drawn) to `out`.
+pub fn worker_main(out: Option<&str>) -> i32 {
+    let mut input = vec![];
+    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+        eprintln!("annotate-worker: {e}");
+        return 2;
+    }
+    let (Some(out), Some((pages, landscape, original))) = (out, decode(&input)) else {
+        eprintln!("annotate-worker: bad job");
+        return 2;
+    };
+    let pdf = match annotate_pdf(original, &pages, landscape) {
+        Ok(pdf) => pdf.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("annotate-worker: {e}");
+            return 1;
+        }
+    };
+    match std::fs::write(out, pdf) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("annotate-worker: {e}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
     use super::*;
 
-    type Rect = Option<[f32; 4]>;
+    pub type Rect = Option<[f32; 4]>;
+
+    /// Not a test: the child process `isolated` starts under `cargo test`.
+    #[test]
+    fn worker() {
+        if std::env::var_os("RMSHELF_ANNOTATE_WORKER").is_some() {
+            std::process::exit(worker_main(std::env::args().next_back().as_deref()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_worker_draws_like_in_process_and_its_failures_are_errors() {
+        let dir = std::env::temp_dir().join(format!("rmshelf-annot-{}", crate::util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let pdf = pdf(&[(None, None, 0), (None, None, 90)]);
+        let raw = [(Some(1), Some(notebook::tests::v6())), (Some(0), None)];
+        let pages = raw
+            .clone()
+            .map(|(r, b)| (r, b.and_then(|b| notebook::page(&b))));
+        let want = annotate_pdf(&pdf, &pages, true).unwrap();
+        assert!(want.is_some());
+        assert_eq!(isolated(&pdf, &raw, true, &out).await.unwrap(), want);
+        // lopdf's error, a crash (as a panic aborts) and a hang are all errors
+        let err = isolated(b"not a pdf", &raw, false, &out).await.unwrap_err();
+        assert_eq!(err, "worker failed: exit status: 1");
+        let sh = |s: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", s]);
+            c
+        };
+        let ms = Duration::from_millis(300);
+        let err = run(sh("kill -9 $$"), vec![0; 1 << 20], &out, ms).await;
+        assert!(err.unwrap_err().contains("signal: 9"));
+        let t = std::time::Instant::now();
+        let err = run(sh("sleep 30"), vec![], &out, ms).await.unwrap_err();
+        assert!(err.contains("no result") && t.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A PDF of pages `(MediaBox, CropBox, Rotate)` below a page tree node holding the inherited
     /// MediaBox and Resources; page i's content is `% page i`.
-    fn pdf(pages: &[(Rect, Rect, i64)]) -> Vec<u8> {
+    pub fn pdf(pages: &[(Rect, Rect, i64)]) -> Vec<u8> {
         let mut doc = Document::with_version("1.5");
         let (root, mid) = (doc.new_object_id(), doc.new_object_id());
         let rect = |r: [f32; 4]| Object::from(r.map(Object::from).to_vec());

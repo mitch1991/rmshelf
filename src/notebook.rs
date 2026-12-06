@@ -555,7 +555,6 @@ fn c_pages(v: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
 /// `None` = inserted on the tablet) in order, and whether the document is shown in landscape.
 /// `cPages` carry `redir` (none at all: page i shows page i), older files `pages` with
 /// `redirectionPageMap` (-1 = inserted).
-#[allow(dead_code)] // the download and the Nextcloud export call it from PR7c; tests do now
 pub fn pdf_page_ids(content: &[u8]) -> (Vec<(String, Option<usize>)>, bool) {
     let v: serde_json::Value = serde_json::from_slice(content).unwrap_or_default();
     let landscape = v["orientation"] == "landscape";

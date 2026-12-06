@@ -219,12 +219,19 @@ Used by Documents (tree, breadcrumbs, search) and Home (every stat).
 ### GET /documents/:id[?type=pdf|epub|rmdoc] — MUST
 
 Default `type=pdf`. Body: the file bytes, `application/octet-stream`.
-- `pdf`: the original PDF (no annotation overlay), else a notebook rendered to a vector PDF
+- `pdf`: for an imported PDF with ink from the tablet, the PDF with that ink drawn over its
+  pages, in the tablet's page order (pages inserted there appear, pages deleted there are left
+  out). Without ink, the original PDF byte for byte. If annotating fails (a PDF lopdf cannot
+  read, one over `INTEGRATIONS_MAX_UPLOAD_MB`, or a worker that crashes or runs over 60 s), the
+  original is served and the failure is logged. lopdf runs in a child process
+  (`rmshelf annotate-worker`, at most 2 at a time), so a hostile PDF cannot take the server
+  down. Otherwise a notebook rendered to a vector PDF
   (v6 pen strokes and highlighter, typed text as plain Helvetica with latin glyphs only, and the
   built-in Blank/lined/grid/dots templates; no text styles, no group offsets, custom templates
-  draw blank). The PDF is cached as `export-cache/<index hash>.v<RENDER_VERSION>.pdf`, and the
-  first write after start deletes cached PDFs of other renderer versions. The viewer loads
-  `/ui/api/documents/:id` directly with react-pdf.
+  draw blank). Annotated and notebook PDFs are cached as
+  `export-cache/<index hash>.v<RENDER_VERSION>.pdf`, and the first write after start deletes
+  cached PDFs of other renderer versions. The viewer loads `/ui/api/documents/:id` directly
+  with react-pdf.
 - `pdf` + `pages=N` (notebooks only): just the first N pages, rendered fresh and never cached.
   The viewer shows it while the full PDF loads.
 - `epub`: the original EPUB. The tablet's sibling `.pdf` for an EPUB is blank pages, so the
