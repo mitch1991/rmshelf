@@ -25,6 +25,8 @@ mod ui_api;
 mod ui_router_tests;
 mod util;
 mod webdav;
+#[cfg(test)]
+mod webdav_fake;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::header::{HeaderValue, CONTENT_TYPE};

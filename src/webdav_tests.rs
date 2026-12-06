@@ -1,4 +1,5 @@
 use super::*;
+use crate::webdav_fake::{Fake, PASS, USER};
 
 /// Trimmed from a real Nextcloud 30 answer: encoded href, `&quot;` etag, a 404 propstat with the
 /// props it does not have; then an absolute href, other namespace prefixes and CDATA.
@@ -25,6 +26,7 @@ fn parses_nextcloud_propfind() {
         etag: Some("\"6750a1\"".into()),
         size: 6,
         modified: Some(1796464800),
+        ..Entry::default()
     };
     assert_eq!(v[0], dir);
     assert_eq!(v[1].path, "My Books/café & co.pdf");
@@ -117,4 +119,126 @@ async fn statuses_redirects_and_urls() {
     // the helper every transport error goes through
     let e = other("connect to https://alice:pw-Secr3t@h failed", "pw-Secr3t");
     assert_eq!(e.to_string(), "connect to https://alice:***@h failed");
+}
+
+#[test]
+fn parses_trash_listing() {
+    let x = r#"<d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response>
+      <d:href>/dav/trashbin/alice/trash/p.pdf.d1796464800</d:href><d:propstat><d:prop>
+      <nc:trashbin-filename>p.pdf</nc:trashbin-filename>
+      <nc:trashbin-original-location>Books/p.pdf</nc:trashbin-original-location>
+      </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+    let v = parse_multistatus(x, "/dav/trashbin/alice/trash/").unwrap();
+    assert_eq!(v[0].path, "p.pdf.d1796464800");
+    assert_eq!(v[0].orig.as_deref(), Some("Books/p.pdf"));
+    assert_eq!(v[0].orig_name.as_deref(), Some("p.pdf"));
+}
+
+async fn put(d: &Dav, path: &str, cond: Put<'_>, body: &'static str) -> Res<Written> {
+    d.put(path, cond, body.len() as u64, body.into()).await
+}
+
+#[tokio::test]
+async fn files_ops_never_overwrite() {
+    let f = Fake::start().await;
+    let d = f.dav();
+    let no_dir = put(&d, "No/x.pdf", Put::New, "x").await;
+    assert_eq!(no_dir, Err(DavError::Conflict));
+    d.mkcol("Books").await.unwrap();
+    assert_eq!(d.mkcol("Books").await, Err(DavError::Status(405)));
+    let w = put(&d, "Books/a b.pdf", Put::New, "one").await.unwrap();
+    let (etag, id) = (w.etag.unwrap(), w.fileid.unwrap());
+    let taken = put(&d, "Books/a b.pdf", Put::New, "x").await;
+    assert_eq!(taken, Err(DavError::Precondition));
+    let stale = put(&d, "Books/a b.pdf", Put::Match("\"old\""), "x").await;
+    assert_eq!(stale, Err(DavError::Precondition));
+    let w = put(&d, "Books/a b.pdf", Put::Match(&etag), "two")
+        .await
+        .unwrap();
+    assert_eq!(w.fileid.as_ref(), Some(&id), "an update keeps the fileid");
+    assert_ne!(w.etag.as_ref(), Some(&etag));
+
+    let l = d.list("Books", 1).await.unwrap();
+    let paths: Vec<_> = l.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["Books", "Books/a b.pdf"]);
+    assert!(l[0].dir && l[1].size == 3 && l[1].etag == w.etag);
+    assert_eq!(d.list("Nope", 0).await, Err(DavError::NotFound));
+    let (len, s) = d.get("Books/a b.pdf").await.unwrap();
+    let body: Vec<u8> = s.map(|c| c.unwrap().to_vec()).concat().await;
+    assert_eq!((len, body.as_slice()), (Some(3), &b"two"[..]));
+
+    put(&d, "Books/b.pdf", Put::New, "b").await.unwrap();
+    let mv = |to, m| d.mv("Books/a b.pdf", to, m);
+    assert_eq!(mv("Books/b.pdf", None).await, Err(DavError::Precondition));
+    assert_eq!(mv("Read/a.pdf", None).await, Err(DavError::Conflict));
+    let stale = mv("Books/c.pdf", Some("\"old\"")).await;
+    assert_eq!(stale, Err(DavError::Precondition));
+    // into its own subtree: refused, the tree stays intact
+    let into_self = d.mv("Books", "Books/sub", None).await;
+    assert_eq!(into_self, Err(DavError::Forbidden));
+    d.mv("Books", "Shelf", None).await.unwrap();
+    assert_eq!(f.get("Shelf/a b.pdf").unwrap().data.unwrap(), b"two");
+    assert!(f.get("Books/b.pdf").is_none());
+    // the roots are never moved or deleted, whatever the caller passes
+    for p in ["", "/", "//"] {
+        assert!(matches!(d.mv(p, "x", None).await, Err(DavError::Other(_))));
+        let to_root = d.mv("Shelf", p, None).await;
+        assert!(matches!(to_root, Err(DavError::Other(_))));
+        assert!(matches!(d.delete(p, None).await, Err(DavError::Other(_))));
+        assert!(matches!(d.trash_purge(p).await, Err(DavError::Other(_))));
+    }
+    assert!(f.get("Shelf").is_some());
+}
+
+#[tokio::test]
+async fn delete_goes_to_trash_bin() {
+    let f = Fake::start().await;
+    let d = f.dav();
+    let p = "A & B/p.pdf";
+    d.mkcol("A & B").await.unwrap();
+    let w = put(&d, p, Put::New, "p").await.unwrap();
+    let ls = d.list("A & B", 1).await.unwrap();
+    assert_eq!(ls[1].fileid, w.fileid, "OC-FileId matches oc:fileid");
+    let stale = d.delete(p, Some("\"old\"")).await;
+    assert_eq!(stale, Err(DavError::Precondition));
+    d.delete(p, w.etag.as_deref()).await.unwrap();
+    assert!(f.get(p).is_none());
+    let t = d.trash().await.unwrap();
+    let orig = (t[0].orig.as_deref(), t[0].orig_name.as_deref());
+    assert_eq!((t.len(), orig), (1, (Some(p), Some("p.pdf"))));
+    assert_eq!(t[0].fileid, w.fileid);
+    // names stay unique after a purge, and one entry can be looked up on its own
+    for body in ["2", "3"] {
+        put(&d, p, Put::New, body).await.unwrap();
+        d.delete(p, None).await.unwrap();
+        let t = d.trash().await.unwrap();
+        assert_ne!(t[0].path, t[1].path);
+        d.trash_purge(&t[0].path).await.unwrap();
+    }
+    let t = d.trash().await.unwrap();
+    let one = d.propfind(&d.trash, &t[0].path, 0, TRASH_PROPS).await;
+    assert_eq!(one.unwrap()[0].orig.as_deref(), Some(p));
+    let gone = d.propfind(&d.trash, "nope", 0, TRASH_PROPS).await;
+    assert_eq!(gone, Err(DavError::NotFound));
+    d.trash_purge(&t[0].path).await.unwrap();
+    assert!(d.trash().await.unwrap().is_empty());
+    f.fs.lock().unwrap().trash = None;
+    assert!(!d.trash_enabled().await.unwrap());
+    put(&d, "q.pdf", Put::New, "q").await.unwrap();
+    assert_eq!(d.delete("q.pdf", None).await, Err(DavError::NoTrash));
+    assert!(f.get("q.pdf").is_some(), "never deleted for good");
+    assert_eq!(d.trash().await, Err(DavError::NotFound));
+}
+
+#[tokio::test]
+async fn fake_checks_auth_and_length() {
+    let f = Fake::start().await;
+    let bad = Dav::new(&f.url, USER, "wrong-password").unwrap();
+    assert_eq!(bad.list("", 0).await, Err(DavError::Auth));
+    let r = Dav::new(&format!("{}/redirect", f.url), USER, PASS).unwrap();
+    assert_eq!(r.list("", 0).await, Err(DavError::Redirect(302)));
+    // a body shorter than the announced length never lands as a truncated file
+    let short = f.dav().put("x.pdf", Put::New, 5, "abc".into()).await;
+    assert!(short.is_err(), "{short:?}");
+    assert!(f.get("x.pdf").is_none());
 }
