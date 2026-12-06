@@ -365,6 +365,7 @@ fn data(f: &Fake, p: &str) -> Vec<u8> {
 }
 
 const NOTEBOOK: &[u8] = br#"{"fileType":"notebook","pages":["p1"]}"#;
+const EMPTY: &[u8] = br#"{"fileType":"notebook"}"#;
 
 #[tokio::test]
 async fn new_docs_are_exported_never_over_a_nextcloud_file() {
@@ -375,31 +376,27 @@ async fn new_docs_are_exported_never_over_a_nextcloud_file() {
     doc(&u, "p", "p", Some(b"%PDF p"), "notes").await;
     doc(&u, "x1", "x", Some(b"%PDF x"), "").await;
     doc(&u, "x2", "x", Some(b"%PDF y"), "").await;
-    doc(&u, "s", "a/b", Some(b"%PDF s"), "").await;
+    doc(&u, "s", " a/b\\c ", Some(b"%PDF s"), "").await;
+    raw(&u, "empty", "empty", &[(".content", EMPTY)]).await;
     let epub = sync::content("epub");
-    raw(
-        &u,
-        "e",
-        "e",
-        &[(".content", epub.as_bytes()), (".epub", b"epub")],
-    )
-    .await;
+    let e = [(".content", epub.as_bytes()), (".epub", b"epub")];
+    raw(&u, "e", "e", &e).await;
     raw(&u, "nb", "nb", &[(".content", NOTEBOOK)]).await;
     let pdf = sync::content("pdf");
     let ann = [
         (".content", pdf.as_bytes()),
         (".pdf", b"%PDF"),
-        ("/p1.rm", b"strokes"),
+        ("/p1.rm", b"x"),
     ];
     raw(&u, "ann", "ann", &ann).await;
 
-    // one x pairs with x.pdf (same size), the other finds the name taken
+    // one x pairs with x.pdf (same size), the other finds the name taken; no pages: skipped
     let r = run_with(&u, &f, json!({})).await;
-    assert_eq!((r.paired, r.exported, r.skipped, r.failed), (1, 6, 1, 0));
+    assert_eq!((r.paired, r.exported, r.skipped, r.failed), (1, 6, 2, 0));
     let want = [
         "Notes",
         "Notes/p.pdf",
-        "a_b.pdf",
+        "a_b_c.pdf",
         "e.epub",
         "nb.pdf",
         "x (2).pdf",
@@ -407,22 +404,13 @@ async fn new_docs_are_exported_never_over_a_nextcloud_file() {
     ];
     assert_eq!(names(&f), want, "the annotated PDF waits for PR7/PR8");
     assert_eq!(data(&f, "x.pdf"), b"%PDF x", "never written over");
-    assert_eq!(
-        (data(&f, "Notes/p.pdf"), data(&f, "e.epub")),
-        (b"%PDF p".to_vec(), b"epub".to_vec())
-    );
-    assert!(
-        data(&f, "nb.pdf").starts_with(b"%PDF-"),
-        "the notebook is rendered"
-    );
+    assert_eq!(data(&f, "Notes/p.pdf"), b"%PDF p");
+    assert_eq!(data(&f, "e.epub"), b"epub");
+    assert!(data(&f, "nb.pdf").starts_with(b"%PDF-"), "rendered");
     let q = "SELECT count(*) FROM nc_sync WHERE origin = 'rmshelf' AND remote_fileid IS NOT NULL";
     assert_eq!(one::<i64>(&u, q), 6);
     let r = run_with(&u, &f, json!({})).await;
-    assert_eq!(
-        (r.exported, r.skipped, r.failed),
-        (0, 1, 0),
-        "echo suppressed"
-    );
+    assert_eq!((r.exported, r.skipped, r.failed), (0, 2, 0), "no echo");
 }
 
 #[tokio::test]
@@ -438,17 +426,13 @@ async fn edits_on_both_sides_give_two_versions_on_both_sides() {
     let v = names(&f).into_iter().find(|n| n.starts_with("a (rmshelf "));
     let v = v.expect("a version beside a.pdf");
     assert!(v.ends_with(" UTC).pdf") && v.len() == "a (rmshelf 2026-12-06 10.00 UTC).pdf".len());
-    assert_eq!(
-        (data(&f, &v), data(&f, "a.pdf")),
-        (b"%PDF a, mine".to_vec(), b"%PDF a, theirs".to_vec())
-    );
+    assert_eq!(data(&f, &v), b"%PDF a, mine");
+    assert_eq!(data(&f, "a.pdf"), b"%PDF a, theirs");
     let d = docs(&u).await;
     assert_eq!(d["a"].0, a, "the edited doc stays");
     assert!(d.keys().any(|n| n.starts_with("a (Nextcloud ")));
-    assert_eq!(
-        one::<i64>(&u, "SELECT count(*) FROM nc_sync WHERE status = 'conflict'"),
-        2
-    );
+    let q = "SELECT count(*) FROM nc_sync WHERE status = 'conflict'";
+    assert_eq!(one::<i64>(&u, q), 2);
     assert_eq!(run(&u, &f).await, QUIET);
 }
 
@@ -456,27 +440,22 @@ async fn edits_on_both_sides_give_two_versions_on_both_sides() {
 async fn an_edit_is_exported_once_it_settled() {
     let (u, f) = imported().await;
     raw(&u, "nb", "nb", &[(".content", NOTEBOOK)]).await;
-    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0]);
     let wait = json!({"debounceMin": 10});
-    raw(
-        &u,
-        "nb",
-        "nb",
-        &[(".content", NOTEBOOK), ("/p1.rm", b"a stroke")],
-    )
-    .await;
+    let r = run_with(&u, &f, wait.clone()).await;
+    assert_eq!(r.waiting, 1, "a new doc waits too");
+    assert_eq!(run(&u, &f).await, [0, 0, 0, 0, 1, 0, 1, 0]);
+    let nb = [(".content", NOTEBOOK), ("/p1.rm", b"a stroke")];
+    raw(&u, "nb", "nb", &nb).await;
     let r = run_with(&u, &f, wait.clone()).await;
     assert_eq!((r.waiting, r.exported), (1, 0));
-    u.st.db
-        .c()
-        .execute("UPDATE nc_sync SET seen_at = seen_at - 600", [])
-        .unwrap();
+    let q = "UPDATE nc_sync SET seen_at = seen_at - 600";
+    u.st.db.c().execute(q, []).unwrap();
     let r = run_with(&u, &f, wait.clone()).await;
     assert_eq!((r.waiting, r.exported, r.failed), (0, 1, 0));
     assert!(names(&f).iter().any(|n| n.starts_with("nb (rmshelf ")));
     assert!(
         data(&f, "nb.pdf").starts_with(b"%PDF-"),
-        "the old export stays"
+        "the old one stays"
     );
     assert_eq!(run_with(&u, &f, wait).await.exported, 0);
 }

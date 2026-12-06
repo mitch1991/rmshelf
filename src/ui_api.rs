@@ -480,14 +480,17 @@ async fn download(
     }
     // `?pages=N`: only the first N pages, never cached, so the viewer paints before the full PDF is ready.
     let first: Option<usize> = q.get("pages").and_then(|v| v.parse().ok());
-    ok(notebook_pdf(&st, &w.uid, &id, &e.hash, &files, first)
-        .await?
+    let pdf = notebook_pdf(&st, &w.uid, &id, &e.hash, &files, first, true).await?;
+    ok(pdf
+        .ok_or_else(|| err_json(500, "export failed: no pages in this document"))?
         .into())
 }
 
 /// Notebook `id` (index blob `hash`) rendered page by page, also for the Nextcloud export. The PDF
 /// is cached by the index hash (it changes on every edit) and the renderer version, because a
 /// 100-page notebook is 100+ blob reads from S3. `first`: only the first N pages, never cached.
+/// `store`: cache it (the sync's exports only read the cache, so it grows with downloads only).
+/// `None`: the notebook has no pages.
 pub async fn notebook_pdf(
     st: &St,
     uid: &str,
@@ -495,14 +498,15 @@ pub async fn notebook_pdf(
     hash: &str,
     files: &[Entry],
     first: Option<usize>,
-) -> Result<Vec<u8>, Response> {
+    store: bool,
+) -> Result<Option<Vec<u8>>, Response> {
     let read = async |f: &Entry| blobs::read(st, uid, &f.hash).await;
     let suffix = format!(".v{}.pdf", notebook::RENDER_VERSION);
     let dir = st.cfg.datadir.join("export-cache");
     let cache = dir.join(format!("{hash}{suffix}"));
     if first.is_none() {
         if let Ok(b) = tokio::fs::read(&cache).await {
-            return Ok(b);
+            return Ok(Some(b));
         }
     }
     let content = files.iter().find(|f| f.name.ends_with(".content"));
@@ -511,7 +515,7 @@ pub async fn notebook_pdf(
         None => vec![],
     };
     if ids.is_empty() {
-        return Err(err_json(500, "export failed: no pages in this document"));
+        return Ok(None);
     }
     if let Some(n) = first {
         ids.truncate(n.max(1));
@@ -526,11 +530,10 @@ pub async fn notebook_pdf(
             )
         })
         .collect();
-    let stref = st;
     let pages = futures::stream::iter(wanted)
         .map(|(h, tpl)| async move {
             match h {
-                Some(h) => blobs::read(stref, uid, &h)
+                Some(h) => blobs::read(st, uid, &h)
                     .await
                     .map(|b| (notebook::page(&b), tpl)),
                 None => Ok((None, tpl)),
@@ -542,8 +545,8 @@ pub async fn notebook_pdf(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let pdf = notebook::pdf(&pages);
-    if first.is_some() {
-        return Ok(pdf);
+    if first.is_some() || !store {
+        return Ok(Some(pdf));
     }
     if tokio::fs::create_dir_all(&dir).await.is_ok() {
         // First write since start: drop PDFs from other renderer versions.
@@ -559,7 +562,7 @@ pub async fn notebook_pdf(
         }
         let _ = tokio::fs::write(&cache, &pdf).await;
     }
-    Ok(pdf)
+    Ok(Some(pdf))
 }
 
 async fn remove(

@@ -23,6 +23,7 @@ use tokio::io::AsyncWriteExt;
 const MAX_DEPTH: usize = 16;
 const BATCH: usize = 200;
 const BIG: &str = "the file is larger than INTEGRATIONS_MAX_UPLOAD_MB";
+const NO_PAGES: &str = "the notebook has no pages";
 const DROP: &str = "DELETE FROM nc_sync WHERE id = ?1";
 
 #[derive(Default, Debug, PartialEq, serde::Serialize)]
@@ -47,7 +48,7 @@ struct DbRow {
     fileid: Option<String>,
     size: u64,
     lineage: String,
-    /// created by an export: `origin` is rmshelf
+    /// `origin` is rmshelf: an export created it (written on insert only)
     ours: bool,
     row: Row,
 }
@@ -153,12 +154,19 @@ fn stem(r: &Remote) -> String {
 /// A doc name as a Nextcloud name: no `/` or control characters, and no dot file (a scan skips
 /// those, so it would be exported again on every run).
 fn safe(name: &str) -> String {
-    let bad = |c: char| c == '/' || c.is_control();
+    let bad = |c: char| matches!(c, '/' | '\\') || c.is_control();
     let s: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
-    match s.trim() {
+    let mut s = s.trim().to_string();
+    if s.starts_with('.') {
+        s.insert(0, '_');
+    }
+    // Nextcloud allows 255 bytes: room for a version suffix, ` (n)` and the extension
+    while s.len() > 200 {
+        s.pop();
+    }
+    match s.trim_end() {
         "" => "Untitled".into(),
-        t if t.starts_with('.') => format!("_{t}"),
-        _ => s,
+        t => t.into(),
     }
 }
 
@@ -432,7 +440,7 @@ impl Run<'_> {
         let c = self.st.db.c();
         let mut s = c.prepare(
             "SELECT id, remote_fileid, remote_path, remote_etag, doc_id, doc_hash, doc_parent,
-             doc_name, status, seen_hash, seen_at, kind, remote_size, lineage
+             doc_name, status, seen_hash, seen_at, kind, remote_size, lineage, origin
              FROM nc_sync WHERE integration_id = ?1 AND mapping_id = ?2",
         )?;
         let q = s.query_map([self.int, &self.map.id], |x| {
@@ -443,7 +451,7 @@ impl Run<'_> {
                 fileid: x.get(1)?,
                 size: x.get::<_, Option<i64>>(12)?.unwrap_or(0) as u64,
                 lineage: x.get(13)?,
-                ours: false,
+                ours: x.get::<_, String>(14)? == "rmshelf",
                 row: Row {
                     remote_path: x.get(2)?,
                     remote_etag: x.get(3)?,
@@ -624,20 +632,25 @@ impl Run<'_> {
         };
         let now = now().as_secs() as i64;
         let stem = match version {
-            true => version_name(&lin, Side::Rmshelf, now)
+            true => version_name(&safe(&lin), Side::Rmshelf, now)
                 .trim_end_matches(".pdf")
                 .into(),
-            false => l.name.clone(),
+            false => safe(&l.name),
         };
         let res = match (l.kind, src.ext.as_deref().unwrap_or("pdf")) {
-            (Kind::Folder, _) => self.create(dav, &dir, &safe(&stem), None).await,
+            (Kind::Folder, _) => self.create(dav, &dir, &stem, None).await,
             (Kind::File, ext) => match self.body(id, src).await {
-                Ok(b) => self.create(dav, &dir, &safe(&stem), Some((ext, b))).await,
+                Ok(b) => self.create(dav, &dir, &stem, Some((ext, b))).await,
                 Err(e) => Err(e),
             },
         };
         let (path, fileid, etag, size) = match res {
             Ok(x) => x,
+            // it would fail the same way every run: counted and logged, no failure
+            Err(e) if e == BIG || e == NO_PAGES => {
+                self.rep.skipped += 1;
+                return self.log("export", Some(rel), Some(&e));
+            }
             Err(e) => return self.fail("export", Some(rel), &e),
         };
         let mut old = None;
@@ -658,22 +671,27 @@ impl Run<'_> {
             false => cur.clone(),
         };
         (new.kind, new.fileid, new.size, new.lineage) = (l.kind, Some(fileid), size, lin);
-        new.ours = true;
+        new.ours |= new.id.is_none();
         (new.row.remote_path, new.row.remote_etag) = (Some(path.clone()), etag);
         (new.row.doc_id, new.row.doc_name) = (Some(id.into()), Some(l.name.clone()));
         new.row.doc_parent = Some(l.parent.clone());
         let h = Some(l.hash.clone());
         (new.row.doc_hash, new.row.seen_hash, new.row.seen_at) = (h.clone(), h, now);
         new.row.status = [Status::Ok, Status::Conflict][conflict as usize];
-        let mut c = self.st.db.c();
-        let res = c.transaction().and_then(|tx| {
+        let res = self.st.db.c().transaction().and_then(|tx| {
             old.as_ref().map(|o| self.put(&tx, o)).transpose()?;
             new.id = Some(self.put(&tx, &new)?);
             tx.commit()
         });
-        drop(c);
         if let Err(e) = res {
-            return self.fail("export", Some(&path), &e.to_string());
+            // without a row it would be exported again beside itself; a folder pairs by path
+            let full = format!("{}/{path}", self.map.remote_path);
+            let back = match &new.row.remote_etag {
+                Some(etag) => dav.remove(&full, Some(etag)).await.is_ok(),
+                None => false,
+            };
+            let left = if back { "" } else { "; left on Nextcloud" };
+            return self.fail("export", Some(&path), &format!("{e}{left}"));
         }
         if l.kind == Kind::Folder {
             self.rdirs.insert(id.into(), path.clone());
@@ -684,20 +702,34 @@ impl Run<'_> {
     }
 
     /// What an export writes: the PDF/EPUB as stored, a notebook rendered.
+    /// `BIG` and `NO_PAGES` are not failures.
     async fn body(&self, id: &str, src: &Src) -> Result<Bytes, String> {
         let (st, uid) = (self.st, self.uid);
-        let r = match &src.ext {
+        let cap = max_upload_mb().saturating_mul(1 << 20);
+        // blobs::read logs the details
+        let gone = |r: axum::response::Response| {
+            format!("the document could not be read ({})", r.status())
+        };
+        let b = match &src.ext {
             Some(x) => {
                 let x = format!(".{x}");
                 let f = src.files.iter().find(|f| f.name.ends_with(&x));
                 let f = f.ok_or_else(|| "the document has no file".to_string())?;
-                blobs::read(st, uid, &f.hash).await
+                if f.size > cap {
+                    return Err(BIG.into());
+                }
+                blobs::read(st, uid, &f.hash).await.map_err(gone)?
             }
-            None => ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None)
+            None => ui_api::notebook_pdf(st, uid, id, &src.index, &src.files, None, false)
                 .await
-                .map(Bytes::from),
+                .map_err(gone)?
+                .ok_or(NO_PAGES)?
+                .into(),
         };
-        r.map_err(|_| "the document could not be read or rendered".into())
+        match b.len() as u64 > cap {
+            true => Err(BIG.into()),
+            false => Ok(b),
+        }
     }
 
     /// Creates `stem` (with a body `stem.ext`, else a folder) in Nextcloud folder `dir` under the
@@ -709,7 +741,7 @@ impl Run<'_> {
         stem: &str,
         body: Option<(&str, Bytes)>,
     ) -> Result<(String, String, Option<String>, u64), String> {
-        for n in 1..1000 {
+        for n in 1..100 {
             let name = match n {
                 1 => stem.to_string(),
                 _ => format!("{stem} ({n})"),
@@ -732,7 +764,8 @@ impl Run<'_> {
             };
             let w = match res {
                 // the name is taken: never written over
-                Err(DavError::Precondition | DavError::Status(405)) => continue,
+                Err(DavError::Precondition) => continue,
+                Err(DavError::Status(405)) if body.is_none() => continue,
                 r => r.map_err(err)?,
             };
             // OC-FileId is the zero-padded id plus the instance id; listings carry the number
@@ -741,7 +774,7 @@ impl Run<'_> {
                 d.parse::<u64>().ok()
             });
             let (fileid, etag) = match (num, w.etag) {
-                (Some(n), Some(e)) => (n.to_string(), Some(e)),
+                (Some(n), e) if body.is_none() || e.is_some() => (n.to_string(), e),
                 _ => {
                     let e = dav.list(&full, 0).await.map_err(err)?.into_iter().next();
                     let e = e.and_then(|e| Some((e.fileid?, e.etag)));
