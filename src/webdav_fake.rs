@@ -144,6 +144,11 @@ async fn handle(fs: Arc<Mutex<Fs>>, r: Request<Body>) -> Response {
     if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(auth.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if path.trim_end_matches('/') == "/remote.php/dav" {
+        let p = "<d:current-user-principal><d:href>/remote.php/dav/principals/users/alice/</d:href></d:current-user-principal>";
+        let r = format!("<d:response><d:href>/remote.php/dav/</d:href><d:propstat><d:prop>{p}</d:prop></d:propstat></d:response>");
+        return multistatus(r);
+    }
     let data = to_bytes(body, usize::MAX).await.unwrap().to_vec();
     let mut fs = fs.lock().unwrap();
     match rel(&path, TRASH) {

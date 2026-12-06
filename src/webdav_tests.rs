@@ -242,3 +242,22 @@ async fn fake_checks_auth_and_length() {
     assert!(short.is_err(), "{short:?}");
     assert!(f.get("x.pdf").is_none());
 }
+
+#[test]
+fn reads_the_user_id() {
+    let x = |h: &str| {
+        format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nc/remote.php/dav/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>{h}</d:href></d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>"#
+        )
+    };
+    let id = principal(&x("/nc/remote.php/dav/principals/users/a%20b%40x/"));
+    assert_eq!(id.as_deref(), Some("a b@x"));
+    for bad in [
+        "/principals/users/a&amp;b/",
+        "/remote.php/dav/principals/users/",
+        "/x/a/",
+        "/principals/users/a%2Fb/",
+    ] {
+        assert_eq!(principal(&x(bad)), None, "{bad}");
+    }
+}
