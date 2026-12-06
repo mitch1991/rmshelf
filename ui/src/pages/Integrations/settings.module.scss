@@ -49,6 +49,7 @@
 .row {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   border-bottom: 1px solid var(--line-soft);
   transition: background-color var(--dur) var(--ease);
@@ -232,3 +233,10 @@
   .ok svg { color: var(--blue); } .fail svg { color: var(--danger); }
 }
 .testBtn { margin-right: auto !important; }
+
+.syncNums { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; label { font-size: 13px; color: var(--ink-2); } input { margin-top: 4px; } }
+.syncRow { flex-basis: 100%; padding: 0 16px 12px; display: flex; flex-direction: column; gap: 8px; }
+.syncLine { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--ink-2); }
+.syncErr { color: var(--danger); overflow-wrap: anywhere; }
+.syncBar { display: flex; gap: 8px; flex-wrap: wrap; }
+.paneBody { min-height: 200px; display: flex; flex-direction: column; gap: 12px; }

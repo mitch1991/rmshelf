@@ -1,10 +1,11 @@
 import React, {useState} from "react";
-import { useSWR } from "../../lib/swr";
+import { useSWR, mutate as mutateKeys } from "../../lib/swr";
 import EmptyState from "../../components/EmptyState";
 import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
 import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTrash2, LuWebhook} from "react-icons/lu";
 import IntegrationModal from "./IntegrationModal";
+import SyncPanel from "./SyncPanel";
 import apiService from "../../services/api.service";
 import { toast } from "react-toastify";
 import s from "./settings.module.scss";
@@ -58,8 +59,10 @@ const Integrations = () => {
   }
 
   const onSave  = () => {
+    const id = state.modalIntegration?.ID;
     closeModal();
     refresh();
+    if (id) mutateKeys(`integrations/${id}/sync`); // direction/paused shown by the panel
   }
 
   const remove = (e, id, name) => {
@@ -157,6 +160,7 @@ const Integrations = () => {
                     <LuTrash2 size={18} />
                   </button>
                 </div>
+                {i.Provider === "nextcloud" && <SyncPanel id={i.ID} />}
               </li>
             );
           })}

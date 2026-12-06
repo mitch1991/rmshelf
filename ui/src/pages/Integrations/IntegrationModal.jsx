@@ -5,7 +5,8 @@ import { LuCheck, LuInfo, LuPlus, LuAlertTriangle, LuX } from "react-icons/lu";
 import s from "./settings.module.scss";
 import apiService from "../../services/api.service";
 import { useSWR } from "../../lib/swr";
-import { clearText, folderOptions, ncBody, ncForm, newRow } from "../../lib/nextcloud";
+import { SegmentedControl } from "../../components/ui";
+import { DIRECTIONS, clearText, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
 const SOON = ["WebDAV", "FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
 
@@ -37,6 +38,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   async function handleSubmit(event) {
     event.preventDefault();
     if (!name.trim()) return setError({ text: "Name is required." });
+    const bad = provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc));
+    if (bad) return setError({ text: bad });
     setBusy(true);
     try {
       if (integration) await apiService.updateintegration({ id: integration.ID, ...body() });
@@ -49,6 +52,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   }
 
   async function runTest() {
+    const bad = provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc));
+    if (bad) return setError({ text: bad });
     const n = ++run.current;
     setTest("busy");
     try {
@@ -133,6 +138,17 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
                 <LuPlus size={14} /> Add folder
               </Button>
             </div>
+            <Form.Label as="span" className={s.mapsLabel}>Direction</Form.Label>
+            <SegmentedControl aria-label="Sync direction" options={DIRECTIONS} value={nc.direction}
+              onValueChange={(v) => setField("direction", v)} />
+            <div className={s.syncNums}>
+              {[["intervalMin", "Every (min)"], ["debounceMin", "Edit delay (min)"], ["keepVersions", "Keep versions"]].map(([k, l]) => (
+                <label key={k}>{l}
+                  <Form.Control inputMode="numeric" value={nc[k]} onChange={(e) => setField(k, e.target.value)} />
+                </label>
+              ))}
+            </div>
+            <div className={s.hint}>An edit on the tablet is sent once it stayed unchanged for the edit delay. 0 versions keeps all.</div>
             {test && test !== "busy" && (
               <ul className={s.checks} aria-label="Connection test">
                 {test.checks.map((c) => (
