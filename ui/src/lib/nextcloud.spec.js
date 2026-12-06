@@ -11,6 +11,8 @@ describe("nextcloud form", () => {
   it("starts with one empty mapping and never a password", () => {
     const f = ncForm({ url: "https://c", user: "a", secretSet: true, mappings: [] });
     expect(f).toMatchObject({ appPassword: "", secretSet: true, mappings: [{ id: "", remotePath: "", rmFolder: "" }] });
+    const two = ncForm({ mappings: [{ id: "a" }, { id: "b" }] }).mappings;
+    expect(two[0].key).not.toBe(two[1].key);
   });
 
   it("builds the request body", () => {

@@ -462,8 +462,7 @@ async fn remove(
     Ok(empty(202))
 }
 
-/// Test connection of the form as it stands (unsaved edits too), for a new integration or a saved
-/// one, whose app password a blank one stands for. Nextcloud only; nothing is stored.
+/// Tests the form as it stands; for a saved one a blank app password is the stored one.
 async fn test_new(w: WebUser, b: Bytes) -> R {
     test(&w, None, &b).await
 }
@@ -481,6 +480,13 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
         return Err(nf());
     }
     let v: Value = serde_json::from_slice(b).map_err(|e| err_json(400, e))?;
+    // the provider as `validate` reads it: the body's, else the saved one's, else localfs
+    let i = Input::deserialize(&v).map_err(|e| err_json(400, e))?;
+    let saved = old.flatten().map(|o| o.provider.clone());
+    if i.provider.or(saved).as_deref().unwrap_or(LOCALFS) != NEXTCLOUD {
+        let only = "Connection test is only available for Nextcloud.";
+        return Err(err_json(400, only));
+    }
     let prev = old.flatten().filter(|o| o.provider == NEXTCLOUD);
     let prev = prev.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
     let c = nextcloud::parse(&v, prev.as_ref())?;

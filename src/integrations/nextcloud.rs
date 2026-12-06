@@ -144,9 +144,11 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
         ids.push(m.id.clone());
         let m = &c.mappings[i];
         for o in &c.mappings[..i] {
+            if m.rm_folder.is_empty() || o.rm_folder.is_empty() {
+                return Err(bad("\"All files\" can only be used with a single mapping."));
+            }
             // nested rmshelf folders are caught by the sync engine, which loads the document tree
-            let rm = m.rm_folder == o.rm_folder || m.rm_folder.is_empty() || o.rm_folder.is_empty();
-            if overlaps(&m.remote_path, &o.remote_path) || rm {
+            if overlaps(&m.remote_path, &o.remote_path) || m.rm_folder == o.rm_folder {
                 return Err(bad(format!(
                     "Mappings {:?} and {:?} overlap; each folder can be in one mapping only.",
                     o.remote_path, m.remote_path
@@ -165,10 +167,8 @@ const TEST_BUDGET: Duration = Duration::from_secs(10);
 /// app password.
 pub async fn test(c: &Cfg) -> Value {
     let mut out = vec![];
-    if tokio::time::timeout(TEST_BUDGET, checks(c, &mut out))
-        .await
-        .is_err()
-    {
+    let done = tokio::time::timeout(TEST_BUDGET, checks(c, &mut out)).await;
+    if done.is_err() {
         out.push(check(c, "Nextcloud", Err(DavError::Timeout)));
     }
     let ok = out.iter().all(|x| x["ok"] == true);
@@ -192,55 +192,83 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
     };
     let on = trash.is_ok();
     out.push(check(c, "Trash bin", trash.map(|_| "Enabled.".into())));
+    let mut gone = vec![];
     for m in &c.mappings {
-        let r = probe(&dav, &m.remote_path, on).await;
+        let r = probe(&dav, &m.remote_path, &mut gone).await;
         out.push(check(c, &format!("Folder {}", m.remote_path), r));
+    }
+    // one trash listing for all probes (it can be large); a failure here is not the folder's
+    if on && !gone.is_empty() {
+        if let Err(e) = purge(&dav, &gone).await {
+            tracing::warn!("nextcloud test: trash cleanup: {e}");
+            let m = "The test files (.rmshelf-probe-…) are left in the Nextcloud trash bin.";
+            out.push(json!({ "name": "Clean up", "ok": false, "message": m }));
+        }
     }
 }
 
-/// `dir` is a folder and takes a new file: a probe is created, deleted, and its trash bin entry
-/// (matched by original path, the name is unique) purged, so the test leaves nothing behind.
-async fn probe(dav: &Dav, dir: &str, trash: bool) -> crate::webdav::Res<String> {
+/// `dir` is a folder and takes a new file: a probe is created and deleted; its path goes to `gone`
+/// so its trash bin entry (matched by original path, the name is unique) can be purged.
+async fn probe(dav: &Dav, dir: &str, gone: &mut Vec<String>) -> crate::webdav::Res<String> {
     let v = dav.list(dir, 0).await?;
     if !v.iter().any(|e| e.path == dir && e.dir) {
         return Err(DavError::NotFound);
     }
     let p = format!("{dir}/.rmshelf-probe-{}", uuid());
     let w = dav.put(&p, Put::New, 0, Vec::new().into()).await?;
-    dav.remove(&p, w.etag.as_deref()).await?;
-    if trash {
-        let ours = |e: &&Entry| e.orig.as_deref().map(|o| o.trim_start_matches('/')) == Some(&p);
-        for e in dav.trash().await?.iter().filter(ours) {
-            dav.trash_purge(&e.path).await?;
-        }
+    // a proxy may rewrite the etag; the name is a fresh UUID, so no one else's file can match
+    let mut r = dav.remove(&p, w.etag.as_deref()).await;
+    if r == Err(DavError::Precondition) {
+        r = dav.remove(&p, None).await;
     }
+    if let Err(e) = r {
+        tracing::warn!("nextcloud test: removing {p}: {e}");
+        return Ok(format!("Writable, but could not remove {}.", base(&p)));
+    }
+    gone.push(p);
     Ok("Exists and is writable.".into())
+}
+
+async fn purge(dav: &Dav, gone: &[String]) -> crate::webdav::Res<()> {
+    let ours = |e: &&Entry| {
+        let o = e.orig.as_deref().map(|o| o.trim_start_matches('/'));
+        gone.iter().any(|p| o == Some(p.as_str()))
+    };
+    for e in dav.trash().await?.iter().filter(ours) {
+        dav.trash_purge(&e.path).await?;
+    }
+    Ok(())
 }
 
 fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
     let (ok, msg) = match r {
         Ok(m) => (true, m),
-        Err(e) => (false, hint(&e)),
+        Err(e) => (false, hint(&e, name)),
     };
     let msg = crate::storage::scrub(&msg, &[&c.app_password]);
     json!({ "name": name, "ok": ok, "message": msg })
 }
 
-fn hint(e: &DavError) -> String {
+/// Fixed texts, worded for the check `name`. Transport details (hosts, IPs, ports) only go to the
+/// log: the URL is the admin's, but the answer must not map an internal network.
+fn hint(e: &DavError, name: &str) -> String {
+    let folder = name.starts_with("Folder ");
     match e {
-        DavError::Auth => {
-            "Wrong user name or app password. Create an app password in Nextcloud under Settings → Security."
+        DavError::Auth => "Wrong user name or app password. Create one under Settings → Security.",
+        DavError::NotFound if folder => "Folder not found on Nextcloud.",
+        DavError::NotFound => "No Nextcloud WebDAV endpoint at this URL.",
+        DavError::Forbidden if folder => {
+            "Nextcloud denied access; the folder needs write permission."
         }
-        DavError::NotFound => "Folder not found on Nextcloud.",
-        DavError::Forbidden => "Nextcloud denied access; the folder needs write permission.",
-        DavError::Tls => {
-            "The server's TLS certificate is not trusted (self-signed, expired or for another name)."
-        }
+        DavError::Forbidden => "Nextcloud denied access.",
+        DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
         DavError::Timeout => "Nextcloud did not answer within 10 seconds.",
-        DavError::NoTrash => {
-            "The trash bin app is disabled; rmshelf will not delete anything on Nextcloud until it is enabled."
+        DavError::NoTrash => "The trash bin app is disabled; rmshelf deletes nothing there.",
+        DavError::Redirect(_) => return e.to_string(),
+        e => {
+            tracing::warn!("nextcloud test: {name}: {e}");
+            "Could not reach Nextcloud at this URL."
         }
-        e => return e.to_string(),
     }
     .into()
 }

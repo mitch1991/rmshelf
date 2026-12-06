@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Form from "react-bootstrap/Form";
 import { Button, Modal } from "react-bootstrap";
 import { LuCheck, LuInfo, LuPlus, LuAlertTriangle, LuX } from "react-icons/lu";
 import s from "./settings.module.scss";
 import apiService from "../../services/api.service";
 import { useSWR } from "../../lib/swr";
-import { clearText, folderOptions, ncBody, ncForm } from "../../lib/nextcloud";
+import { clearText, folderOptions, ncBody, ncForm, newRow } from "../../lib/nextcloud";
 
 const SOON = ["WebDAV", "FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
 
@@ -19,6 +19,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [test, setTest] = useState(null); // null | "busy" | {ok, checks}
+  const run = useRef(0); // bumped on every edit, so a test of an older form is dropped
   const { data: docs } = useSWR(provider === "nextcloud" ? "documents" : null);
   const folders = useMemo(() => folderOptions(docs?.Entries), [docs]);
 
@@ -28,7 +29,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
       .catch(() => setError({ info: true, text: "Only an admin can add or change a directory integration." }));
   }, []);
 
-  const touched = () => { if (!error?.info) setError(null); setTest(null); };
+  const touched = () => { if (!error?.info) setError(null); setTest(null); run.current++; };
   const setField = (k, v) => { setNc((f) => ({ ...f, [k]: v })); touched(); };
   const setMap = (i, k, v) => setField("mappings", nc.mappings.map((m, j) => (j === i ? { ...m, [k]: v } : m)));
   const body = () => (provider === "nextcloud" ? ncBody(name, nc) : { name: name.trim(), provider, path: path.trim() });
@@ -48,12 +49,13 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   }
 
   async function runTest() {
+    const n = ++run.current;
     setTest("busy");
     try {
-      setTest(await apiService.testintegration(integration?.ID, body()));
+      const r = await apiService.testintegration(integration?.ID, body());
+      if (n === run.current) setTest(r);
     } catch (e) {
-      setTest(null);
-      setError({ text: e.message || String(e) });
+      if (n === run.current) { setTest(null); setError({ text: e.message || String(e) }); }
     }
   }
 
@@ -105,35 +107,32 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
                   onChange={(e) => setField("allowInsecureHttp", e.target.checked)} />
               </>
             )}
-
             <Form.Label htmlFor="int-user">User name</Form.Label>
             <Form.Control id="int-user" value={nc.user} onChange={(e) => setField("user", e.target.value)} />
-
             <Form.Label htmlFor="int-pass">App password</Form.Label>
             <Form.Control id="int-pass" type="password" autoComplete="new-password" value={nc.appPassword}
               placeholder={integration && nc.secretSet ? "Saved; leave empty to keep it" : ""}
               aria-describedby="int-pass-hint" onChange={(e) => setField("appPassword", e.target.value)} />
             <div id="int-pass-hint" className={s.hint}>Create one in Nextcloud under Settings → Security.</div>
-
             <Form.Label as="span" className={s.mapsLabel}>Folders</Form.Label>
             <div className={s.maps}>
               {nc.mappings.map((m, i) => (
-                <div key={i} className={s.map}>
+                <div key={m.key} className={s.map}>
                   <Form.Control aria-label="Nextcloud folder" placeholder="Nextcloud folder, e.g. Books" value={m.remotePath}
                     onChange={(e) => setMap(i, "remotePath", e.target.value)} />
                   <Form.Select aria-label="rmshelf folder" value={m.rmFolder} onChange={(e) => setMap(i, "rmFolder", e.target.value)}>
-                    {folders.map((o) => <option key={o.id} value={o.id}>{"\u00a0\u00a0".repeat(o.depth)}{o.label}</option>)}
+                    {m.rmFolder && !folders.some((o) => o.id === m.rmFolder) && <option value={m.rmFolder}>{docs ? "Missing folder" : "Loading…"}</option>}
+                    {folders.map((o) => <option key={o.id} value={o.id} disabled={!o.id && nc.mappings.length > 1}>{"\u00a0\u00a0".repeat(o.depth)}{o.label}</option>)}
                   </Form.Select>
                   <Button variant="link" aria-label="Remove folder" disabled={nc.mappings.length < 2}
                     onClick={() => setField("mappings", nc.mappings.filter((_, j) => j !== i))}><LuX size={16} /></Button>
                 </div>
               ))}
               <Button variant="link" className={s.addMap}
-                onClick={() => setField("mappings", [...nc.mappings, { id: "", remotePath: "", rmFolder: "" }])}>
+                onClick={() => setField("mappings", [...nc.mappings, newRow({ rmFolder: folders[1]?.id || "" })])}>
                 <LuPlus size={14} /> Add folder
               </Button>
             </div>
-
             {test && test !== "busy" && (
               <ul className={s.checks} aria-label="Connection test">
                 {test.checks.map((c) => (
@@ -149,10 +148,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
       </Modal.Body>
       <Modal.Footer className={s.footer}>
         {provider === "nextcloud" && (
-          <Button variant="outline-secondary" className={s.testBtn} onClick={runTest}
-            disabled={test === "busy" || !root} aria-busy={test === "busy"}>
-            {test === "busy" ? "Testing…" : "Test connection"}
-          </Button>
+          <Button variant="outline-secondary" className={s.testBtn} onClick={runTest} disabled={test === "busy" || !root}
+            aria-busy={test === "busy"}>{test === "busy" ? "Testing…" : "Test connection"}</Button>
         )}
         <Button variant="secondary" onClick={onClose}>Cancel</Button>
         <Button variant="primary" type="submit" disabled={busy || !root} aria-busy={busy}>

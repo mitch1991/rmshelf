@@ -3,6 +3,10 @@
 // The app password would cross the network unencrypted.
 export const clearText = (url) => /^\s*http:\/\//i.test(url || "");
 
+// A mapping row; `key` is client-only, a stable React key that is never sent.
+let seq = 0;
+export const newRow = (m) => ({ id: "", remotePath: "", rmFolder: "", ...m, key: ++seq });
+
 // Saved config (`Nextcloud` of an integration) → form state. The app password is never sent back.
 export function ncForm(nc) {
   return {
@@ -11,7 +15,7 @@ export function ncForm(nc) {
     appPassword: "",
     secretSet: !!nc?.secretSet,
     allowInsecureHttp: !!nc?.allowInsecureHttp,
-    mappings: nc?.mappings?.length ? nc.mappings.map((m) => ({ ...m })) : [{ id: "", remotePath: "", rmFolder: "" }],
+    mappings: nc?.mappings?.length ? nc.mappings.map(newRow) : [newRow()],
   };
 }
 
