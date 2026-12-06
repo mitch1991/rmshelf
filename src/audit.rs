@@ -56,9 +56,12 @@ pub fn recent(db: &Db, limit: u32) -> rusqlite::Result<Vec<Entry>> {
 /// RFC 3339 UTC, so text order is time order. Returns the audit entries deleted.
 pub fn prune(db: &Db, days: i64) -> rusqlite::Result<usize> {
     let cutoff = rfc3339(now().as_secs() as i64 - days * 86400, Some(0));
-    let c = db.c();
-    c.execute("DELETE FROM nc_sync_log WHERE at < ?1", [&cutoff])?;
-    c.execute("DELETE FROM audit WHERE at < ?1", [cutoff])
+    let mut c = db.c();
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM nc_sync_log WHERE at < ?1", [&cutoff])?;
+    let n = tx.execute("DELETE FROM audit WHERE at < ?1", [cutoff])?;
+    tx.commit()?;
+    Ok(n)
 }
 
 /// Same rule as ratelimit::client_ip: peer address, or the last X-Forwarded-For hop when TRUSTED_PROXY=true.

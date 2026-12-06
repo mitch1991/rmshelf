@@ -730,6 +730,7 @@ async fn keep_versions_trashes_the_older_ones_on_both_sides() {
     assert_eq!(in_trash, Some(1), "to the trash bin, not for good");
     let q = "SELECT count(*) FROM nc_sync WHERE status = 'trashed'";
     assert_eq!(one::<i64>(&u, q), 1);
+    assert_ne!(docs(&u).await["a"].1, "trash", "the edited doc stays live");
 
     assert_eq!(run_with(&u, &f, keep).await.trashed, 0, "then quiet");
 }
@@ -740,8 +741,6 @@ async fn keep_versions_trashes_older_docs_in_the_library() {
     for v in ["%PDF a v2", "%PDF a v3"] {
         f.fs.lock().unwrap().put("Books/a.pdf", Some(v.as_bytes()));
         assert_eq!(run(&u, &f).await[1], 1);
-        // version names carry the second
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     }
     let count = || async {
         let d = sync::docs(&u.st, UID).await.unwrap();
@@ -757,4 +756,27 @@ async fn keep_versions_trashes_older_docs_in_the_library() {
         names(&f).contains(&"a.pdf".to_string()),
         "the file stays: it is the newest"
     );
+}
+
+#[tokio::test]
+async fn keep_versions_never_mixes_same_named_files_of_different_folders() {
+    let (u, f) = (ui(), Fake::start().await);
+    for (p, d) in [
+        ("Books", None),
+        ("Books/Work", None),
+        ("Books/Home", None),
+        ("Books/Work/notes.pdf", Some(&b"%PDF w"[..])),
+        ("Books/Home/notes.pdf", Some(b"%PDF h")),
+    ] {
+        f.fs.lock().unwrap().put(p, d);
+    }
+    assert_eq!(run(&u, &f).await[1], 4);
+    let r = run_with(&u, &f, json!({"keepVersions": 1})).await;
+    assert_eq!(
+        (r.failed, r.trashed),
+        (0, 0),
+        "two documents, not two versions"
+    );
+    assert!(names(&f).contains(&"Work/notes.pdf".to_string()));
+    assert!(names(&f).contains(&"Home/notes.pdf".to_string()));
 }

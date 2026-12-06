@@ -461,7 +461,7 @@ impl Run<'_> {
         for (mut x, r) in rmdirs {
             self.delete_remote(&dav, &mut x, &r).await;
         }
-        self.prune_versions(&dav, cfg).await;
+        self.prune_versions(&dav, cfg, &rems).await;
         // an unchanged folder skips its listing next time only if all below it is in sync here
         let to_rm = matches!(cfg.sync.direction, Direction::Both | Direction::NcToRm);
         if to_rm && self.rep.failed == 0 && self.rep.waiting == 0 {
@@ -483,34 +483,55 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// `keepVersions`: of the versions of one lineage only the newest N stay; the older ones go
-    /// to the trash on both sides (a row tracks a Nextcloud file, a doc, or both), the Nextcloud
-    /// file only with its trash bin on. It runs after a clean, settled run, so what goes is what
-    /// both sides agree on.
-    async fn prune_versions(&mut self, dav: &Dav, cfg: &Cfg) {
+    /// `keepVersions`: of the versions of one lineage in one folder only the newest N stay (by
+    /// file time, newest first); the older ones go to the trash on both sides (a row tracks a
+    /// Nextcloud file, a doc, or both), the Nextcloud file only with its trash bin on. It runs
+    /// after a clean, settled run, so what goes is what both sides agree on. A row whose age is
+    /// unknown, or a file with no recorded etag (the delete could not be guarded), stays.
+    async fn prune_versions(&mut self, dav: &Dav, cfg: &Cfg, rems: &[Rem]) {
         let keep = cfg.sync.keep_versions as usize;
         let settled = self.rep.failed == 0 && self.rep.waiting == 0;
         let both = cfg.sync.direction == Direction::Both;
         if keep == 0 || !both || !settled || self.trash_ok != Some(true) {
             return;
         }
-        let rows = match self.rows() {
-            Ok(r) => r,
-            Err(e) => return self.fail("keep", None, &e.to_string()),
+        let rows = self.rows().map_err(err);
+        // read again: the run's own imports and trashing are in it now
+        let (rows, docs) = match (rows, self.local().await) {
+            (Ok(r), Ok((l, all))) => (r, (l, all)),
+            (Err(e), _) | (_, Err(e)) => return self.fail("keep", None, &e),
         };
-        let mut by: HashMap<String, Vec<DbRow>> = HashMap::new();
+        let (locs, all) = docs;
+        let mut by: HashMap<(String, String), Vec<(i64, DbRow)>> = HashMap::new();
         for x in rows.into_iter().filter(|x| x.kind == Kind::File) {
-            if matches!(x.row.status, Status::Ok | Status::Superseded) {
-                by.entry(x.lineage.clone()).or_default().push(x);
+            if !matches!(x.row.status, Status::Ok | Status::Superseded) {
+                continue;
+            }
+            // one clock where there is a doc (its time is when it was made or last edited);
+            // a Nextcloud-only file has just the file's
+            let doc = x.row.doc_id.as_ref().and_then(|d| locs.get(d));
+            let rem = rems.iter().find(|r| Some(&r.fileid) == x.fileid.as_ref());
+            let time = doc.map(|l| l.0.modified).or(rem.map(|r| r.modified));
+            let dir = match (&x.row.doc_parent, &x.row.remote_path) {
+                (Some(d), _) if x.row.doc_id.is_some() => Some(d.clone()),
+                (_, Some(p)) => Some(p.rsplit_once('/').map_or("", |d| d.0).into()),
+                _ => None,
+            };
+            if let (Some(t), Some(d)) = (time, dir) {
+                by.entry((d, x.lineage.clone())).or_default().push((t, x));
             }
         }
         for mut v in by.into_values().filter(|v| v.len() > keep) {
-            v.sort_by_key(|x| x.id);
+            v.sort_by_key(|(t, x)| (*t, x.id));
             v.truncate(v.len() - keep);
-            for mut x in v {
+            for (_, mut x) in v {
                 if let Some(path) = x.row.remote_path.clone() {
+                    let Some(etag) = x.row.remote_etag.clone() else {
+                        self.log("keep", Some(&path), Some("no etag recorded; kept"));
+                        continue;
+                    };
                     let full = format!("{}/{path}", self.map.remote_path);
-                    match dav.remove(&full, x.row.remote_etag.as_deref()).await {
+                    match dav.remove(&full, Some(&etag)).await {
                         Ok(()) | Err(DavError::NotFound) => {}
                         // edited on Nextcloud since: that is not an old version yet
                         Err(DavError::Precondition) => {
@@ -525,7 +546,7 @@ impl Run<'_> {
                 }
                 x.row.status = Status::Trashed;
                 let live = x.row.doc_id.clone();
-                let live = live.filter(|d| self.parents.get(d).is_some_and(|p| p != "trash"));
+                let live = live.filter(|d| all.get(d).is_some_and(|d| d.parent != "trash"));
                 match live {
                     Some(id) => {
                         let edit = Edit::Move(id, "trash".into(), None);

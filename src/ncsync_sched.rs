@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 const TICK: Duration = Duration::from_secs(30);
+const DAILY: u32 = 2880;
 const MAX_BACKOFF: u64 = 6 * 3600;
 
 /// Integrations with a run in progress.
@@ -38,7 +39,8 @@ pub fn try_lock(int: &str) -> Option<Guard> {
 /// Seconds until the next run: the interval, doubled per failure in a row, but never more than
 /// 6 hours (an interval longer than that is kept).
 pub fn backoff(interval_min: u32, failures: u32) -> u64 {
-    let base = u64::from(interval_min) * 60;
+    // never below a minute: a hand-written 0 must not retry on every tick
+    let base = (u64::from(interval_min) * 60).max(60);
     let doubled = base.saturating_mul(1 << failures.min(20));
     doubled.min(MAX_BACKOFF.max(base))
 }
@@ -46,8 +48,16 @@ pub fn backoff(interval_min: u32, failures: u32) -> u64 {
 pub fn spawn(st: St) {
     tokio::spawn(async move {
         let mut t = tokio::time::interval(TICK);
+        let mut n = 0u32;
         loop {
             t.tick().await;
+            // the sync log grows with every run: prune it daily, not only at startup
+            if n.is_multiple_of(DAILY) {
+                if let Err(e) = audit::prune(&st.db, audit::KEEP_DAYS) {
+                    tracing::warn!("audit prune failed: {e}");
+                }
+            }
+            n = n.wrapping_add(1);
             tick(&st);
         }
     });
@@ -75,7 +85,7 @@ pub fn tick(st: &St) -> Vec<JoinHandle<()>> {
         let st = st.clone();
         handles.push(tokio::spawn(async move {
             let _guard = guard;
-            run_mappings(&st, &uid, &int, &cfg, &due, "scheduler").await;
+            run_mappings(&st, &uid, &int, &cfg, &due, "").await;
         }));
     }
     handles
@@ -123,25 +133,50 @@ async fn run_mappings(st: &St, uid: &str, int: &str, cfg: &Cfg, ids: &[String], 
 }
 
 async fn run_mapping(st: &St, uid: &str, int: &str, cfg: &Cfg, m: &Mapping, ip: &str) {
-    let res = run_once(st, uid, int, cfg, m).await;
-    let failed = res.as_ref().map_or(true, |r| r.failed > 0);
-    if let Ok(r) = &res {
+    // its own task: a panic in a run is a failed run with a backoff, not a mapping due every tick
+    let job = {
+        let (st, uid, int, cfg, m) = (
+            st.clone(),
+            uid.to_string(),
+            int.to_string(),
+            cfg.clone(),
+            m.clone(),
+        );
+        tokio::spawn(async move { run_once(&st, &uid, &int, &cfg, &m).await })
+    };
+    let res = job.await;
+    if let Err(e) = &res {
+        tracing::error!("nextcloud sync of {int}: the run panicked: {e}");
+    }
+    let failed = !matches!(&res, Ok(Ok(r)) if r.failed == 0);
+    if let Ok(Ok(r)) = &res {
         if r.trashed + r.moved + r.held > 0 {
             // counts only: no paths, no names, nothing a server sent
             let d = format!(
-                "integration {int} mapping {}: moved {}, trashed {}, held {}",
+                "scheduled sync of integration {int} mapping {}: moved {}, trashed {}, held {}",
                 m.id, r.moved, r.trashed, r.held
             );
             audit::log(&st.db, uid, ip, "integration.sync", &d);
         }
     }
-    let q = "SELECT failures FROM nc_sync_runs WHERE integration_id = ?1 AND mapping_id = ?2";
     let c = st.db.c();
-    let prev = c.query_row(q, [int, &m.id], |r| r.get::<_, u32>(0));
-    let failures = if failed { prev.unwrap_or(0) + 1 } else { 0 };
+    let q = "SELECT failures FROM nc_sync_runs WHERE integration_id = ?1 AND mapping_id = ?2";
+    let prev = c
+        .query_row(q, [int, &m.id], |r| r.get::<_, Option<u32>>(0))
+        .optional();
+    let prev = match prev {
+        Ok(p) => p.flatten().unwrap_or(0),
+        Err(e) => {
+            tracing::warn!("nextcloud sync: failures of {int}: {e}");
+            0
+        }
+    };
+    let failures = if failed { prev + 1 } else { 0 };
     let next = now().as_secs() + backoff(cfg.sync.interval_min, failures);
-    let q = "UPDATE nc_sync_runs SET failures = ?1, next_due = ?2
-             WHERE integration_id = ?3 AND mapping_id = ?4";
+    // an upsert: the run may not have written its status row
+    let q = "INSERT INTO nc_sync_runs(integration_id, mapping_id, failures, next_due)
+             VALUES (?3, ?4, ?1, ?2) ON CONFLICT(integration_id, mapping_id)
+             DO UPDATE SET failures = excluded.failures, next_due = excluded.next_due";
     if let Err(e) = c.execute(q, params![failures, next as i64, int, m.id]) {
         tracing::warn!("nextcloud sync: next run of {int}: {e}");
     }
