@@ -231,6 +231,14 @@ class ApiServices {
       body: JSON.stringify(integration),
     }).then(integrationError);
   }
+  // the form as it stands; `id` (saved integration) lets a blank app password mean the saved one
+  testintegration(id, integration) {
+    return fetch(`${constants.ROOT_URL}/integrations/${id ? `${id}/` : ""}test`, {
+      method: "POST",
+      headers: this.header(),
+      body: JSON.stringify(integration),
+    }).then(jsonOrThrow);
+  }
   deleteintegration(integrationid) {
     return fetch(`${constants.ROOT_URL}/integrations/${integrationid}`, {
       method: "DELETE",

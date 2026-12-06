@@ -272,3 +272,91 @@ async fn nextcloud_tablet_browse_download_upload() {
     let r = get(format!("/integrations/v1/{iid}/files/{a}")).await;
     assert_eq!(r.status, 404);
 }
+
+#[tokio::test]
+async fn nextcloud_test_connection() {
+    const NEW: &str = "/ui/api/integrations/test";
+    let f = Fake::start().await;
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/old.pdf", Some(b"x"));
+    // someone else's deletion: the test must purge only its own probe from the trash
+    f.dav().delete("Books/old.pdf", None).await.unwrap();
+    let u = ui();
+    u.register("admin@x", "pw").await;
+    u.register("bob@x", "pw").await;
+    let admin = u.session("admin@x", "pw").await;
+    let bob = u.session("bob@x", "pw").await;
+    let body = cfg(&f.url, PASS, maps(&[("Books", "f-1")])).to_string();
+    let r = u.req("POST", "/ui/api/integrations", &admin, &body).await;
+    let saved = format!("{}/test", r.json()["ID"].as_str().unwrap());
+    let saved = format!("/ui/api/integrations/{saved}");
+    let test = |path: &str, c: &str, b: Value| {
+        let (u, path, c) = (&u, path.to_string(), c.to_string());
+        async move { u.req("POST", &path, &c, &b.to_string()).await }
+    };
+    let names = |v: &Value| -> Vec<(String, bool)> {
+        let v = v["checks"].as_array().unwrap().iter();
+        v.map(|c| (c["name"].as_str().unwrap().into(), c["ok"] == true))
+            .collect()
+    };
+    let msg = |v: &Value, i: usize| v["checks"][i]["message"].as_str().unwrap().to_string();
+    let probes = || {
+        let fs = f.fs.lock().unwrap();
+        fs.nodes.keys().any(|k| k.contains(".rmshelf-probe"))
+    };
+
+    // a saved integration, blank password = the stored one; the probe leaves nothing behind
+    let two = maps(&[("Books", "f-1"), ("Gone", "f-2")]);
+    let r = test(&saved, &admin, cfg(&f.url, "", two)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["ok"], false);
+    let want = [
+        ("Sign in", true),
+        ("Trash bin", true),
+        ("Folder Books", true),
+    ];
+    let mut want: Vec<_> = want.iter().map(|(n, o)| (n.to_string(), *o)).collect();
+    want.push(("Folder Gone".into(), false));
+    assert_eq!(names(&v), want);
+    assert_eq!(msg(&v, 3), "Folder not found on Nextcloud.");
+    assert!(!probes());
+    let t = f.fs.lock().unwrap().trash.clone().unwrap();
+    assert_eq!(t.len(), 1, "only the probe is purged");
+    assert_eq!(t[0].1, "Books/old.pdf");
+    assert!(!r.body.contains(PASS));
+
+    // an unsaved form: a blank password has nothing to stand for, a wrong one stops at sign in
+    let one = maps(&[("Books", "")]);
+    let r = test(NEW, &admin, cfg(&f.url, "", one.clone())).await;
+    let no_pass = json!({"error": "Enter an app password."});
+    assert_eq!((r.status, r.json()), (400, no_pass));
+    let wrong = cfg(&f.url, "wrong", one.clone());
+    let v = test(NEW, &admin, wrong).await.json();
+    assert_eq!(names(&v), [("Sign in".to_string(), false)]);
+    assert!(msg(&v, 0).starts_with("Wrong user name or app password"));
+
+    // trash bin off: reported, and the probe is still removed (for good)
+    f.fs.lock().unwrap().trash = None;
+    let right = cfg(&f.url, PASS, one.clone());
+    let v = test(NEW, &admin, right).await.json();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["checks"][2]["ok"], true);
+    assert!(msg(&v, 1).starts_with("The trash bin app is disabled"));
+    assert!(!probes());
+
+    // Nextcloud only, admin only; another user's (or an unknown) id is a 404
+    let local = json!({"name": "D", "provider": "localfs", "path": "x"});
+    let r = test(NEW, &admin, local).await;
+    let only = json!({"error": "Connection test is only available for Nextcloud."});
+    assert_eq!((r.status, r.json()), (400, only));
+    let r = test(NEW, &bob, cfg(&f.url, PASS, one.clone())).await;
+    assert_eq!(r.status, 403);
+    let r = test(
+        "/ui/api/integrations/nope/test",
+        &admin,
+        cfg(&f.url, "", one),
+    )
+    .await;
+    assert_eq!(r.status, 404);
+}

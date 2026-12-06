@@ -340,6 +340,12 @@ impl Dav {
         if !self.trash_enabled().await? {
             return Err(DavError::NoTrash);
         }
+        self.remove(path, if_match).await
+    }
+
+    /// DELETE without the trash bin check: only for a file this client just created itself (the
+    /// connection test's probe), which may go for good when the trash bin is off.
+    pub async fn remove(&self, path: &str, if_match: Option<&str>) -> Res<()> {
         let hs: Vec<_> = if_match.map(|e| ("If-Match", e)).into_iter().collect();
         self.send("DELETE", Self::item(&self.files, path)?, &hs, None)
             .await

@@ -82,10 +82,22 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-/// Create/update input → stored config. A blank `appPassword` keeps `old`'s, but only for the same
-/// server and login, so editing the URL cannot send the saved password to another host. Logs in
-/// once to learn the user ID, so a wrong password fails here.
+/// Create/update input → stored config. Logs in once to learn the user ID, so a wrong password
+/// fails here.
 pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
+    let mut c = parse(v, old)?;
+    let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
+    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
+    let id = id.unwrap_or(Err(DavError::Timeout));
+    c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
+    // the ID becomes a URL segment: refuse here what the real client would refuse later
+    Dav::new(&c.url, &c.user_id, &c.app_password).map_err(bad)?;
+    Ok(c)
+}
+
+/// Form input → config, without any request. A blank `appPassword` keeps `old`'s, but only for
+/// the same server and login, so editing the URL cannot send the saved password to another host.
+pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let mut c: Cfg = serde_json::from_value(v.clone()).map_err(bad)?;
     let u = Url::parse(c.url.trim())
         .map_err(|_| bad("Enter the Nextcloud URL, e.g. https://cloud.example.com."))?;
@@ -132,9 +144,11 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
         ids.push(m.id.clone());
         let m = &c.mappings[i];
         for o in &c.mappings[..i] {
+            if m.rm_folder.is_empty() || o.rm_folder.is_empty() {
+                return Err(bad("\"All files\" can only be used with a single mapping."));
+            }
             // nested rmshelf folders are caught by the sync engine, which loads the document tree
-            let rm = m.rm_folder == o.rm_folder || m.rm_folder.is_empty() || o.rm_folder.is_empty();
-            if overlaps(&m.remote_path, &o.remote_path) || rm {
+            if overlaps(&m.remote_path, &o.remote_path) || m.rm_folder == o.rm_folder {
                 return Err(bad(format!(
                     "Mappings {:?} and {:?} overlap; each folder can be in one mapping only.",
                     o.remote_path, m.remote_path
@@ -142,13 +156,121 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
             }
         }
     }
-    let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
-    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
-    let id = id.unwrap_or(Err(DavError::Timeout));
-    c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
-    // the ID becomes a URL segment: refuse here what the real client would refuse later
-    Dav::new(&c.url, &c.user_id, &c.app_password).map_err(bad)?;
     Ok(c)
+}
+
+/// The whole connection test gets this long; what finished before is still reported.
+const TEST_BUDGET: Duration = Duration::from_secs(10);
+
+/// Connection test for the admin form: sign in, trash bin, and per mapping that the folder exists
+/// and takes a write. `{"ok", "checks": [{"name", "ok", "message"}]}`; messages never carry the
+/// app password.
+pub async fn test(c: &Cfg) -> Value {
+    let mut out = vec![];
+    let done = tokio::time::timeout(TEST_BUDGET, checks(c, &mut out)).await;
+    if done.is_err() {
+        out.push(check(c, "Nextcloud", Err(DavError::Timeout)));
+    }
+    let ok = out.iter().all(|x| x["ok"] == true);
+    json!({ "ok": ok, "checks": out })
+}
+
+async fn checks(c: &Cfg, out: &mut Vec<Value>) {
+    let id = match Dav::new(&c.url, &c.user, &c.app_password) {
+        Ok(login) => login.user_id().await,
+        Err(e) => Err(e),
+    };
+    let dav = match id.and_then(|id| Dav::new(&c.url, &id, &c.app_password)) {
+        Ok(d) => d,
+        // nothing else can work without a login
+        Err(e) => return out.push(check(c, "Sign in", Err(e))),
+    };
+    out.push(check(c, "Sign in", Ok(format!("Signed in as {}.", c.user))));
+    let trash = match dav.trash_enabled().await {
+        Ok(false) => Err(DavError::NoTrash),
+        r => r,
+    };
+    let on = trash.is_ok();
+    out.push(check(c, "Trash bin", trash.map(|_| "Enabled.".into())));
+    let mut gone = vec![];
+    for m in &c.mappings {
+        let r = probe(&dav, &m.remote_path, &mut gone).await;
+        out.push(check(c, &format!("Folder {}", m.remote_path), r));
+    }
+    // one trash listing for all probes (it can be large); a failure here is not the folder's
+    if on && !gone.is_empty() {
+        if let Err(e) = purge(&dav, &gone).await {
+            tracing::warn!("nextcloud test: trash cleanup: {e}");
+            let m = "The test files (.rmshelf-probe-…) are left in the Nextcloud trash bin.";
+            out.push(json!({ "name": "Clean up", "ok": false, "message": m }));
+        }
+    }
+}
+
+/// `dir` is a folder and takes a new file: a probe is created and deleted; its path goes to `gone`
+/// so its trash bin entry (matched by original path, the name is unique) can be purged.
+async fn probe(dav: &Dav, dir: &str, gone: &mut Vec<String>) -> crate::webdav::Res<String> {
+    let v = dav.list(dir, 0).await?;
+    if !v.iter().any(|e| e.path == dir && e.dir) {
+        return Err(DavError::NotFound);
+    }
+    let p = format!("{dir}/.rmshelf-probe-{}", uuid());
+    let w = dav.put(&p, Put::New, 0, Vec::new().into()).await?;
+    // a proxy may rewrite the etag; the name is a fresh UUID, so no one else's file can match
+    let mut r = dav.remove(&p, w.etag.as_deref()).await;
+    if r == Err(DavError::Precondition) {
+        r = dav.remove(&p, None).await;
+    }
+    if let Err(e) = r {
+        tracing::warn!("nextcloud test: removing {p}: {e}");
+        return Ok(format!("Writable, but could not remove {}.", base(&p)));
+    }
+    gone.push(p);
+    Ok("Exists and is writable.".into())
+}
+
+async fn purge(dav: &Dav, gone: &[String]) -> crate::webdav::Res<()> {
+    let ours = |e: &&Entry| {
+        let o = e.orig.as_deref().map(|o| o.trim_start_matches('/'));
+        gone.iter().any(|p| o == Some(p.as_str()))
+    };
+    for e in dav.trash().await?.iter().filter(ours) {
+        dav.trash_purge(&e.path).await?;
+    }
+    Ok(())
+}
+
+fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
+    let (ok, msg) = match r {
+        Ok(m) => (true, m),
+        Err(e) => (false, hint(&e, name)),
+    };
+    let msg = crate::storage::scrub(&msg, &[&c.app_password]);
+    json!({ "name": name, "ok": ok, "message": msg })
+}
+
+/// Fixed texts, worded for the check `name`. Transport details (hosts, IPs, ports) only go to the
+/// log: the URL is the admin's, but the answer must not map an internal network.
+fn hint(e: &DavError, name: &str) -> String {
+    let folder = name.starts_with("Folder ");
+    match e {
+        DavError::Auth => "Wrong user name or app password. Create one under Settings → Security.",
+        DavError::NotFound if folder => "Folder not found on Nextcloud.",
+        DavError::NotFound => "No Nextcloud WebDAV endpoint at this URL.",
+        DavError::Forbidden if folder => {
+            "Nextcloud denied access; the folder needs write permission."
+        }
+        DavError::Forbidden => "Nextcloud denied access.",
+        DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
+        DavError::Timeout => "Nextcloud did not answer within 10 seconds.",
+        DavError::NoTrash => "The trash bin app is disabled; rmshelf deletes nothing there.",
+        DavError::Redirect(_) => return e.to_string(),
+        e => {
+            tracing::warn!("nextcloud test: {name}: {e}");
+            "Could not reach Nextcloud at this URL."
+        }
+    }
+    .into()
 }
 
 /// One constant text per error, so nothing the server sent (hosts, paths, status lines) can reach

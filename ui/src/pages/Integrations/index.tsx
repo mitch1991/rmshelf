@@ -15,6 +15,7 @@ const UpdateIntegration = 2;
 
 const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?: number}>}> = {
   localfs: {label: "Directory", Icon: LuFolder},
+  nextcloud: {label: "Nextcloud", Icon: LuCloud},
   webdav: {label: "WebDAV", Icon: LuServer},
   ftp: {label: "FTP", Icon: LuHardDrive},
   dropbox: {label: "Dropbox", Icon: LuCloud},
@@ -22,8 +23,9 @@ const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?
   ics: {label: "Calendar (ICS)", Icon: LuCalendar},
 };
 
-function detail(i: Record<string, string | undefined>) {
+function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}}) {
   if (i.Provider === "localfs") return i.Path || "Whole root";
+  if (i.Provider === "nextcloud") return i.Nextcloud?.url || "";
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
 
