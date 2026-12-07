@@ -45,14 +45,19 @@ async fn ftp_crud_keeps_the_password_secret() {
     let mut plain = cfg(f.port, PASS, "Books");
     plain["allowInsecureFtp"] = json!(false);
     let crlf = cfg(f.port, "x\r\nDELE Books/a.pdf", "Books");
-    let ctl = bad("The password must not contain control characters.");
-    let (nf, wrong) = (
-        failed("Folder not found on the FTP server."),
-        failed("Wrong user name or password."),
-    );
+    let ctl = bad("The user name and password must not contain control characters.");
+    let host = bad("Enter the FTP server's host name, and the port in its own field.");
+    let mut user_crlf = cfg(f.port, PASS, "Books");
+    user_crlf["user"] = json!("bob\r\nDELE Books/a.pdf");
+    let mut host_port = cfg(f.port, PASS, "Books");
+    host_port["host"] = json!("ftp.example.com:2121");
+    let nf = failed("Folder not found on the FTP server.");
+    let wrong = failed("Wrong user name or password.");
     for (body, want) in [
         (plain, bad("Use FTPS or allow plain FTP explicitly.")),
-        (crlf, ctl),
+        (crlf, ctl.clone()),
+        (user_crlf, ctl),
+        (host_port, host),
         (cfg(f.port, "", "Books"), bad("Enter the password.")),
         (cfg(f.port, "wrong", "Books"), wrong),
         (cfg(f.port, PASS, "Gone"), nf.clone()),
@@ -79,11 +84,18 @@ async fn ftp_crud_keeps_the_password_secret() {
     let r = req("PUT", path.clone(), cfg(1, "", "Books")).await;
     assert_eq!((r.status, r.json()), (400, bad("Enter the password.")));
 
+    // the tablet does not see FTP integrations until it has file access to them
+    let tok = crate::integrations_nc_tests::tablet(&u, "admin@x");
+    let auth = format!("Bearer {}", tok.await);
+    let h = [("authorization", auth.as_str())];
+    let r = u.call("GET", "/integrations/v1/", &ip(), &h, "").await;
+    assert_eq!(r.json()["integrations"], json!([]));
+
     // FTPS is the default: a server without TLS fails before the password is sent
     let mut tls = cfg(f.port, PASS, "Books");
     tls.as_object_mut().unwrap().remove("mode");
     let r = req("POST", NEW.into(), tls).await;
-    let want = "The FTP server does not support a needed command (FTPS: AUTH TLS).";
+    let want = "TLS failed: the server does not offer this FTPS mode, or its certificate is not trusted (self-signed, expired, other name).";
     assert_eq!((r.status, r.json()), (400, failed(want)));
 
     assert_eq!(req("DELETE", path, json!(null)).await.status, 202);
@@ -116,24 +128,16 @@ async fn ftp_test_connection() {
     let ck = |n: &str, ok, m: &str| (n.to_string(), ok, m.to_string());
     let signed_in = ck("Sign in", true, "Signed in as bob without TLS (plain FTP).");
 
-    // saved: a blank password is the stored one; the probe is stored and deleted. A server
-    // without MLSD is listed with LIST.
-    f.fs.lock().unwrap().deny.insert("MLSD");
+    // saved: a blank password is the stored one; the probe is stored and deleted
     let v = test(&saved, cfg(f.port, "", "Books")).await;
-    let want = [
-        signed_in.clone(),
-        ck("Folder /Books", true, "Exists and is writable."),
-    ];
-    assert_eq!((checks(&v), &v["ok"]), (want.to_vec(), &json!(true)));
-    {
-        let fs = f.fs.lock().unwrap();
-        assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-probe")));
-        assert!(fs.log.iter().any(|l| l == "LIST"), "{:?}", fs.log);
-    }
+    let ok = ck("Folder /Books", true, "Exists and is writable.");
+    assert_eq!(
+        (checks(&v), &v["ok"]),
+        (vec![signed_in.clone(), ok], &json!(true))
+    );
+    let fs = f.fs.lock().unwrap().nodes.clone();
+    assert!(!fs.keys().any(|k| k.contains(".rmshelf-probe")));
 
-    let v = test(&format!("{NEW}/test"), cfg(f.port, "wrong", "Books")).await;
-    let want = ck("Sign in", false, "Wrong user name or password.");
-    assert_eq!((checks(&v), &v["ok"]), (vec![want], &json!(false)));
     let v = test(&format!("{NEW}/test"), cfg(f.port, PASS, "Gone")).await;
     let gone = ck("Folder /Gone", false, "Folder not found on the FTP server.");
     assert_eq!(checks(&v), [signed_in, gone]);

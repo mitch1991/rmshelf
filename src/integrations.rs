@@ -268,12 +268,7 @@ impl Kind {
             Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
-            Kind::Ftp => {
-                return Err(err_json(
-                    501,
-                    "Tablet access to FTP folders is not available yet.",
-                ))
-            }
+            Kind::Ftp => return Err(err_json(501, "provider not supported")),
         })
     }
 
@@ -323,14 +318,7 @@ impl Kind {
                 });
                 v["WebDAV"] = webdav::ui(&c);
             }
-            Kind::Ftp => {
-                let c = serde_json::from_value(i.cfg.clone());
-                let c = c.unwrap_or_else(|e| {
-                    tracing::warn!("integration {}: unreadable ftp config: {e}", i.id);
-                    Default::default()
-                });
-                v["FTP"] = ftp::ui(&c);
-            }
+            Kind::Ftp => v["FTP"] = ftp::ui(&typed(i)),
         }
     }
 
@@ -347,11 +335,11 @@ impl Kind {
                 Some(format!("{:?} webdav {u:?} path {:?}", i.name, i.path))
             }
             Kind::Ftp => {
-                let (h, p) = (i.cfg["host"].as_str()?, &i.cfg["port"]);
-                let m = i.cfg["mode"].as_str()?;
+                let c = &i.cfg;
+                let (h, m) = (c["host"].as_str()?, c["mode"].as_str()?);
                 Some(format!(
-                    "{:?} ftp {h:?} port {p} {m} path {:?}",
-                    i.name, i.path
+                    "{:?} ftp {h:?} port {} {m} path {:?}",
+                    i.name, c["port"], i.path
                 ))
             }
         }
@@ -420,6 +408,11 @@ fn saved_cfg<T: DeserializeOwned>(old: Option<&Integ>) -> Option<T> {
     let c = serde_json::from_value(o.cfg.clone());
     c.map_err(|e| tracing::warn!("integration {}: unreadable saved config: {e}", o.id))
         .ok()
+}
+
+/// The integration's typed config; an unreadable one is logged and read as the default.
+fn typed<T: DeserializeOwned + Default>(i: &Integ) -> T {
+    saved_cfg(Some(i)).unwrap_or_default()
 }
 
 /// A blank secret in an edit keeps the saved one, but only when `ident` (server and account) is
@@ -697,6 +690,8 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
+        // FTP has no tablet file access yet: an entry would fail on every browse
+        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Ftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,

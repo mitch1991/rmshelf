@@ -1,7 +1,6 @@
 //! Provider `ftp`: one folder (`path`, under the login folder) on an FTP server. FTPS (explicit
 //! `AUTH TLS`, or implicit) by default; plain FTP sends the password in clear text, so it needs
-//! `allowInsecureFtp`. Config, save-time check and connection test; tablet file access comes
-//! separately.
+//! `allowInsecureFtp`. Config, save check and connection test; no tablet file access yet.
 use super::dav_remote::{bad, base, budget_text, remote_path, run_test};
 use super::dav_remote::{TestCtx, TEST_BUDGET};
 use super::{keep_secret, R};
@@ -12,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use suppaftp::list::{File, ListParser};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream as Conn};
 use suppaftp::types::FileType;
 use suppaftp::FtpError;
@@ -21,6 +19,8 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 /// Every connect, command and data read or write gets this long.
 const IO: Duration = Duration::from_secs(10);
+const HOST: &str = "Enter the FTP server's host name, and the port in its own field.";
+const CTL: &str = "The user name and password must not contain control characters.";
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -54,21 +54,23 @@ pub fn ui(c: &Cfg) -> Value {
     v
 }
 
-/// The rules every stored config meets; also run on rows read back, so a hand-edited one cannot
-/// widen the folder or send the password in clear text. CR/LF would inject FTP commands.
+/// The rules every stored config meets. Run by `parse`; a row read back must pass it again
+/// before use, so a hand-edited one cannot widen the folder or send the password in clear text.
+/// CR/LF would inject FTP commands. `:` only in an IPv6 address: the port has its own field.
 fn check(c: &Cfg) -> R<()> {
-    let host_ok = |c: char| c.is_ascii_alphanumeric() || ".-:_".contains(c);
+    let v6 = c.host.parse::<std::net::Ipv6Addr>().is_ok();
+    let host_ok = |ch: char| ch.is_ascii_alphanumeric() || ".-_".contains(ch) || (v6 && ch == ':');
     if c.host.is_empty() || !c.host.chars().all(host_ok) || c.port == 0 {
-        return Err(bad("Enter the FTP server's host name and port."));
+        return Err(bad(HOST));
     }
     if c.mode == Mode::Ftp && !c.allow_insecure_ftp {
         return Err(bad("Use FTPS or allow plain FTP explicitly."));
     }
-    if c.user.is_empty() || c.user.chars().any(char::is_control) {
+    if c.user.is_empty() {
         return Err(bad("Enter the FTP user name."));
     }
-    if c.password.chars().any(char::is_control) {
-        return Err(bad("The password must not contain control characters."));
+    if (c.user.chars().chain(c.password.chars())).any(char::is_control) {
+        return Err(bad(CTL));
     }
     if !c.path.is_empty() {
         remote_path(&c.path, "FTP")?;
@@ -81,12 +83,9 @@ fn check(c: &Cfg) -> R<()> {
 pub fn parse(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     let mut c: Cfg = serde_json::from_value(v.clone()).map_err(bad)?;
     c.host = c.host.trim().trim_matches(['[', ']']).into();
+    let implicit = c.mode == Mode::FtpsImplicit;
     if c.port == 0 {
-        c.port = if c.mode == Mode::FtpsImplicit {
-            990
-        } else {
-            21
-        };
+        c.port = if implicit { 990 } else { 21 };
     }
     c.user = c.user.trim().into();
     c.path = c.path.trim().trim_matches('/').into();
@@ -103,7 +102,9 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     let c = parse(v, old)?;
     let open = async {
         let mut s = Session::open(&c).await?;
-        io(s.f.cwd(s.abs(""))).await
+        io(s.f.cwd(s.abs(""))).await?;
+        quit(s).await;
+        Ok(())
     };
     let r = tokio::time::timeout(TEST_BUDGET, open).await;
     let r = r.unwrap_or(Err(DavError::Timeout));
@@ -112,7 +113,7 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
 }
 
 /// Connection test for the admin form, shaped like the WebDAV one: sign in (and whether TLS is
-/// on), then the folder lists and takes a write (a probe file is stored and deleted).
+/// on), then the folder opens and takes a write (a probe file is stored and deleted).
 pub async fn test(c: &Cfg) -> Value {
     let who = TestCtx {
         who: "FTP",
@@ -128,17 +129,23 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
         Ok(s) => s,
         Err(e) => return out.push(ck("Sign in", Err(e))),
     };
-    let plain = c.mode == Mode::Ftp;
-    let tls = if plain {
-        "without TLS (plain FTP)"
+    let tls = if c.mode == Mode::Ftp {
+        " without TLS (plain FTP)"
     } else {
-        "over TLS"
+        " over TLS"
     };
-    out.push(ck("Sign in", Ok(format!("Signed in as {} {tls}.", c.user))));
+    out.push(ck("Sign in", Ok(format!("Signed in as {}{tls}.", c.user))));
     let r = async {
-        s.list("").await?;
+        // the folder opens, and a transfer (data connection) works in it
+        io(s.f.cwd(s.abs(""))).await?;
         let p = s.abs(&format!(".rmshelf-probe-{}", uuid()));
-        io(io(s.f.put_with_stream(&p)).await?.finish()).await?;
+        // 550 on STOR in a folder that just listed means no write permission
+        let denied = |e| match e {
+            DavError::NotFound => DavError::Forbidden,
+            e => e,
+        };
+        let t = io(s.f.put_with_stream(&p)).await.map_err(denied)?;
+        io(t.finish()).await.map_err(denied)?;
         match io(s.f.rm(&p)).await {
             Ok(()) => Ok("Exists and is writable.".to_string()),
             Err(e) => {
@@ -148,6 +155,14 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
         }
     };
     out.push(ck(&format!("Folder /{}", c.path), r.await));
+    quit(s).await;
+}
+
+/// Ends the session politely (some servers count an abrupt disconnect against the user's
+/// connection limit); the check is done, so a failed QUIT only goes to the log.
+async fn quit(mut s: Session) {
+    let r = io(s.f.quit()).await;
+    r.unwrap_or_else(|e| tracing::debug!("ftp: QUIT: {e:?}"));
 }
 
 /// Fixed texts; transport details (hosts, IPs, ports) only go to the log.
@@ -157,10 +172,10 @@ fn hint(e: &DavError, _: &str) -> String {
         DavError::NotFound => "Folder not found on the FTP server.",
         DavError::Forbidden => "The FTP server denied access; the folder needs write permission.",
         DavError::Tls => {
-            "TLS failed: the certificate is not trusted (self-signed, expired, other name), or the server does not offer this FTPS mode."
+            "TLS failed: the server does not offer this FTPS mode, or its certificate is not trusted (self-signed, expired, other name)."
         }
         DavError::Timeout => return budget_text("The FTP server"),
-        DavError::Unsupported => "The FTP server does not support a needed command (FTPS: AUTH TLS).",
+        DavError::Unsupported => "The FTP server does not support a needed command.",
         DavError::Status(s) => return format!("The FTP server refused the request ({s})."),
         e => {
             tracing::warn!("ftp: {e:?}");
@@ -188,14 +203,6 @@ impl From<FtpError> for DavError {
             e => DavError::Other(e.to_string()),
         }
     }
-}
-
-/// The server answered, but no: worth trying another command.
-fn refused(e: &DavError) -> bool {
-    matches!(
-        e,
-        DavError::NotFound | DavError::Forbidden | DavError::Unsupported | DavError::Status(_)
-    )
 }
 
 async fn io<T>(f: impl Future<Output = Result<T, FtpError>>) -> Res<T> {
@@ -241,8 +248,8 @@ impl Session {
                 let f = io(Conn::connect_with_stream(tcp)).await?;
                 // a server without TLS refuses AUTH with any code (vsftpd: 530)
                 let refused = |e| match e {
-                    DavError::Tls | DavError::Timeout | DavError::Other(_) => e,
-                    _ => DavError::Unsupported,
+                    DavError::Timeout | DavError::Other(_) => e,
+                    _ => DavError::Tls,
                 };
                 io(f.into_secure(tls(), &c.host)).await.map_err(refused)?
             }
@@ -280,21 +287,16 @@ impl Session {
             (r, rel) => format!("{r}/{rel}"),
         }
     }
+}
 
-    /// Entries of folder `rel`; NotFound unless it is a folder. MLSD, else LIST (no MLSD on the
-    /// server); both on the working folder, so no path can be taken for `ls` flags.
-    async fn list(&mut self, rel: &str) -> Res<Vec<File>> {
-        io(self.f.cwd(self.abs(rel))).await?;
-        let (lines, mlsd) = match io(self.f.mlsd(None)).await {
-            Ok(v) => (v, true),
-            Err(e) if refused(&e) => (io(self.f.list(None)).await?, false),
-            Err(e) => return Err(e),
-        };
-        let posix = |l: &str| ListParser::parse_posix(l).or_else(|_| ListParser::parse_dos(l));
-        let parse = |l: &String| match mlsd {
-            true => ListParser::parse_mlsd(l),
-            false => posix(l),
-        };
-        Ok(lines.iter().filter_map(|l| parse(l).ok()).collect())
-    }
+/// A blank password is kept across FTPS modes on the same server, never into or out of plain FTP.
+#[test]
+fn saved_password_follows_the_tls_state() {
+    let old = parse(&json!({"host": "h", "user": "u", "password": "p"}), None).unwrap();
+    let keep = |m: &str| {
+        let v = json!({"host": "h", "port": 21, "user": "u", "mode": m, "allowInsecureFtp": true});
+        parse(&v, Some(&old)).map(|c| c.password)
+    };
+    assert_eq!(keep("ftps-implicit").ok().as_deref(), Some("p"));
+    assert!(keep("ftp").is_err());
 }
