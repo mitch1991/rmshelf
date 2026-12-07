@@ -211,6 +211,8 @@
   @media (max-width: 520px) { grid-column: 1; margin-top: 2px; }
 }
 
+.keyBox { font-family: var(--font-mono, monospace); font-size: 12px; }
+
 // Loading rows: a real row's box with grey bones, so the data lands without a shift.
 .skel {
   pointer-events: none;

@@ -408,7 +408,7 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   prefilled by mode (21, or 990 for implicit) and `allowInsecureFtp` is only sent ticked for plain FTP,
   which shows a warning that the password and files travel unencrypted. The PASV address the server
   announces is ignored (the data connection goes to the control host). Audit label: never the password.
-- `provider: "sftp"` (backend only so far; full docs with the UI form): `host`, `port` (`0`/absent = 22),
+- `provider: "sftp"`: `host`, `port` (`0`/absent = 22),
   `user`, `auth` (`password` default, or `key`), `password`, `privateKey` (OpenSSH format) and `passphrase`
   (all three write-only), `path` (under the login folder), `hostKey` (`SHA256:...` as `ssh-keygen -l`
   prints it; other forms → `400`). Response key `SFTP` with `passwordSet`, `privateKeySet`,
@@ -423,6 +423,14 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   paths resolved by the server must stay in the folder, PDF/EPUB only, no dot files, else `404`. Upload
   never overwrites: the file is created only where nothing (a link included) has the name, else `a (2).pdf`
   and so on; `INTEGRATIONS_MAX_UPLOAD_MB` applies, and a file left half-written by a failed upload is removed.
+  UI form: host, port (22), user, a Password / Private key switch (key: textarea for the OpenSSH key plus an
+  optional passphrase; a blank secret on edit shows "Saved; leave empty to keep it" when `secretSet` /
+  `passphraseSet` and host, port, user (and auth) are unchanged), folder. Only the chosen auth's secrets are sent.
+  Host-key flow: *Test connection* works without a pinned key and shows the fingerprint from `hostKey`; the
+  admin compares it (`ssh-keygen -lf`) and ticks "I've checked this fingerprint", which sends it as `hostKey`.
+  Save needs a confirmed key (the form refuses without one; a `400` with `hostKey` shows the fingerprint the
+  same way). Editing host or port drops the pin. If the server's key differs from the pinned one the form
+  shows both fingerprints (the API gives no key type, so compare with every `ssh_host_*_key.pub`) and a separate "Accept new key" button; nothing is accepted without that click.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync

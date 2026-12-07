@@ -9,16 +9,17 @@ import { SegmentedControl } from "../../components/ui";
 import { clearText, keepsSecret } from "../../lib/url";
 import { wdBody, wdForm } from "../../lib/webdav";
 import { FTP_MODES, ftpBody, ftpForm, ftpKeepsSecret, ftpMode, ftpProblem } from "../../lib/ftp";
+import { SFTP_AUTH, sftpBody, sftpForm, sftpKeepsPassphrase, sftpKeepsSecret, sftpProblem, sftpSaved } from "../../lib/sftp";
 import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
 // Providers with a connection test; any other row (unknown to this build) has none.
-const TESTABLE = new Set(["nextcloud", "webdav", "ftp"]);
+const TESTABLE = new Set(["nextcloud", "webdav", "ftp", "sftp"]);
 const SOON = ["Dropbox", "Messaging webhook", "ICS Calendar"];
 
 // URL, clear-text warning, user and password: the same for every provider that signs in by URL.
 // `secret` is the form key holding the password; `keeps` says whether a blank one keeps the saved one.
 // Without `urlPlaceholder` the provider has its own address fields and only user and password show.
-function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint, keeps = keepsSecret }) {
+function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint, keeps = keepsSecret, noPass }) {
   const lower = passLabel.toLowerCase();
   return (
     <>
@@ -39,16 +40,18 @@ function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, pa
       </>}
       <Form.Label htmlFor="int-user">User name</Form.Label>
       <Form.Control id="int-user" value={f.user} onChange={(e) => set("user", e.target.value)} />
+      {!noPass && <>
       <Form.Label htmlFor="int-pass">{passLabel}</Form.Label>
       <Form.Control id="int-pass" type="password" autoComplete="new-password" value={f[secret]}
         placeholder={keeps(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
         aria-describedby={passHint ? "int-pass-hint" : undefined} onChange={(e) => set(secret, e.target.value)} />
       {passHint && <div id="int-pass-hint" className={s.hint}>{passHint}</div>}
+      </>}
     </>
   );
 }
 
-// New (no `integration`) or edit: a directory on this server, a Nextcloud account, a WebDAV server or an FTP/FTPS server (docs/UI_API.md).
+// New (no `integration`) or edit: a directory on this server, a Nextcloud account, a WebDAV server an FTP/FTPS server or an SFTP server (docs/UI_API.md).
 export default function IntegrationModal({ integration, onSave, onClose }) {
   const [name, setName] = useState(integration?.Name || "");
   const [provider, setProvider] = useState(integration?.Provider || "localfs");
@@ -56,6 +59,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const [nc, setNc] = useState(() => ncForm(integration?.Nextcloud));
   const [wd, setWd] = useState(() => wdForm(integration?.WebDAV));
   const [ftp, setFtp] = useState(() => ftpForm(integration?.FTP));
+  const [sftp, setSftp] = useState(() => sftpForm(integration?.SFTP));
+  const [seen, setSeen] = useState(""); // the host key the server showed in the last test or refused save
   const [root, setRoot] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -75,20 +80,27 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const setMap = (i, k, v) => setField("mappings", nc.mappings.map((m, j) => (j === i ? { ...m, [k]: v } : m)));
   const setWdField = (k, v) => { setWd((f) => ({ ...f, [k]: v })); touched(); };
   const setFtpField = (k, v) => { setFtp((f) => ({ ...f, [k]: v })); touched(); };
+  // A new host or port is another server: its key must be confirmed again.
+  const setSftpField = (k, v) => {
+    setSftp((f) => ({ ...f, [k]: v, ...(k === "host" || k === "port" ? { hostKey: "" } : {}) }));
+    if (k === "host" || k === "port") setSeen("");
+    touched();
+  };
   const body = () => {
     if (provider === "nextcloud") return ncBody(name, nc);
     if (provider === "webdav") return wdBody(name, wd);
     if (provider === "ftp") return ftpBody(name, ftp);
+    if (provider === "sftp") return sftpBody(name, sftp);
     return { name: name.trim(), provider, path: path.trim() };
   };
 
-  const problem = () => (provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc)))
-    || (provider === "ftp" && ftpProblem(ftp)) || null;
+  const problem = (saving) => (provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc)))
+    || (provider === "ftp" && ftpProblem(ftp)) || (provider === "sftp" && sftpProblem(sftp, saving)) || null;
 
   async function handleSubmit(event) {
     event.preventDefault();
     if (!name.trim()) return setError({ text: "Name is required." });
-    const bad = problem();
+    const bad = problem(true);
     if (bad) return setError({ text: bad });
     setBusy(true);
     try {
@@ -96,6 +108,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
       else await apiService.createintegration(body());
       onSave();
     } catch (e) {
+      if (e.hostKey) setSeen(e.hostKey);
       setError({ text: e.message || String(e), info: e.unavailable });
       setBusy(false);
     }
@@ -108,7 +121,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
     setTest("busy");
     try {
       const r = await apiService.testintegration(integration?.ID, body());
-      if (n === run.current) setTest(r);
+      if (n === run.current) { setTest(r); if (r.hostKey) setSeen(r.hostKey); }
     } catch (e) {
       if (n === run.current) { setTest(null); setError({ text: e.message || String(e) }); }
     }
@@ -137,6 +150,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
           <option value="nextcloud">Nextcloud</option>
           <option value="webdav">WebDAV</option>
           <option value="ftp">FTP / FTPS</option>
+          <option value="sftp">SFTP</option>
           {SOON.map((p) => <option key={p} disabled>{p} (coming soon)</option>)}
         </Form.Select>
 
@@ -186,6 +200,56 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
             <Form.Control id="int-ftp-path" placeholder="Leave empty for the login folder" value={ftp.path}
               aria-describedby="int-ftp-hint" onChange={(e) => setFtpField("path", e.target.value)} />
             <div id="int-ftp-hint" className={s.hint}>A folder under the login folder. Tablets can browse, download and upload there; uploads never overwrite.</div>
+          </>
+        ) : provider === "sftp" ? (
+          <>
+            <Form.Label htmlFor="int-sftp-host">Host</Form.Label>
+            <Form.Control id="int-sftp-host" placeholder="sftp.example.com" value={sftp.host}
+              onChange={(e) => setSftpField("host", e.target.value)} />
+            <Form.Label htmlFor="int-sftp-port">Port</Form.Label>
+            <Form.Control id="int-sftp-port" inputMode="numeric" placeholder="22" value={sftp.port}
+              onChange={(e) => setSftpField("port", e.target.value)} />
+            <Form.Label as="span" className={s.mapsLabel}>Sign in with</Form.Label>
+            <SegmentedControl aria-label="Authentication" options={SFTP_AUTH} value={sftp.auth}
+              onValueChange={(v) => setSftpField("auth", v)} />
+            <CredentialFields f={sftp} set={setSftpField} saved={sftpSaved(integration?.SFTP, sftp)} secret="password"
+              passLabel="Password" keeps={() => sftpKeepsSecret(integration?.SFTP, sftp)} noPass={sftp.auth === "key"} />
+            {sftp.auth === "key" && (
+              <>
+                <Form.Label htmlFor="int-sftp-key">Private key</Form.Label>
+                <Form.Control id="int-sftp-key" as="textarea" rows={5} spellCheck={false} autoComplete="off"
+                  className={s.keyBox} value={sftp.privateKey} onChange={(e) => setSftpField("privateKey", e.target.value)}
+                  placeholder={sftpKeepsSecret(integration?.SFTP, sftp) ? "Saved; leave empty to keep it" : "Paste the OpenSSH private key"} />
+                <Form.Label htmlFor="int-sftp-pp">Passphrase (if the key has one)</Form.Label>
+                <Form.Control id="int-sftp-pp" type="password" autoComplete="new-password" value={sftp.passphrase}
+                  placeholder={sftpKeepsPassphrase(integration?.SFTP, sftp) ? "Saved; leave empty to keep it" : ""}
+                  onChange={(e) => setSftpField("passphrase", e.target.value)} />
+              </>
+            )}
+            <Form.Label htmlFor="int-sftp-path">Folder</Form.Label>
+            <Form.Control id="int-sftp-path" placeholder="Leave empty for the login folder" value={sftp.path}
+              aria-describedby="int-sftp-hint" onChange={(e) => setSftpField("path", e.target.value)} />
+            <div id="int-sftp-hint" className={s.hint}>A folder under the login folder. Tablets can browse, download and upload there; uploads never overwrite.</div>
+            {seen && seen !== sftp.hostKey && (
+              <div className={`${s.hint} ${s.warn}`} role="alert">
+                <LuAlertTriangle size={14} aria-hidden="true" /> The server's host key is <code>{seen}</code>.
+                {sftp.hostKey ? <> It differs from the pinned <code>{sftp.hostKey}</code>: the server was reinstalled, or someone is
+                  in between. Compare it with <code>ssh-keygen -lf</code> on the server's host key file.</> : <> Compare it with
+                  <code> ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub</code> on the server; the key type it offers may not be ed25519.</>}
+              </div>
+            )}
+            {seen && seen !== sftp.hostKey && sftp.hostKey && (
+              <div className={s.hint}>
+                <Button variant="outline-danger" size="sm" onClick={() => { setSftp((f) => ({ ...f, hostKey: seen })); touched(); }}>
+                  Accept new key
+                </Button>
+              </div>
+            )}
+            {seen && (!sftp.hostKey || sftp.hostKey === seen) && (
+              <Form.Check id="int-sftp-hk" label={<>I've checked this fingerprint <code>{seen}</code></>} checked={sftp.hostKey === seen}
+                onChange={(e) => { setSftp((f) => ({ ...f, hostKey: e.target.checked ? seen : "" })); touched(); }} />
+            )}
+            {!seen && sftp.hostKey && <div className={s.hint}>Pinned host key: <code>{sftp.hostKey}</code></div>}
           </>
         ) : (
           <>

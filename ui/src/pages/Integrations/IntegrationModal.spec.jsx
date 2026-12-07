@@ -100,3 +100,71 @@ describe("IntegrationModal (FTP edit and checks)", () => {
     expect($("int-pass").placeholder).toContain("leave empty");
   });
 });
+
+describe("IntegrationModal (SFTP host key)", () => {
+  const FP = "SHA256:abc";
+  it("needs the fingerprint confirmed before saving, then pins it", async () => {
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: FP, checks: [{ name: "Host key", ok: false, message: "check it" }] });
+    await act(async () => type($("int-provider"), "sftp"));
+    await act(async () => { type($("int-name"), "S"); type($("int-sftp-host"), "h"); type($("int-user"), "a"); type($("int-pass"), "p"); });
+    const submit = () => act(async () => { document.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await submit();
+    expect(apiService.createintegration).not.toHaveBeenCalled();
+    await click(button("Test connection"));
+    expect(document.body.textContent).toContain(FP);
+    await click($("int-sftp-hk"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ provider: "sftp", port: 22, auth: "password", hostKey: FP }));
+    await submit();
+    await flush();
+    expect(apiService.createintegration).toHaveBeenCalledWith(expect.objectContaining({ provider: "sftp", password: "p", hostKey: FP }));
+  });
+
+  const fill = async () => {
+    await act(async () => type($("int-provider"), "sftp"));
+    await act(async () => { type($("int-name"), "S"); type($("int-sftp-host"), "h"); type($("int-user"), "a"); type($("int-pass"), "p"); });
+  };
+  const submit = () => act(async () => { document.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+
+  it("shows both fingerprints on a changed key and pins it only after Accept new key", async () => {
+    const NEW = "SHA256:new";
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: FP, checks: [] });
+    await fill();
+    await click(button("Test connection"));
+    await click($("int-sftp-hk"));
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: NEW, checks: [] });
+    await click(button("Test connection"));
+    expect(document.body.textContent).toContain(FP);
+    expect(document.body.textContent).toContain(NEW);
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ hostKey: FP }));
+    await click(button("Accept new key"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ hostKey: NEW }));
+  });
+
+  it("shows the fingerprint of a refused save", async () => {
+    apiService.createintegration.mockRejectedValueOnce(Object.assign(new Error("SFTP sign-in failed"), { hostKey: FP }));
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: FP, checks: [] });
+    await fill();
+    await click(button("Test connection"));
+    await click($("int-sftp-hk"));
+    await act(async () => type($("int-user"), "b"));
+    await submit();
+    await flush();
+    expect(document.body.textContent).toContain("SFTP sign-in failed");
+    expect(document.body.textContent).toContain(FP);
+  });
+
+  it("drops the confirmed key when host or port changes", async () => {
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: FP, checks: [] });
+    await fill();
+    await click(button("Test connection"));
+    await click($("int-sftp-hk"));
+    await act(async () => type($("int-sftp-port"), "2222"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ port: 2222, hostKey: "" }));
+    await submit();
+    expect(apiService.createintegration).not.toHaveBeenCalled();
+  });
+});

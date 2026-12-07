@@ -3,8 +3,9 @@ import { useSWR, mutate as mutateKeys } from "../../lib/swr";
 import EmptyState from "../../components/EmptyState";
 import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
-import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTrash2, LuWebhook} from "react-icons/lu";
+import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTerminal, LuTrash2, LuWebhook} from "react-icons/lu";
 import { effPort } from "../../lib/ftp";
+import { bracketHost } from "../../lib/url";
 import IntegrationModal from "./IntegrationModal";
 import SyncPanel from "./SyncPanel";
 import apiService from "../../services/api.service";
@@ -20,20 +21,25 @@ const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?
   nextcloud: {label: "Nextcloud", Icon: LuCloud},
   webdav: {label: "WebDAV", Icon: LuServer},
   ftp: {label: "FTP", Icon: LuHardDrive},
+  sftp: {label: "SFTP", Icon: LuTerminal},
   dropbox: {label: "Dropbox", Icon: LuCloud},
   webhook: {label: "Webhook", Icon: LuWebhook},
   ics: {label: "Calendar (ICS)", Icon: LuCalendar},
 };
 
-function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}, FTP?: {host?: string, port?: number, mode?: string, path?: string}}) {
+function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}, FTP?: {host?: string, port?: number, mode?: string, path?: string}, SFTP?: {host?: string, port?: number, user?: string, path?: string}}) {
   if (i.Provider === "localfs") return i.Path || "Whole root";
   if (i.Provider === "nextcloud") return i.Nextcloud?.url || "";
   if (i.Provider === "webdav") return i.WebDAV?.url || "";
   if (i.Provider === "ftp" && i.FTP) {
     const {host = "", port, mode, path} = i.FTP;
-    const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const h = bracketHost(host);
     const scheme = mode === "ftp" ? "ftp" : mode === "ftps-implicit" ? "ftps" : "ftpes"; // ftpes = explicit TLS
     return `${scheme}://${h}:${effPort(port, mode)}${path ? `/${path}` : ""}`;
+  }
+  if (i.Provider === "sftp" && i.SFTP) {
+    const {host = "", port, user = "", path} = i.SFTP;
+    return `sftp://${user ? `${user}@` : ""}${bracketHost(host)}:${port || 22}${path ? `/${path}` : ""}`;
   }
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
