@@ -59,6 +59,8 @@ pub(super) fn app(b: Box<dyn BlobBackend>) -> St {
         secret: b"test".to_vec(),
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
+        ice_servers: crate::config::ice_servers(None),
+        screenshare: false,
     };
     let db = crate::db::Db::open(":memory:");
     blobs::init_index(&db, &cfg.datadir).unwrap();

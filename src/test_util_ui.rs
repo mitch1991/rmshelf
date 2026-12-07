@@ -74,15 +74,23 @@ impl Drop for Ui {
 }
 
 pub fn ui() -> Ui {
+    ui_cfg(|_| {})
+}
+
+/// `ui()` with a changed config.
+pub fn ui_cfg(edit: impl FnOnce(&mut config::Config)) -> Ui {
     let dir = std::env::temp_dir().join(format!("rmshelf-ui-{}", util::uuid()));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = config::Config {
+    let mut cfg = config::Config {
         port: 0,
         datadir: dir.clone(),
         secret: SECRET.to_vec(),
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
+        ice_servers: crate::config::ice_servers(None),
+        screenshare: true,
     };
+    edit(&mut cfg);
     let db = db::Db::open(&dir.join("rmshelf.db").to_string_lossy());
     let blobs = blobs::backend(&dir, |_| None).unwrap();
     blobs::init_index(&db, &dir).unwrap();
@@ -91,7 +99,7 @@ pub fn ui() -> Ui {
         db,
         blobs: blobs::Blobs::new(blobs, Default::default()),
         hub: Default::default(),
-        rooms: Default::default(),
+        rooms: screenshare::Rooms::new(SECRET),
         started: std::time::Instant::now(),
     });
     Ui {

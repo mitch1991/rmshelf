@@ -8,10 +8,26 @@ pub struct Config {
     pub storage_url: String,
     /// Host part of `storage_url` (Go `url.Host`).
     pub host: String,
+    /// WebRTC ICE servers handed to screen share peers, in the single-`url` form.
+    pub ice_servers: Vec<serde_json::Value>,
+    /// `SCREENSHARE=true`: issue the `screenshare` scope and serve `/screenshare/v1`.
+    pub screenshare: bool,
 }
 
 fn var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `true` turns it on; anything but `true`/`false` warns, so a typo does not silently leave it off.
+fn flag(k: &str) -> bool {
+    match var(k).as_deref().map(str::trim) {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            tracing::warn!("{k} must be true or false, treating it as false");
+            false
+        }
+    }
 }
 
 impl Config {
@@ -52,6 +68,63 @@ impl Config {
             secret,
             storage_url,
             host,
+            ice_servers: ice_servers(var("ICE_SERVERS").as_deref()),
+            screenshare: flag("SCREENSHARE"),
         }
     }
+}
+
+/// `ICE_SERVERS` (a JSON array, default Google STUN) as one entry per URL: the tablet rejects
+/// `urls` arrays. Entries without a URL are dropped. Logs never carry the value (TURN credentials).
+pub fn ice_servers(raw: Option<&str>) -> Vec<serde_json::Value> {
+    use serde_json::{Map, Value};
+    let parsed = raw.and_then(|r| match serde_json::from_str::<Vec<Value>>(r) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(
+                "ICE_SERVERS is not a JSON array (line {} column {}), using the default STUN server",
+                e.line(),
+                e.column()
+            );
+            None
+        }
+    });
+    let default = || vec![serde_json::json!({"url": "stun:stun.l.google.com:19302"})];
+    let Some(servers) = parsed else {
+        return default();
+    };
+    let mut out = vec![];
+    for s in servers {
+        let Value::Object(o) = s else {
+            tracing::warn!("ICE_SERVERS: an entry that is not an object was skipped");
+            continue;
+        };
+        let urls: Vec<Value> = ["url", "urls"]
+            .iter()
+            .flat_map(|k| match &o.get(*k) {
+                Some(Value::Array(a)) => a.clone(),
+                Some(v @ Value::String(_)) => vec![(*v).clone()],
+                _ => vec![],
+            })
+            .filter(Value::is_string)
+            .collect();
+        if urls.is_empty() {
+            tracing::warn!("ICE_SERVERS: an entry without url/urls was skipped");
+        }
+        for u in urls {
+            let mut e = Map::new();
+            e.insert("url".into(), u);
+            e.extend(
+                o.iter()
+                    .filter(|(k, _)| *k != "url" && *k != "urls")
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            out.push(Value::Object(e));
+        }
+    }
+    if out.is_empty() {
+        tracing::warn!("ICE_SERVERS has no usable entry, using the default STUN server");
+        return default();
+    }
+    out
 }
