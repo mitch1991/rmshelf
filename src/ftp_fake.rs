@@ -2,8 +2,8 @@
 //! remote-fs script). Enough of RFC 959/3659 for the `ftp` provider: USER/PASS, PWD/CWD, TYPE,
 //! PASV/EPSV, MLSD/MLST, LIST, RETR/STOR, RNFR/RNTO, DELE, SIZE. Like many real servers, RNTO
 //! overwrites an existing target, so a client that must not overwrite has to check first.
-//! PASV advertises 127.0.0.2, where nothing listens: only a client that connects to the control
-//! connection's peer and ignores the address in the reply reaches the data port.
+//! PASV advertises 192.0.2.1 (TEST-NET-1, never routed): only a client that connects to the control
+//! connection's peer and ignores the address in the reply reaches the data port. Test-only module.
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +24,9 @@ pub struct Fs {
     pub deny: HashSet<&'static str>,
     /// Every command received, the password replaced by `***`.
     pub log: Vec<String>,
+    /// How long a transfer waits for the client's data connection; short, so failure cases
+    /// stay fast.
+    pub accept_wait: Duration,
 }
 
 pub struct Fake {
@@ -34,7 +37,10 @@ pub struct Fake {
 impl Fake {
     /// Starts with an empty root.
     pub async fn start() -> Fake {
-        let mut fs = Fs::default();
+        let mut fs = Fs {
+            accept_wait: Duration::from_millis(500),
+            ..Fs::default()
+        };
         fs.nodes.insert(String::new(), None);
         let fs = Arc::new(Mutex::new(fs));
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -83,12 +89,16 @@ struct Session {
     authed: bool,
     pasv: Option<TcpListener>,
     rnfr: Option<String>,
+    accept_wait: Duration,
 }
 
 async fn session(s: TcpStream, fs: Arc<Mutex<Fs>>) {
     let (r, mut w) = s.into_split();
     let mut lines = BufReader::new(r).lines();
-    let mut st = Session::default();
+    let mut st = Session {
+        accept_wait: fs.lock().unwrap().accept_wait,
+        ..Session::default()
+    };
     if w.write_all(b"220 fake FTP ready\r\n").await.is_err() {
         return;
     }
@@ -115,6 +125,8 @@ impl Session {
         cmd: &str,
         arg: &str,
     ) -> String {
+        // RFC 959: RNTO must directly follow RNFR, so any other command disarms it
+        let rnfr = self.rnfr.take();
         match cmd {
             "USER" => {
                 (self.user, self.authed) = (arg.into(), false);
@@ -148,7 +160,7 @@ impl Session {
                 self.pasv = Some(l);
                 match cmd {
                     "PASV" => format!(
-                        "227 Entering Passive Mode (127,0,0,2,{},{}).\r\n",
+                        "227 Entering Passive Mode (192,0,2,1,{},{}).\r\n",
                         port >> 8,
                         port & 255
                     ),
@@ -185,15 +197,25 @@ impl Session {
                 fs.lock().unwrap().nodes.insert(p, Some(d));
                 "226 Stored.\r\n".into()
             }
-            ("RNFR", Some(_)) => {
+            ("RNFR", Some(_)) if !p.is_empty() => {
                 self.rnfr = Some(p);
                 "350 Ready for RNTO.\r\n".into()
             }
-            ("RNTO", _) if parent_is_dir => {
-                let Some(from) = self.rnfr.take() else {
+            ("RNTO", n) if parent_is_dir => {
+                let Some(from) = rnfr else {
                     return "503 RNFR first.\r\n".into();
                 };
+                let inside = |k: &str| k.strip_prefix(&from).is_some_and(|r| r.starts_with('/'));
+                // a file target is replaced; a folder target, or a folder into itself, is refused
+                if matches!(n, Some(None)) || inside(&p) {
+                    return "550 Cannot rename onto that name.\r\n".into();
+                }
                 let mut fs = fs.lock().unwrap();
+                let moved: Vec<String> = fs.nodes.keys().filter(|k| inside(k)).cloned().collect();
+                for k in moved {
+                    let v = fs.nodes.remove(&k).unwrap();
+                    fs.nodes.insert(format!("{p}{}", &k[from.len()..]), v);
+                }
                 let Some(n) = fs.nodes.remove(&from) else {
                     return NO.into();
                 };
@@ -216,7 +238,7 @@ impl Session {
         w.write_all(b"150 Opening data connection.\r\n")
             .await
             .ok()?;
-        let c = tokio::time::timeout(Duration::from_secs(5), l.accept()).await;
+        let c = tokio::time::timeout(self.accept_wait, l.accept()).await;
         Some(c.ok()?.ok()?.0)
     }
 
@@ -242,7 +264,6 @@ fn entry(cmd: &str, name: &str, n: &Option<Vec<u8>>) -> String {
     }
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
     use suppaftp::list::ListParser;
@@ -269,7 +290,6 @@ mod tests {
         assert!(c.login(USER, "wrong").await.is_err());
         assert!(c.list(None).await.is_err(), "not logged in");
         c.login(USER, PASS).await.unwrap();
-        assert!(c.list(None).await.is_err(), "PASV address must be ignored");
         c.set_passive_nat_workaround(true);
 
         let names: Vec<String> = c.mlsd(Some("/")).await.unwrap();
@@ -301,11 +321,42 @@ mod tests {
         assert!(c.rm("a.pdf").await.is_err());
         assert!(c.put_with_stream("/nope/x.pdf").await.is_err(), "no parent");
 
+        // a folder moves with its contents; never onto a folder, into itself, or the root
+        f.put("Books/c.pdf", Some(b"c"));
+        c.rename("/Books", "/Shelf").await.unwrap();
+        assert_eq!(f.get("Shelf/c.pdf"), Some(Some(b"c".to_vec())));
+        assert_eq!(f.get("Books/c.pdf"), None);
+        f.put("Other", None);
+        assert!(c.rename("/Shelf", "/Other").await.is_err());
+        assert!(c.rename("/Shelf", "/Shelf/in").await.is_err());
+        assert!(c.rename("/", "/x").await.is_err());
+        // a failed RNTO leaves no RNFR armed for a later one
+        f.fs.lock().unwrap().deny.insert("RNTO");
+        assert!(c.rename("/Shelf/c.pdf", "/Shelf/d.pdf").await.is_err());
+        f.fs.lock().unwrap().deny.remove("RNTO");
+        let ok = [suppaftp::Status::RequestedFileActionOk];
+        let r = c.custom_command("RNTO /Shelf/d.pdf", &ok).await;
+        assert!(r.is_err(), "stale RNFR");
+        assert_eq!(f.get("Shelf/c.pdf"), Some(Some(b"c".to_vec())));
+
         f.fs.lock().unwrap().deny.insert("MLSD");
-        assert!(c.mlsd(None).await.is_err());
-        assert!(c.list(None).await.unwrap().is_empty());
+        assert!(c.mlsd(Some("/")).await.is_err());
+        assert_eq!(c.list(Some("/")).await.unwrap().len(), 2, "Other, Shelf");
         c.quit().await.unwrap();
         let log = f.fs.lock().unwrap().log.join("\n");
         assert!(log.contains("PASS ***") && !log.contains(PASS), "{log}");
+    }
+
+    /// A client that trusts the PASV address never reaches the data port. On its own connection:
+    /// the unroutable address may hang rather than fail, so the attempt is cut short.
+    #[tokio::test]
+    async fn pasv_address_is_a_trap() {
+        let f = Fake::start().await;
+        let mut c = AsyncFtpStream::connect(("127.0.0.1", f.port))
+            .await
+            .unwrap();
+        c.login(USER, PASS).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(1), c.list(None)).await;
+        assert!(!matches!(r, Ok(Ok(_))), "PASV address must be ignored");
     }
 }
