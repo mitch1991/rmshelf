@@ -400,27 +400,20 @@ integration at a time; after a failed run the wait doubles per failure, up to 6 
 
 ### Screenshare
 
-The web viewer's side of the tablet's rooms (PROTOCOL 10.2). Only while `SCREENSHARE=true`: off,
-every path is `404 {"error":"not found"}`. A user only sees their own rooms (anyone else's is a
-`404`). In a room the browser is `web-` plus a hash of its session id: stable for the login, never
-the cookie.
+Only while `SCREENSHARE=true` (else `404 {"error":"not found"}`); anyone else's room is a `404`.
+The browser's client id is `web-` plus a hash of its session id, never the cookie.
 
-- `GET /screenshare/room` → `{roomId, clients, iceServers}` of the user's newest room, or
+- `GET /screenshare/room` → `{roomId, clients, iceServers}` of the newest room, or
   `404 {"error":"no active session"}`. The page polls it every 2 s and joins on 2xx.
-- `GET /screenshare/room/:id` → `{roomId, createdAt, clients}`, or `404`.
-- `GET /screenshare/offer` → asks the tablet for an offer: a broadcast
-  `{"type":"request-offer","clientId":<browser id>}` (it clears the room's older messages) goes to
-  the user's devices over the notifications websocket. Then waits up to 30 s for a message whose
-  payload is an offer (bare or wrapped as `{"type":"webtrc","payload":…}`), and after it until no
-  message came for 300 ms (at most 3 s), so the ICE candidates come along. → `200 {roomId,
-  messages: [{type, seq, clientId, targetClientId?, payload}], iceServers}` with the messages after
-  the request, `504 {"error":"timeout waiting for offer"}`, `404 {"error":"no active session"}`.
-  10 a minute per user (`429` + `Retry-After`).
-- `POST /screenshare/room/:id/answer` `{targetClientId, payload}` → `202`; `payload` is a JSON
-  object (else `400`), `targetClientId` is required; at most 64 KiB (`413`). The message is kept in
-  the room and relayed to device `targetClientId` only, with `sourceDeviceID` set to the browser id.
-- `DELETE /screenshare/room/:id` → `204`; deletes all the user's rooms, whatever `:id`.
-- Logs carry room ids and message types, never payloads (IPs, ICE credentials).
+- `GET /screenshare/room/:id` → `{roomId, createdAt, clients}` or `404`.
+- `GET /screenshare/offer` → broadcasts `{"type":"request-offer","clientId"}` to the tablet (it
+  clears older messages), then waits for the tablet's offer to this browser and its ICE candidates
+  (300 ms quiet, at most 3 s), all within 30 s. → `200 {roomId, messages: [{type, seq, clientId,
+  targetClientId?, payload}], iceServers}`, `504 {"error":"timeout waiting for offer"}`, or `404`
+  when the room is gone. 10 a minute per user (`429` + `Retry-After`).
+- `POST /screenshare/room/:id/answer` `{targetClientId, payload}` → `202`, relayed to that device
+  only. `payload` must be an object and `targetClientId` the room's tablet (`400`); 64 KiB (`413`).
+- `DELETE /screenshare/room/:id` → `204`.
 
 ### Users (admin) — STUB
 

@@ -88,6 +88,7 @@ pub fn ui_cfg(edit: impl FnOnce(&mut config::Config)) -> Ui {
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
         ice_servers: crate::config::ice_servers(None),
+        offer_wait: std::time::Duration::from_secs(2),
         screenshare: true,
     };
     edit(&mut cfg);

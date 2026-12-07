@@ -7,7 +7,7 @@ use crate::{notifications, St};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,14 +29,10 @@ const MAX_MSGS: usize = 256;
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
-/// While waiting for an offer, re-check this often: `notify_waiters` misses a waiter between two checks.
-const POLL: Duration = Duration::from_millis(250);
 /// After the offer, the reply goes once no message came for this long (the ICE candidates)…
 const QUIET: Duration = Duration::from_millis(300);
 /// …or at the latest this long after the offer.
 const SETTLE_MAX: Duration = Duration::from_secs(3);
-/// How long the web viewer's `offer` request waits for the tablet.
-const OFFER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Orders rooms and messages; never goes back, so a message cursor survives a broadcast clearing the room.
 fn seq() -> u64 {
@@ -192,17 +188,6 @@ impl Rooms {
         }
     }
 
-    /// The user's rooms all go: the web viewer closes the session, whichever room it is in.
-    pub fn delete_all(&self, uid: &str) {
-        self.lock().retain(|id, r| {
-            let keep = r.owner != uid;
-            if !keep {
-                tracing::info!("screenshare: room {id} deleted");
-            }
-            keep
-        });
-    }
-
     /// The message's `seq`, or Err as the HTTP status: 404 no such room, 429 room full. A broadcast
     /// starts a new negotiation, so it drops the older messages (a reconnecting viewer must not get a
     /// stale offer).
@@ -233,35 +218,53 @@ impl Rooms {
         Some(r.msgs.iter().filter(|x| x.seq > after).cloned().collect())
     }
 
-    /// The messages with `seq > after` once they hold the tablet's offer and its ICE candidates
-    /// stopped coming (`QUIET`, at most `SETTLE_MAX`), so the viewer gets them in one reply. None on
-    /// timeout or when the room is not the caller's. Dropping the future (the browser went away)
-    /// ends the wait.
+    /// `f` of the caller's room `id`; Err(404) when it is not theirs.
+    fn with<T>(&self, uid: &str, id: &str, f: impl FnOnce(&Room) -> T) -> Result<T, u16> {
+        self.lock()
+            .get(id)
+            .filter(|r| r.owner == uid)
+            .map(f)
+            .ok_or(404)
+    }
+
+    /// Viewer `cid`'s messages after `after` once they hold the tablet's offer and its ICE candidates
+    /// stopped coming (`QUIET`, at most `SETTLE_MAX`), all within `timeout`. Err is the HTTP status:
+    /// 504 timeout, 404 room gone or not the caller's. Dropping the future ends the wait.
     pub async fn wait_for_offer(
         &self,
         uid: &str,
         id: &str,
+        cid: &str,
         after: u64,
         timeout: Duration,
-    ) -> Option<Vec<Msg>> {
-        let wake = self.lock().get(id).filter(|r| r.owner == uid)?.wake.clone();
+    ) -> Result<Vec<Msg>, u16> {
+        let wake = self.with(uid, id, |r| r.wake.clone())?;
         let deadline = Instant::now() + timeout;
-        let mut msgs = self.messages(uid, id, after)?;
-        while !msgs.iter().any(is_offer) {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            let _ = tokio::time::timeout(left.min(POLL), wake.notified()).await;
-            msgs = self.messages(uid, id, after)?;
-        }
-        let settle = Instant::now() + SETTLE_MAX;
-        let last = |m: &[Msg]| m.last().map(|x| x.seq);
+        let (mut settle, mut last, mut quiet) = (None, after, false);
         loop {
-            let _ = tokio::time::timeout(QUIET, wake.notified()).await;
-            let now = self.messages(uid, id, after)?;
-            if last(&now) == last(&msgs) || Instant::now() >= settle {
-                return Some(now);
-            }
-            msgs = now;
+            // registered before the check, so a push between the check and the wait still wakes it
+            let n = wake.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            // the last seq and whether there is an offer, without cloning the messages
+            let (offer, seq) = self.with(uid, id, |r| {
+                let f = |(o, _), x: &Msg| (o || is_offer(x), x.seq);
+                to_viewer(r, cid, after).fold((false, after), f)
+            })?;
+            let now = Instant::now();
+            let end = match settle {
+                Some(end) if (quiet && seq == last) || now >= end => break,
+                Some(end) => end,
+                None if offer => *settle.insert((now + SETTLE_MAX).min(deadline)),
+                None if now >= deadline => return Err(504),
+                None => deadline,
+            };
+            let cap = if settle.is_some() { QUIET } else { timeout };
+            let wait = end.saturating_duration_since(now).min(cap);
+            last = seq;
+            quiet = tokio::time::timeout(wait, n).await.is_err();
         }
+        self.with(uid, id, |r| to_viewer(r, cid, after).cloned().collect())
     }
 
     pub fn expire(&self, idle: Duration) {
@@ -273,6 +276,13 @@ impl Rooms {
             keep
         });
     }
+}
+
+/// The tablet's messages after `after` to viewer `cid` or to everyone; never another viewer's.
+fn to_viewer<'a>(r: &'a Room, cid: &'a str, after: u64) -> impl Iterator<Item = &'a Msg> {
+    let mine = move |m: &Msg| m.target_client_id.is_empty() || m.target_client_id == cid;
+    let mine = move |m: &&Msg| m.seq > after && !m.client_id.starts_with(WEB) && mine(m);
+    r.msgs.iter().filter(mine)
 }
 
 fn is_offer(m: &Msg) -> bool {
@@ -466,8 +476,11 @@ impl FromRequestParts<St> for Web {
 /// on the server (the tablet sees this id).
 fn web_client_id(u: &WebUser) -> String {
     let h = sha256_hex(format!("screenshare-client\0{}", u.browser_id).as_bytes());
-    format!("web-{}", &h[..16])
+    format!("{WEB}{}", &h[..16])
 }
+
+/// The prefix of web viewer client ids; a tablet's device id never starts with it.
+const WEB: &str = "web-";
 
 fn no_session() -> Response {
     err_json(404, "no active session")
@@ -481,9 +494,9 @@ async fn ui_room(State(st): State<St>, Web(u): Web, Path(id): Path<String>) -> R
     info(&st, &u.uid, &id)
 }
 
-/// The viewer's "stop": every room of the user goes, whichever `{id}` it names.
-async fn ui_delete(State(st): State<St>, Web(u): Web, Path(_id): Path<String>) -> Response {
-    st.rooms.delete_all(&u.uid);
+/// The viewer's "stop": the named room only.
+async fn ui_delete(State(st): State<St>, Web(u): Web, Path(id): Path<String>) -> Response {
+    st.rooms.delete(&u.uid, &id);
     empty(204)
 }
 
@@ -494,10 +507,7 @@ static OFFERS: LazyLock<Limiter<String>> = LazyLock::new(|| Limiter::new(10, Ins
 /// Asks the tablet for a fresh offer and waits for it and its ICE candidates.
 async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
     if let Err(secs) = OFFERS.check(u.uid.clone(), Instant::now()) {
-        let mut r = err_json(429, "Too many attempts, try again later");
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-        return r;
+        return crate::ratelimit::too_many(secs);
     }
     let Some(room) = st.rooms.active(&u.uid) else {
         return no_session();
@@ -519,16 +529,16 @@ async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
     };
     tracing::info!("screenshare: broadcast request-offer in room {id}");
     notifications::screenshare_message(&st, &u.uid, &cid, None, &ask);
-    match st
+    let got = st
         .rooms
-        .wait_for_offer(&u.uid, &id, after, OFFER_WAIT)
-        .await
-    {
-        Some(messages) => {
+        .wait_for_offer(&u.uid, &id, &cid, after, st.cfg.offer_wait);
+    match got.await {
+        Ok(messages) => {
             Json(json!({"roomId": id, "messages": messages, "iceServers": st.cfg.ice_servers}))
                 .into_response()
         }
-        None => err_json(504, "timeout waiting for offer"),
+        Err(504) => err_json(504, "timeout waiting for offer"),
+        Err(_) => no_session(),
     }
 }
 
@@ -544,9 +554,14 @@ async fn ui_answer(
     if !d.payload.is_object() {
         return err_json(400, "payload must be an object");
     }
-    // an empty target would match the sockets of a token without a device id
-    if d.target_client_id.is_empty() {
-        return err_json(400, "targetClientId required");
+    let Some(room) = st.rooms.info(&u.uid, &id) else {
+        return no_room();
+    };
+    // only the room's tablet; an empty target would match the sockets of a token without a device id
+    let mut clients = room["clients"].as_array().into_iter().flatten();
+    let t = d.target_client_id.as_str();
+    if t.is_empty() || !clients.any(|c| c["clientId"] == t) {
+        return err_json(400, "targetClientId is not in the room");
     }
     let cid = web_client_id(&u);
     let (to, payload) = (d.target_client_id.clone(), d.payload.clone());

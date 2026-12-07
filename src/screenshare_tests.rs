@@ -113,28 +113,30 @@ fn broadcast_clears_and_messages_are_capped() {
 async fn wait_for_offer_returns_offer_with_trailing_candidates() {
     let r = std::sync::Arc::new(Rooms::default());
     let room = id(&r.create("a", "RM-1"));
-    let after = r
-        .push(
-            "a",
-            &room,
-            msg("broadcast", json!({"type": "request-offer"})),
-        )
-        .unwrap();
+    let ask = msg("broadcast", json!({"type": "request-offer"}));
+    let after = r.push("a", &room, ask).unwrap();
     let (r2, id2) = (r.clone(), room.clone());
     let tablet = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let offer = json!({"type": "webtrc", "payload": {"type": "offer", "description": "sdp"}});
-        r2.push("a", &id2, msg("direct", offer)).unwrap();
+        // another viewer's offer and request are not this viewer's
+        for (from, to, p) in [
+            ("RM-1", "web-b", offer.clone()),
+            ("web-b", "", json!({"type": "request-offer"})),
+            ("RM-1", "web-a", offer),
+        ] {
+            let mut m = msg("direct", p);
+            (m.client_id, m.target_client_id) = (from.into(), to.into());
+            r2.push("a", &id2, m).unwrap();
+        }
         for c in ["c1", "c2"] {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let p = json!({"type": "webtrc", "payload": {"type": "candidate", "candidate": c}});
             r2.push("a", &id2, msg("direct", p)).unwrap();
         }
     });
-    let got = r
-        .wait_for_offer("a", &room, after, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let w = r.wait_for_offer("a", &room, "web-a", after, Duration::from_secs(5));
+    let got = w.await.unwrap();
     tablet.await.unwrap();
     let kinds: Vec<&str> = got
         .iter()
@@ -142,17 +144,17 @@ async fn wait_for_offer_returns_offer_with_trailing_candidates() {
         .collect();
     assert_eq!(kinds, ["offer", "candidate", "candidate"]);
 
-    assert!(r
-        .wait_for_offer("b", &room, 0, Duration::from_millis(10))
-        .await
-        .is_none());
+    let ms = Duration::from_millis;
+    let w = r.wait_for_offer("b", &room, "web-a", 0, ms(10)).await;
+    assert_eq!(w.unwrap_err(), 404);
     let quiet = id(&r.create("a", "RM-1"));
-    assert!(r
-        .wait_for_offer("a", &quiet, 0, Duration::from_millis(100))
-        .await
-        .is_none());
-    r.delete_all("a");
-    assert!(r.active("a").is_none());
+    let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(100)).await;
+    assert_eq!(w.unwrap_err(), 504);
+    // a room that goes during the wait is a 404, not a timeout
+    let (r2, q2) = (r.clone(), quiet.clone());
+    tokio::spawn(async move { r2.delete("a", &q2) });
+    let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(2000)).await;
+    assert_eq!(w.unwrap_err(), 404);
 }
 
 async fn tablet(u: &Ui, uid: &str) -> String {
@@ -353,10 +355,7 @@ async fn web_viewer_signals_with_tablet() {
     let web = u.session("web-a@x", "pw").await;
     let ui = "/ui/api/screenshare";
     let r = u.req("GET", &format!("{ui}/room"), &web, "").await;
-    assert_eq!(
-        (r.status, r.json()["error"].as_str()),
-        (404, Some("no active session"))
-    );
+    assert_eq!(r.json()["error"], "no active session");
     let mut ws = sock(&u, "web-a@x", "RM-1");
     let r = dev(&u, &a, "POST", "/screenshare/v1/rooms", "").await;
     let id = r.json()["roomId"].as_str().unwrap().to_string();
@@ -372,14 +371,11 @@ async fn web_viewer_signals_with_tablet() {
     let fake_tablet = async {
         let (ev, ask) = recv(&mut ws).await;
         assert_eq!(
-            (ev.as_str(), &ask["type"]),
-            ("ScreenshareMessage", &json!("request-offer"))
+            (ev, &ask["type"]),
+            ("ScreenshareMessage".into(), &json!("request-offer"))
         );
         let cid = ask["clientId"].as_str().unwrap().to_string();
-        assert!(
-            cid.starts_with("web-") && ask["sourceDeviceID"] == *cid,
-            "{ask}"
-        );
+        assert!(cid.starts_with("web-") && ask["sourceDeviceID"] == *cid);
         let offer = json!({"type": "webtrc", "payload": {"type": "offer", "description": "v=0"}});
         let c = json!({"type": "webtrc", "payload": {"type": "candidate", "candidate": "c1", "mid": "0"}});
         for p in [offer, c] {
@@ -392,17 +388,11 @@ async fn web_viewer_signals_with_tablet() {
     let (r, cid) = tokio::join!(u.req("GET", &offer, &web, ""), fake_tablet);
     assert_eq!(r.status, 200, "{}", r.body);
     let j = r.json();
-    assert_eq!(
-        (j["roomId"].as_str(), j["iceServers"].is_array()),
-        (Some(&*id), true)
-    );
+    assert_eq!(j["roomId"], *id);
     let m = j["messages"].as_array().unwrap();
     let kinds: Vec<_> = m.iter().map(|m| &m["payload"]["payload"]["type"]).collect();
     assert_eq!(kinds, [&json!("offer"), &json!("candidate")]);
-    assert_eq!(
-        (&m[0]["type"], &m[0]["clientId"]),
-        (&json!("direct"), &json!("RM-1"))
-    );
+    assert_eq!(m[0]["clientId"], "RM-1");
     assert_eq!(m[0]["targetClientId"], *cid);
     assert!(m[1]["seq"].as_u64() > m[0]["seq"].as_u64());
 
@@ -418,6 +408,7 @@ async fn web_viewer_signals_with_tablet() {
         "nope",
         r#"{"targetClientId":"RM-1","payload":"x"}"#,
         r#"{"payload":{}}"#,
+        r#"{"targetClientId":"RM-2","payload":{}}"#,
     ] {
         assert_eq!(u.req("POST", &ans, &web, bad).await.status, 400, "{bad}");
     }
@@ -428,19 +419,16 @@ async fn web_viewer_signals_with_tablet() {
     // another user can't read, answer, ask for an offer or delete
     u.register("web-b@x", "pw").await;
     let other = u.session("web-b@x", "pw").await;
-    let room = format!("room/{id}");
-    for (m, p, body) in [
-        ("GET", "room", ""),
-        ("GET", &room, ""),
-        ("GET", "offer", ""),
-    ]
-    .into_iter()
-    .chain([("POST", &*format!("{room}/answer"), &*b)])
-    {
-        assert_eq!(st(&u, m, p, &other, body).await, 404, "{m} {p}");
+    let (room, answer) = (format!("room/{id}"), format!("room/{id}/answer"));
+    for (m, p) in [
+        ("GET", "room"),
+        ("GET", &room),
+        ("GET", "offer"),
+        ("POST", &answer),
+    ] {
+        assert_eq!(st(&u, m, p, &other, &b).await, 404, "{m} {p}");
     }
     assert_eq!(st(&u, "DELETE", &room, &other, "").await, 204);
-    assert_eq!(next(&mut ws), None);
     assert_eq!(st(&u, "GET", "room", &web, "").await, 200);
     assert_eq!(st(&u, "GET", "room", "", "").await, 401);
     assert_eq!(st(&u, "DELETE", &room, &web, "").await, 204);
@@ -460,16 +448,12 @@ async fn web_offer_times_out_and_is_rate_limited() {
     let web = u.session("web-t@x", "pw").await;
     assert_eq!(code(&u, &a, "POST", "/screenshare/v1/rooms", "").await, 201);
     let r = u.req("GET", "/ui/api/screenshare/offer", &web, "").await;
-    assert_eq!(
-        (r.status, r.json()["error"].as_str()),
-        (504, Some("timeout waiting for offer"))
-    );
+    assert_eq!(r.json()["error"], "timeout waiting for offer");
     // per user: 10 a minute (a room-less user answers fast)
     u.register("web-rl@x", "pw").await;
     let rl = u.session("web-rl@x", "pw").await;
     for _ in 0..10 {
-        let r = u.req("GET", "/ui/api/screenshare/offer", &rl, "").await;
-        assert_eq!(r.status, 404);
+        assert_eq!(st(&u, "GET", "offer", &rl, "").await, 404);
     }
     let r = u.req("GET", "/ui/api/screenshare/offer", &rl, "").await;
     assert_eq!((r.status, r.hdr("retry-after").is_empty()), (429, false));

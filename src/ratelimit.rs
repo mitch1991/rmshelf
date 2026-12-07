@@ -1,7 +1,6 @@
 //! Per-IP token bucket on the credential endpoints (login, register, device pairing) and the
 //! storage settings writes (their test connection reaches out to any endpoint), storage moves included.
-//! RATE_LIMIT_PER_MIN (default 5, 0 = off) is both the refill rate and the burst. `Limiter` also
-//! takes other keys than an IP (the screen share offer wait is limited per user).
+//! RATE_LIMIT_PER_MIN (default 5, 0 = off) is both the refill rate and the burst.
 use crate::util::err_json;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderValue};
@@ -114,14 +113,19 @@ fn client_ip(req: &Request) -> Option<IpAddr> {
     peer
 }
 
+/// 429 with `Retry-After`.
+pub fn too_many(secs: u64) -> Response {
+    let mut r = err_json(429, "Too many attempts, try again later");
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    r
+}
+
 pub async fn layer(req: Request, next: Next) -> Response {
     if let Some(l) = LIMITER.as_ref() {
         if limited(req.method().as_str(), req.uri().path()) {
             if let Some(Err(secs)) = client_ip(&req).map(|ip| l.check(ip, Instant::now())) {
-                let mut r = err_json(429, "Too many attempts, try again later");
-                r.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-                return r;
+                return too_many(secs);
             }
         }
     }

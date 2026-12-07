@@ -12,6 +12,8 @@ pub struct Config {
     pub ice_servers: Vec<serde_json::Value>,
     /// `SCREENSHARE=true`: issue the `screenshare` scope and serve `/screenshare/v1`.
     pub screenshare: bool,
+    /// How long the web viewer's offer request waits for the tablet (30 s; tests shorten it).
+    pub offer_wait: std::time::Duration,
 }
 
 fn var(k: &str) -> Option<String> {
@@ -70,6 +72,7 @@ impl Config {
             host,
             ice_servers: ice_servers(var("ICE_SERVERS").as_deref()),
             screenshare: flag("SCREENSHARE"),
+            offer_wait: std::time::Duration::from_secs(30),
         }
     }
 }
