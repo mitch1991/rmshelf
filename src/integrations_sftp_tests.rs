@@ -300,7 +300,7 @@ async fn sftp_tablet_browse_download_upload() {
     // a failed write leaves no half-written file and no spooled upload behind
     f.fail_writes.store(true, SeqCst);
     let r = dev("POST", up("root", "a"), "1", "x").await;
-    let want = json!({"error": "SFTP server is unreachable"});
+    let want = json!({"error": "SFTP server refused access"});
     assert_eq!((r.status, r.json()), (502, want));
     assert!(!home("Books/a (3).pdf").exists());
     let tmp = std::fs::read_dir(u.st.cfg.datadir.join("tmp")).unwrap();

@@ -500,14 +500,19 @@ impl Session {
     }
 
     /// Creates the first free candidate name in `dir` and writes `tmp` to it; `None` when every
-    /// name is taken. The created path goes to `made` at once, so the caller can remove it after
-    /// any failure, a timeout included.
+    /// name is taken. `made` names the path before the open is sent (`.1`: the open answered), so
+    /// the caller can clean up after any failure, a timeout included (see `unmake`).
     async fn place(
         &self,
         tmp: &std::path::Path,
         (dir, stem, ext): (&str, &str, &str),
-        made: &mut Option<String>,
+        made: &mut Option<(String, bool)>,
     ) -> Res<Option<String>> {
+        // the caller sends `safe_name` stems; checked here too, so no caller can leave the folder
+        let odd = |x: &str| x.is_empty() || x.starts_with('.') || x.contains(['/', '\0']);
+        if odd(stem) || odd(ext) {
+            return Err(DavError::NotFound);
+        }
         let (dir, m) = self.real(dir).await?;
         if !m.is_dir() {
             return Err(DavError::NotFound);
@@ -517,29 +522,82 @@ impl Session {
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         for name in candidates(stem, ext) {
             let p = format!("{}/{name}", dir.trim_end_matches('/'));
+            // SFTP v3 has no "exists" status: a name counts as taken only if something is there
+            let taken = || io(self.s.symlink_metadata(p.as_str()));
+            match taken().await {
+                Ok(_) => continue,
+                Err(DavError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            *made = Some((p.clone(), false));
             let mut f = match io(self.s.open_with_flags(p.as_str(), flags)).await {
                 Ok(f) => f,
-                // SFTP v3 has no "exists" status: a name counts as taken only if something is there
-                Err(e) => match io(self.s.symlink_metadata(p.as_str())).await {
-                    Ok(_) => continue,
-                    Err(DavError::NotFound) => return Err(e),
-                    Err(lstat) => return Err(lstat),
-                },
-            };
-            *made = Some(p);
-            let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
-            let mut buf = vec![0; 64 << 10];
-            loop {
-                let n = src.read(&mut buf).await.map_err(other)?;
-                if n == 0 {
-                    break;
+                // the server may have created it: the caller checks
+                Err(DavError::Timeout) => return Err(DavError::Timeout),
+                Err(e) => {
+                    *made = None;
+                    match taken().await {
+                        Ok(_) => continue,
+                        Err(l) => {
+                            tracing::debug!("{WHO}: lstat {p}: {l:?}");
+                            return Err(e);
+                        }
+                    }
                 }
-                io(async { f.write_all(&buf[..n]).await.map_err(other) }).await?;
+            };
+            *made = Some((p, true));
+            if let Err(e) = copy(tmp, &mut f).await {
+                // closed before the caller removes it: some servers cannot delete an open file
+                let r = io(async { f.shutdown().await.map_err(wrote) }).await;
+                r.unwrap_or_else(|c| tracing::debug!("{WHO}: close: {c:?}"));
+                return Err(e);
             }
-            io(async { f.shutdown().await.map_err(other) }).await?;
             return Ok(Some(name));
         }
         Ok(None)
+    }
+}
+
+/// `tmp` into `f`, which is closed at the end. russh_sftp sends writes without waiting for each
+/// answer, so a slow link is not held to one chunk per round trip.
+async fn copy(tmp: &std::path::Path, f: &mut File) -> Res<()> {
+    let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut buf).await.map_err(other)?;
+        if n == 0 {
+            break;
+        }
+        io(async { f.write_all(&buf[..n]).await.map_err(wrote) }).await?;
+    }
+    io(async { f.shutdown().await.map_err(wrote) }).await
+}
+
+/// A failed write: russh_sftp keeps only the message of the server's error status, so that counts
+/// as refused (permissions, quota, disk full); a lost connection or timeout stays what it is.
+fn wrote(e: std::io::Error) -> DavError {
+    match e.into_inner().map(|x| x.downcast::<SftpError>()) {
+        Some(Ok(e)) => (*e).into(),
+        _ => DavError::Forbidden,
+    }
+}
+
+/// Removes what a failed upload left at `p`: the file it created, or (`ours` false: the open got
+/// no answer) an empty file there, where nothing was just before the open.
+async fn unmake(s: &Session, p: &str, ours: bool) {
+    if !ours
+        && !matches!(io(s.s.symlink_metadata(p)).await, Ok(m) if m.is_regular() && m.is_empty())
+    {
+        return;
+    }
+    // a write handle dropped by a timeout is closed in the background: a second try for servers
+    // that cannot delete an open file
+    for wait in [0, 500] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        match io(s.s.remove_file(p)).await {
+            Ok(()) => return,
+            Err(e) => tracing::warn!("{WHO}: removing {p}: {e:?}"),
+        }
     }
 }
 
@@ -588,10 +646,8 @@ async fn store(c: &Cfg, tmp: &TmpFile, size: u64, names: (&str, &str, &str)) -> 
     let mut made = None;
     let r = tokio::time::timeout(limit(size), s.place(&tmp.0, names, &mut made)).await;
     let r = r.unwrap_or(Err(DavError::Timeout));
-    if let (Err(_), Some(p)) = (&r, &made) {
-        if let Err(e) = io(s.s.remove_file(p.as_str())).await {
-            tracing::warn!("{WHO}: removing {p}: {e:?}");
-        }
+    if let (Err(_), Some((p, ours))) = (&r, &made) {
+        unmake(&s, p, *ours).await;
     }
     r.map_err(up)?.ok_or_else(too_many_names)
 }
