@@ -284,7 +284,7 @@ function handleError(r) {
       return
     }
     if (r.headers.get("Content-Type").startsWith("application/json")) {
-      return r.json().then(d => {throw new Error(d.error)});
+      return r.json().then(d => {throw Object.assign(new Error(d.error), { hostKey: d.hostKey })});
     }
     if (r.status === 400) {
       return r.text().then(text => {throw new Error(text)})

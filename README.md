@@ -199,6 +199,15 @@ Settings > Integrations > FTP / FTPS lets a tablet browse, download and upload f
 - The address a server announces for the data connection (PASV) is ignored; data always goes to the host you configured, so a server cannot point rM Shelf at another machine.
 - FTP has no atomic "create only if missing". An upload goes to a hidden file, then is renamed to the first free name after a check; a file created by someone else in the instant between check and rename can be replaced.
 
+## SFTP folders
+
+Settings > Integrations > SFTP lets a tablet browse, download and upload files in one folder on an SSH server (no two-way sync). The tablet sees it as a `localfs` integration.
+
+1. Add an SFTP integration with host, port (22), user name, **Password** or **Private key** (an OpenSSH key, optionally with its passphrase) and an optional folder under the login folder.
+2. **Confirm the host key.** Press **Test connection**: rM Shelf connects, shows the server's fingerprint (`SHA256:...`) and sends nothing else. Compare it with the server's own, then tick **I've checked this fingerprint**; only then can you save. Get it from the server with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, or from anywhere with `ssh-keyscan -t ed25519 host | ssh-keygen -lf -`. The fingerprint is pinned; if the server's key later differs, connections are refused until you review both fingerprints and click **Accept new key**.
+3. Leaving a secret blank when editing keeps the saved one only for the same host, port and user name. Passwords, private keys and passphrases are encrypted at rest (see Integration secrets under Security), never sent to the browser and scrubbed from errors. Use a key made for rM Shelf, with access to that folder only.
+4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`. Paths are resolved on the server and must stay inside the folder, so a link cannot lead out of it.
+
 ## Nextcloud folder sync
 
 Settings > Integrations > Nextcloud pairs Nextcloud folders with rM Shelf folders and keeps them in step. The same integration also lets a tablet browse, download and upload files in those Nextcloud folders (it sees the integration as a `localfs` one, so no tablet change is needed).

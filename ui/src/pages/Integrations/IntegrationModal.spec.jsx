@@ -100,3 +100,23 @@ describe("IntegrationModal (FTP edit and checks)", () => {
     expect($("int-pass").placeholder).toContain("leave empty");
   });
 });
+
+describe("IntegrationModal (SFTP host key)", () => {
+  const FP = "SHA256:abc";
+  it("needs the fingerprint confirmed before saving, then pins it", async () => {
+    apiService.testintegration.mockResolvedValueOnce({ ok: false, hostKey: FP, checks: [{ name: "Host key", ok: false, message: "check it" }] });
+    await act(async () => type($("int-provider"), "sftp"));
+    await act(async () => { type($("int-name"), "S"); type($("int-sftp-host"), "h"); type($("int-user"), "a"); type($("int-pass"), "p"); });
+    const submit = () => act(async () => { document.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await submit();
+    expect(apiService.createintegration).not.toHaveBeenCalled();
+    await click(button("Test connection"));
+    expect(document.body.textContent).toContain(FP);
+    await click($("int-sftp-hk"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ provider: "sftp", port: 22, auth: "password", hostKey: FP }));
+    await submit();
+    await flush();
+    expect(apiService.createintegration).toHaveBeenCalledWith(expect.objectContaining({ provider: "sftp", password: "p", hostKey: FP }));
+  });
+});
