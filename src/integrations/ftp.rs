@@ -463,7 +463,7 @@ fn body(s: Session, t: TransferStream<AsyncRustlsStream>, size: u64) -> ByteStre
 }
 
 async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
-    dav_remote::timed(WHO, |e| upstream(WHO, e), f).await
+    dav_remote::timed(|e| upstream(WHO, e), f).await
 }
 
 /// The server side of an upload: the folder must exist (else 404), the spooled body goes to a

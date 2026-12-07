@@ -393,7 +393,7 @@ fn up(e: DavError) -> axum::response::Response {
 }
 
 async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
-    dav_remote::timed(WHO, up, f).await
+    dav_remote::timed(up, f).await
 }
 
 /// One signed-in connection; `root` is the configured folder as the server resolves it. Dropped on
