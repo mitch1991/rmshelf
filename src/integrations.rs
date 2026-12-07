@@ -34,6 +34,7 @@ mod localfs;
 mod ncsync_api;
 pub mod nextcloud;
 mod webdav;
+use ftp::Ftp;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
 use webdav::WebDav;
@@ -268,7 +269,7 @@ impl Kind {
             Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
-            Kind::Ftp => return Err(err_json(501, "provider not supported")),
+            Kind::Ftp => Box::new(Ftp::new(st, &i.cfg)?),
         })
     }
 
@@ -302,22 +303,8 @@ impl Kind {
     fn ui(self, i: &Integ, v: &mut Value) {
         match self {
             Kind::LocalFs => {}
-            Kind::Nextcloud => {
-                let c = serde_json::from_value(i.cfg.clone());
-                let c = c.unwrap_or_else(|e| {
-                    tracing::warn!("integration {}: unreadable nextcloud config: {e}", i.id);
-                    Default::default()
-                });
-                v["Nextcloud"] = nextcloud::ui(&c);
-            }
-            Kind::WebDav => {
-                let c = serde_json::from_value(i.cfg.clone());
-                let c = c.unwrap_or_else(|e| {
-                    tracing::warn!("integration {}: unreadable webdav config: {e}", i.id);
-                    Default::default()
-                });
-                v["WebDAV"] = webdav::ui(&c);
-            }
+            Kind::Nextcloud => v["Nextcloud"] = nextcloud::ui(&typed(i)),
+            Kind::WebDav => v["WebDAV"] = webdav::ui(&typed(i)),
             Kind::Ftp => v["FTP"] = ftp::ui(&typed(i)),
         }
     }
@@ -690,8 +677,6 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
-        // FTP has no tablet file access yet: an entry would fail on every browse
-        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Ftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,

@@ -396,7 +396,11 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   (write-only, no control characters), `path` (under the login folder). Response key `FTP`, with
   `secretSet`; blank `password` keeps the saved one only for the same host, port, user and TLS state.
   Save signs in and opens the folder; test checks `Sign in` (says whether TLS is on) and `Folder /<path>`
-  (open, write and delete a probe). No tablet file access yet: the tablet's list leaves FTP out.
+  (open, write and delete a probe). Tablet file access (no sync), one connection per request: listing
+  uses MLSD, or LIST on servers without it (30 s per browse); downloads have no `Content-Length`;
+  uploads go to a hidden `.rmshelf-upload-<uuid>` and are renamed to the first free name (checked with
+  MLST/SIZE first; a file created in the instant between check and rename can be replaced). A refused
+  write → `502 "FTP server refused access"`, and the hidden file is removed.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync

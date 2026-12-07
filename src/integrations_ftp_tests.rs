@@ -1,7 +1,10 @@
 //! FTP integrations through the real router, against the fake server in ftp_fake.rs (plain FTP,
 //! so every config here opts in to it).
 use crate::ftp_fake::{Fake, PASS, USER};
+use crate::integrations_nc_tests::tablet;
 use crate::test_util_ui::*;
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine;
 use serde_json::{json, Value};
 
 const NEW: &str = "/ui/api/integrations";
@@ -84,12 +87,15 @@ async fn ftp_crud_keeps_the_password_secret() {
     let r = req("PUT", path.clone(), cfg(1, "", "Books")).await;
     assert_eq!((r.status, r.json()), (400, bad("Enter the password.")));
 
-    // the tablet does not see FTP integrations until it has file access to them
-    let tok = crate::integrations_nc_tests::tablet(&u, "admin@x");
-    let auth = format!("Bearer {}", tok.await);
+    // the tablet sees it as every other integration: as localfs
+    let auth = format!("Bearer {}", tablet(&u, "admin@x").await);
     let h = [("authorization", auth.as_str())];
     let r = u.call("GET", "/integrations/v1/", &ip(), &h, "").await;
-    assert_eq!(r.json()["integrations"], json!([]));
+    let v = &r.json()["integrations"];
+    assert_eq!(
+        (&v[0]["id"], &v[0]["provider"]),
+        (&json!(id), &json!("localfs"))
+    );
 
     // FTPS is the default: a server without TLS fails before the password is sent
     let mut tls = cfg(f.port, PASS, "Books");
@@ -107,6 +113,90 @@ async fn ftp_crud_keeps_the_password_secret() {
     for s in [&r.body, &ev, &log] {
         assert!(!s.contains(PASS), "secret leaked: {s}");
     }
+}
+
+#[tokio::test]
+async fn ftp_tablet_browse_download_upload() {
+    let (f, u, admin) = setup().await;
+    f.put("Books/Deep", None);
+    f.put("Private", None);
+    for (p, b) in [
+        ("Books/.h.pdf", "x"),
+        ("Books/n.txt", "x"),
+        ("Books/Deep/c.epub", "PK"),
+        ("Private/s.pdf", "secret"),
+    ] {
+        f.put(p, Some(b.as_bytes()));
+    }
+    let body = cfg(f.port, PASS, "Books").to_string();
+    let r = u.req("POST", NEW, &admin, &body).await;
+    let iid = r.json()["ID"].as_str().unwrap().to_string();
+    let auth = format!("Bearer {}", tablet(&u, "admin@x").await);
+    let dev = |m: &'static str, p: String, h: &'static str, b: &'static str| {
+        let (u, auth) = (&u, auth.clone());
+        async move {
+            let hs = [("authorization", auth.as_str()), ("content-length", h)];
+            u.call(m, &p, &ip(), &hs, b).await
+        }
+    };
+    let get = |p: String| dev("GET", p, "0", "");
+    let id = |p: &str| URL_SAFE.encode(p);
+
+    // the configured folder is the root: pdf/epub only, no dot files, nothing outside it; the
+    // same with MLSD and, on a server without it, with LIST
+    for deny in [None, Some("MLSD")] {
+        f.fs.lock().unwrap().deny.extend(deny);
+        let v = get(format!("/integrations/v1/{iid}/folders/root?folderDepth=2")).await;
+        let v = v.json();
+        assert_eq!(v["name"], "FTP");
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{deny:?}: {v}");
+        assert_eq!(
+            (&files[0]["id"], &files[0]["size"]),
+            (&json!(id("/a.pdf")), &json!(6))
+        );
+        assert_eq!(v["subFolders"][0]["name"], "Deep");
+        assert_eq!(v["subFolders"][0]["files"][0]["name"], "c");
+    }
+    assert!(f.fs.lock().unwrap().log.iter().any(|l| l == "LIST"));
+    f.fs.lock().unwrap().deny.clear();
+    for p in ["/../Private", "/../Private/s.pdf", "/Gone"] {
+        let r = get(format!("/integrations/v1/{iid}/folders/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+        let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+    }
+    // the length is left unknown: the file may change between MLST and RETR
+    let r = get(format!("/integrations/v1/{iid}/files/{}", id("/a.pdf"))).await;
+    assert_eq!(
+        (r.status, r.body.as_str(), r.hdr("content-length")),
+        (200, "%PDF a", "")
+    );
+
+    // uploads never overwrite: a taken name is skipped
+    let up = |folder: &str| format!("/integrations/v1/{iid}/files/{folder}?name=a&fileType=pdf");
+    let r = dev("POST", up("root"), "3", "new").await;
+    assert_eq!(r.json(), json!({"id": id("/a (2).pdf")}));
+    let r = dev("POST", up(&id("/Deep")), "3", "two").await;
+    assert_eq!(r.json(), json!({"id": id("/Deep/a.pdf")}));
+    assert_eq!(f.get("Books/a.pdf"), Some(Some(b"%PDF a".to_vec())));
+    assert_eq!(f.get("Books/a (2).pdf"), Some(Some(b"new".to_vec())));
+    for bad in [id("/a.pdf"), id("/../Private"), id("/Gone")] {
+        assert_eq!(dev("POST", up(&bad), "1", "x").await.status, 404, "{bad}");
+    }
+    assert!(f.get("Private/a.pdf").is_none());
+
+    // a failed rename leaves no part file behind
+    f.fs.lock().unwrap().deny.insert("RNTO");
+    let r = dev("POST", up("root"), "1", "x").await;
+    let want = json!({"error": "FTP server refused access"});
+    assert_eq!((r.status, r.json()), (502, want));
+    let tmp = std::fs::read_dir(u.st.cfg.datadir.join("tmp")).unwrap();
+    assert_eq!(tmp.count(), 0, "spooled upload left behind");
+    let fs = f.fs.lock().unwrap();
+    assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload")));
+    assert!(!fs.nodes.contains_key("Books/a (3).pdf"));
+    assert!(fs.log.iter().any(|l| l == "QUIT"));
 }
 
 #[tokio::test]
