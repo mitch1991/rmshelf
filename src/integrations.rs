@@ -2,7 +2,8 @@
 //! endpoints (docs/PROTOCOL.md 10.1). Table `integrations` lives in db.rs SCHEMA. File access goes
 //! through `Provider`; the tablet JSON shapes are built here so every provider answers alike.
 //! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`);
-//! provider `nextcloud` (integrations/nextcloud.rs) reaches the mapped folders of a Nextcloud account.
+//! provider `nextcloud` (integrations/nextcloud.rs) reaches the mapped folders of a Nextcloud account;
+//! provider `webdav` (integrations/webdav.rs) one folder on any WebDAV server.
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
 use crate::{audit, St};
@@ -29,13 +30,16 @@ use std::path::{Component, Path, PathBuf};
 mod localfs;
 mod ncsync_api;
 pub mod nextcloud;
+mod webdav;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
+use webdav::WebDav;
 
 type R<T = Response> = Result<T, Response>;
 
 const LOCALFS: &str = "localfs";
 const NEXTCLOUD: &str = "nextcloud";
+const WEBDAV: &str = "webdav";
 const ROOT_ID: &str = "root";
 const MAX_DEPTH: u32 = 5;
 const BAD_PATH: &str = "Pick a folder inside the root. Do not use .. or start with /.";
@@ -235,6 +239,7 @@ fn provider(st: &St, uid: &str, int: &str) -> R<(Integ, Box<dyn Provider>)> {
 enum Kind {
     LocalFs,
     Nextcloud,
+    WebDav,
 }
 
 fn kind(name: &str) -> R<Kind> {
@@ -246,6 +251,7 @@ impl Kind {
         match name {
             LOCALFS => Some(Kind::LocalFs),
             NEXTCLOUD => Some(Kind::Nextcloud),
+            WEBDAV => Some(Kind::WebDav),
             _ => None,
         }
     }
@@ -255,6 +261,7 @@ impl Kind {
         Ok(match self {
             Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
+            Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
         })
     }
 
@@ -273,6 +280,10 @@ impl Kind {
                 let c = nextcloud::validate(v, saved_cfg(old).as_ref()).await?;
                 serde_json::to_value(c).map_err(e500)
             }
+            Kind::WebDav => {
+                let c = webdav::validate(v, saved_cfg(old).as_ref()).await?;
+                serde_json::to_value(c).map_err(e500)
+            }
         }
     }
 
@@ -288,6 +299,14 @@ impl Kind {
                 });
                 v["Nextcloud"] = nextcloud::ui(&c);
             }
+            Kind::WebDav => {
+                let c = serde_json::from_value(i.cfg.clone());
+                let c = c.unwrap_or_else(|e| {
+                    tracing::warn!("integration {}: unreadable webdav config: {e}", i.id);
+                    Default::default()
+                });
+                v["WebDAV"] = webdav::ui(&c);
+            }
         }
     }
 
@@ -299,6 +318,10 @@ impl Kind {
                 let u = i.cfg["url"].as_str()?;
                 Some(format!("{:?} nextcloud {u:?}", i.name))
             }
+            Kind::WebDav => {
+                let u = i.cfg["url"].as_str()?;
+                Some(format!("{:?} webdav {u:?} path {:?}", i.name, i.path))
+            }
         }
     }
 
@@ -307,11 +330,15 @@ impl Kind {
         match self {
             Kind::LocalFs => Err(err_json(
                 400,
-                "Connection test is only available for Nextcloud.",
+                "Connection test is not available for local folders.",
             )),
             Kind::Nextcloud => {
                 let c = nextcloud::parse(v, saved_cfg(old).as_ref())?;
                 Ok(nextcloud::test(&c).await)
+            }
+            Kind::WebDav => {
+                let c = webdav::parse(v, saved_cfg(old).as_ref())?;
+                Ok(webdav::test(&c).await)
             }
         }
     }
@@ -319,7 +346,7 @@ impl Kind {
     /// Ids of the sync state that survives an edit of `old` (this provider) to `cfg`.
     fn kept_state(self, old: &Integ, cfg: &Value) -> Vec<String> {
         match self {
-            Kind::LocalFs => vec![],
+            Kind::LocalFs | Kind::WebDav => vec![],
             Kind::Nextcloud => {
                 let o: Option<nextcloud::Cfg> = saved_cfg(Some(old));
                 match (o, serde_json::from_value(cfg.clone()).ok()) {
@@ -335,6 +362,7 @@ impl Kind {
         match self {
             Kind::LocalFs => "LocalFS root",
             Kind::Nextcloud => "Nextcloud",
+            Kind::WebDav => "WebDAV",
         }
     }
 }
