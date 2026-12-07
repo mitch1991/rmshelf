@@ -160,7 +160,9 @@ async fn ftp_tablet_browse_download_upload() {
     }
     assert!(f.fs.lock().unwrap().log.iter().any(|l| l == "LIST"));
     f.fs.lock().unwrap().deny.clear();
-    for p in ["/../Private", "/../Private/s.pdf", "/Gone"] {
+    // CR/LF in an id would inject FTP commands
+    let inject = "/a.pdf\r\nDELE a.pdf";
+    for p in ["/../Private", "/../Private/s.pdf", "/Gone", inject] {
         let r = get(format!("/integrations/v1/{iid}/folders/{}", id(p))).await;
         assert_eq!(r.status, 404, "{p}");
         let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;
@@ -193,10 +195,22 @@ async fn ftp_tablet_browse_download_upload() {
     assert_eq!((r.status, r.json()), (502, want));
     let tmp = std::fs::read_dir(u.st.cfg.datadir.join("tmp")).unwrap();
     assert_eq!(tmp.count(), 0, "spooled upload left behind");
-    let fs = f.fs.lock().unwrap();
-    assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload")));
-    assert!(!fs.nodes.contains_key("Books/a (3).pdf"));
-    assert!(fs.log.iter().any(|l| l == "QUIT"));
+    {
+        let fs = f.fs.lock().unwrap();
+        assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload")));
+        assert!(!fs.nodes.contains_key("Books/a (3).pdf"));
+        assert!(fs.log.iter().any(|l| l == "QUIT"));
+    }
+
+    // a server without MLST and SIZE: names and downloads come from the folder listing, so
+    // nothing is taken for free or missing
+    f.fs.lock().unwrap().deny.clear();
+    f.fs.lock().unwrap().unknown.extend(["MLST", "SIZE"]);
+    let r = dev("POST", up("root"), "3", "old").await;
+    assert_eq!(r.json(), json!({"id": id("/a (3).pdf")}));
+    assert_eq!(f.get("Books/a.pdf"), Some(Some(b"%PDF a".to_vec())));
+    let r = get(format!("/integrations/v1/{iid}/files/{}", id("/a (3).pdf"))).await;
+    assert_eq!((r.status, r.body.as_str()), (200, "old"));
 }
 
 #[tokio::test]

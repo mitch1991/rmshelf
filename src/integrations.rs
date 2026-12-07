@@ -124,7 +124,8 @@ fn enc(rel: &str) -> String {
 }
 
 /// Tablet id → clean `a/b` path relative to the integration folder (`root` = `""`). `..`, a second
-/// root, `\` and NUL are refused here, so no provider ever sees a path that could leave its folder.
+/// root, `\` and control characters (CR/LF would inject FTP commands) are refused here, so no
+/// provider ever sees a path that could leave its folder.
 fn dec(id: &str) -> Option<String> {
     if id == ROOT_ID {
         return Some(String::new());
@@ -132,7 +133,7 @@ fn dec(id: &str) -> Option<String> {
     let s = String::from_utf8(URL_SAFE.decode(id).ok()?).ok()?;
     let s = s.strip_prefix('/').unwrap_or(&s);
     let bad = |c: Component| !matches!(c, Component::Normal(_) | Component::CurDir);
-    if s.contains(['\\', '\0']) || Path::new(s).components().any(bad) {
+    if s.contains('\\') || s.contains(char::is_control) || Path::new(s).components().any(bad) {
         return None;
     }
     Some(clean(s))

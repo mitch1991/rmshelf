@@ -22,6 +22,8 @@ pub struct Fs {
     pub nodes: BTreeMap<String, Option<Vec<u8>>>,
     /// Commands answered with 550, e.g. `MLSD` for a server without it, `RNTO` to fail an upload.
     pub deny: HashSet<&'static str>,
+    /// Commands answered with 502, as by a server that does not implement them (e.g. `MLST`).
+    pub unknown: HashSet<&'static str>,
     /// Every command received, the password replaced by `***`.
     pub log: Vec<String>,
     /// How long a transfer waits for the client's data connection; short, so failure cases
@@ -115,6 +117,7 @@ async fn session(s: TcpStream, fs: Arc<Mutex<Fs>>) {
 }
 
 const NO: &str = "550 No such file or folder.\r\n";
+const NOT_IMPL: &str = "502 Not implemented.\r\n";
 
 impl Session {
     /// Runs one command; returns its final reply. Transfers send their 150 themselves.
@@ -140,6 +143,7 @@ impl Session {
             "QUIT" => return "221 Bye.\r\n".into(),
             _ if !self.authed => return "530 Not logged in.\r\n".into(),
             c if fs.lock().unwrap().deny.contains(c) => return "550 Denied.\r\n".into(),
+            c if fs.lock().unwrap().unknown.contains(c) => return NOT_IMPL.into(),
             _ => {}
         }
         // LIST may carry flags (`-a`) instead of a path
@@ -228,7 +232,7 @@ impl Session {
             }
             ("CWD" | "MLSD" | "LIST" | "MLST" | "SIZE" | "RETR" | "STOR", _) => NO.into(),
             ("RNFR" | "RNTO" | "DELE", _) => NO.into(),
-            _ => "502 Not implemented.\r\n".into(),
+            _ => NOT_IMPL.into(),
         }
     }
 
