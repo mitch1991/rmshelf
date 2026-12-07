@@ -71,6 +71,7 @@ pub(super) fn app(b: Box<dyn BlobBackend>) -> St {
         blobs: blobs::Blobs::new(b, Default::default()),
         hub: Default::default(),
         rooms: Default::default(),
+        offers: Default::default(),
         started: std::time::Instant::now(),
     })
 }
