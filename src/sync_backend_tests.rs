@@ -60,6 +60,7 @@ pub(super) fn app(b: Box<dyn BlobBackend>) -> St {
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
         ice_servers: crate::config::ice_servers(None),
+        offer_wait: std::time::Duration::from_secs(30),
         screenshare: false,
     };
     let db = crate::db::Db::open(":memory:");

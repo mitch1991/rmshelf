@@ -109,6 +109,54 @@ fn broadcast_clears_and_messages_are_capped() {
     assert_eq!(r.push("a", &id, msg("direct", json!({}))), Err(429));
 }
 
+#[tokio::test]
+async fn wait_for_offer_returns_offer_with_trailing_candidates() {
+    let r = std::sync::Arc::new(Rooms::default());
+    let room = id(&r.create("a", "RM-1"));
+    let ask = msg("broadcast", json!({"type": "request-offer"}));
+    let after = r.push("a", &room, ask).unwrap();
+    let (r2, id2) = (r.clone(), room.clone());
+    let tablet = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let offer = json!({"type": "webtrc", "payload": {"type": "offer", "description": "sdp"}});
+        // another viewer's offer and request are not this viewer's
+        for (from, to, p) in [
+            ("RM-1", "web-b", offer.clone()),
+            ("web-b", "", json!({"type": "request-offer"})),
+            ("RM-1", "web-a", offer),
+        ] {
+            let mut m = msg("direct", p);
+            (m.client_id, m.target_client_id) = (from.into(), to.into());
+            r2.push("a", &id2, m).unwrap();
+        }
+        for c in ["c1", "c2"] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let p = json!({"type": "webtrc", "payload": {"type": "candidate", "candidate": c}});
+            r2.push("a", &id2, msg("direct", p)).unwrap();
+        }
+    });
+    let w = r.wait_for_offer("a", &room, "web-a", after, Duration::from_secs(5));
+    let got = w.await.unwrap();
+    tablet.await.unwrap();
+    let kinds: Vec<&str> = got
+        .iter()
+        .map(|m| m.payload["payload"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["offer", "candidate", "candidate"]);
+
+    let ms = Duration::from_millis;
+    let w = r.wait_for_offer("b", &room, "web-a", 0, ms(10)).await;
+    assert_eq!(w.unwrap_err(), 404);
+    let quiet = id(&r.create("a", "RM-1"));
+    let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(100)).await;
+    assert_eq!(w.unwrap_err(), 504);
+    // a room that goes during the wait is a 404, not a timeout
+    let (r2, q2) = (r.clone(), quiet.clone());
+    tokio::spawn(async move { r2.delete("a", &q2) });
+    let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(2000)).await;
+    assert_eq!(w.unwrap_err(), 404);
+}
+
 async fn tablet(u: &Ui, uid: &str) -> String {
     u.register(uid, "pw").await;
     let code = crate::codes::new_code(&u.st.db, uid).unwrap();
@@ -289,6 +337,128 @@ async fn signaling_is_relayed_to_devices() {
     assert_eq!(std::iter::from_fn(|| next(&mut other)).count(), 41);
 }
 
+/// Waits for the next frame on a fake socket.
+async fn recv(rx: &mut Receiver<String>) -> (String, Value) {
+    for _ in 0..200 {
+        if let Some(f) = next(rx) {
+            return f;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no frame");
+}
+
+#[tokio::test]
+async fn web_viewer_signals_with_tablet() {
+    let u = ui();
+    let a = tablet(&u, "web-a@x").await;
+    let web = u.session("web-a@x", "pw").await;
+    let ui = "/ui/api/screenshare";
+    let r = u.req("GET", &format!("{ui}/room"), &web, "").await;
+    assert_eq!(r.json()["error"], "no active session");
+    let mut ws = sock(&u, "web-a@x", "RM-1");
+    let r = dev(&u, &a, "POST", "/screenshare/v1/rooms", "").await;
+    let id = r.json()["roomId"].as_str().unwrap().to_string();
+    let j = u.req("GET", &format!("{ui}/room"), &web, "").await.json();
+    assert_eq!(j["roomId"], *id);
+    assert_eq!(j["clients"][0]["clientId"], "RM-1");
+    assert_eq!(j["iceServers"][0]["url"], "stun:stun.l.google.com:19302");
+    let r = u.req("GET", &format!("{ui}/room/{id}"), &web, "").await;
+    assert_eq!((r.status, r.json()["roomId"].as_str()), (200, Some(&*id)));
+
+    // the tablet answers the viewer's request-offer with an offer and its candidates
+    let dc = format!("/screenshare/v1/rooms/{id}/messages/direct");
+    let fake_tablet = async {
+        let (ev, ask) = recv(&mut ws).await;
+        assert_eq!(
+            (ev, &ask["type"]),
+            ("ScreenshareMessage".into(), &json!("request-offer"))
+        );
+        let cid = ask["clientId"].as_str().unwrap().to_string();
+        assert!(cid.starts_with("web-") && ask["sourceDeviceID"] == *cid);
+        let offer = json!({"type": "webtrc", "payload": {"type": "offer", "description": "v=0"}});
+        let c = json!({"type": "webtrc", "payload": {"type": "candidate", "candidate": "c1", "mid": "0"}});
+        for p in [offer, c] {
+            let b = json!({"targetClientId": cid, "payload": p}).to_string();
+            assert_eq!(code(&u, &a, "POST", &dc, &b).await, 200);
+        }
+        cid
+    };
+    let offer = format!("{ui}/offer");
+    let (r, cid) = tokio::join!(u.req("GET", &offer, &web, ""), fake_tablet);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["roomId"], *id);
+    let m = j["messages"].as_array().unwrap();
+    let kinds: Vec<_> = m.iter().map(|m| &m["payload"]["payload"]["type"]).collect();
+    assert_eq!(kinds, [&json!("offer"), &json!("candidate")]);
+    assert_eq!(m[0]["clientId"], "RM-1");
+    assert_eq!(m[0]["targetClientId"], *cid);
+    assert!(m[1]["seq"].as_u64() > m[0]["seq"].as_u64());
+
+    // the answer reaches the tablet's socket only
+    let ans = format!("{ui}/room/{id}/answer");
+    let p = json!({"type": "webtrc", "payload": {"type": "answer", "description": "a=1"}});
+    let b = json!({"targetClientId": "RM-1", "payload": p}).to_string();
+    assert_eq!(u.req("POST", &ans, &web, &b).await.status, 202);
+    let mut want = p.clone();
+    want["sourceDeviceID"] = json!(cid);
+    assert_eq!(recv(&mut ws).await, ("ScreenshareMessage".into(), want));
+    for bad in [
+        "nope",
+        r#"{"targetClientId":"RM-1","payload":"x"}"#,
+        r#"{"payload":{}}"#,
+        r#"{"targetClientId":"RM-2","payload":{}}"#,
+    ] {
+        assert_eq!(u.req("POST", &ans, &web, bad).await.status, 400, "{bad}");
+    }
+    let big = json!({"targetClientId": "RM-1", "payload": {"x": "x".repeat(70_000)}}).to_string();
+    assert_eq!(u.req("POST", &ans, &web, &big).await.status, 413);
+    assert_eq!(next(&mut ws), None);
+
+    // another user can't read, answer, ask for an offer or delete
+    u.register("web-b@x", "pw").await;
+    let other = u.session("web-b@x", "pw").await;
+    let (room, answer) = (format!("room/{id}"), format!("room/{id}/answer"));
+    for (m, p) in [
+        ("GET", "room"),
+        ("GET", &room),
+        ("GET", "offer"),
+        ("POST", &answer),
+    ] {
+        assert_eq!(st(&u, m, p, &other, &b).await, 404, "{m} {p}");
+    }
+    assert_eq!(st(&u, "DELETE", &room, &other, "").await, 204);
+    assert_eq!(st(&u, "GET", "room", &web, "").await, 200);
+    assert_eq!(st(&u, "GET", "room", "", "").await, 401);
+    assert_eq!(st(&u, "DELETE", &room, &web, "").await, 204);
+    assert_eq!(st(&u, "GET", "room", &web, "").await, 404);
+}
+
+/// The status of a web viewer request to /ui/api/screenshare/`p`.
+async fn st(u: &Ui, m: &str, p: &str, cookie: &str, body: &str) -> u16 {
+    let path = format!("/ui/api/screenshare/{p}");
+    u.req(m, &path, cookie, body).await.status
+}
+
+#[tokio::test]
+async fn web_offer_times_out_and_is_rate_limited() {
+    let u = ui();
+    let a = tablet(&u, "web-t@x").await;
+    let web = u.session("web-t@x", "pw").await;
+    assert_eq!(code(&u, &a, "POST", "/screenshare/v1/rooms", "").await, 201);
+    let r = u.req("GET", "/ui/api/screenshare/offer", &web, "").await;
+    assert_eq!(r.json()["error"], "timeout waiting for offer");
+    // per user: 10 a minute (a room-less user answers fast)
+    u.register("web-rl@x", "pw").await;
+    let rl = u.session("web-rl@x", "pw").await;
+    for _ in 0..10 {
+        assert_eq!(st(&u, "GET", "offer", &rl, "").await, 404);
+    }
+    let r = u.req("GET", "/ui/api/screenshare/offer", &rl, "").await;
+    assert_eq!((r.status, r.hdr("retry-after").is_empty()), (429, false));
+}
+
 #[tokio::test]
 async fn screenshare_flag_gates_scope_and_routes() {
     for on in [true, false] {
@@ -311,6 +481,12 @@ async fn screenshare_flag_gates_scope_and_routes() {
                 u.req("POST", "/screenshare/v1/rooms", "", "").await.status,
                 404
             );
+            let web = u.session("a@x", "pw").await;
+            for p in ["room", "offer", &format!("room/{id}")] {
+                assert_eq!(st(&u, "GET", p, &web, "").await, 404, "{p}");
+            }
+            let r = u.req("GET", "/ui/api/screenshare/room", &web, "").await;
+            assert_eq!(r.json()["error"], "not found"); // not "no active session"
         }
     }
 }
