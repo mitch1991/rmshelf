@@ -112,6 +112,13 @@ pub(super) fn server_url(raw: &str, insecure_ok: bool, who: &str) -> R<String> {
     Ok(u.as_str().trim_end_matches('/').into())
 }
 
+/// A host name or IP address, without a port.
+pub(super) fn host_ok(h: &str) -> bool {
+    let v6 = h.parse::<std::net::Ipv6Addr>().is_ok();
+    let ok = |ch: char| ch.is_ascii_alphanumeric() || ".-_".contains(ch) || (v6 && ch == ':');
+    !h.is_empty() && h.chars().all(ok)
+}
+
 pub(super) fn remote_path(p: &str, who: &str) -> Result<String, Response> {
     let p = p.trim().trim_end_matches('/');
     let segs_ok = p.split('/').all(|s| !matches!(s, "" | "." | ".."));

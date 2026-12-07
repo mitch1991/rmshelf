@@ -374,7 +374,7 @@ impl Kind {
                 Ok(ftp::test(&c).await)
             }
             Kind::Sftp => {
-                let c = sftp::parse(v, saved_cfg(old).as_ref())?;
+                let c = sftp::parse(v, saved_cfg(old).as_ref()).await?;
                 Ok(sftp::test(&c).await)
             }
         }
@@ -409,8 +409,9 @@ impl Kind {
     fn required_secrets(self, cfg: &Value) -> &'static [&'static str] {
         match self {
             Kind::LocalFs | Kind::Nextcloud | Kind::WebDav | Kind::Ftp => self.secrets(),
-            Kind::Sftp if cfg["auth"] == "key" => &["privateKey"],
-            Kind::Sftp => &["password"],
+            Kind::Sftp if cfg["auth"] != "key" => &["password"],
+            Kind::Sftp if cfg["keyEncrypted"] == true => &["privateKey", "passphrase"],
+            Kind::Sftp => &["privateKey"],
         }
     }
 
@@ -533,7 +534,7 @@ fn secret_lost(provider: &str, cfg: &Value) -> bool {
     f.iter().any(|f| cfg[*f].as_str().is_none_or(str::is_empty))
 }
 
-pub const LOST: &str = "The saved password cannot be decrypted (DATADIR/.secrets_key changed); enter it again in the integration's settings.";
+pub const LOST: &str = "A saved password or key cannot be decrypted (DATADIR/.secrets_key changed); enter it again in the integration's settings.";
 
 /// Seals the secrets of rows a version before sealing saved as plain text. Run once at startup;
 /// a row already marked, or whose config is not JSON (read as empty anyway), is left alone.
