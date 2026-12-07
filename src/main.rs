@@ -59,6 +59,7 @@ pub struct App {
     pub blobs: blobs::Blobs,
     pub hub: notifications::Hub,
     pub rooms: screenshare::Rooms,
+    pub offers: screenshare::OfferGate,
     pub started: std::time::Instant,
 }
 pub type St = Arc<App>;
@@ -132,6 +133,7 @@ async fn serve(args: Vec<String>) {
         blobs: blobs::Blobs::new(blobs, storage),
         hub: Default::default(),
         rooms,
+        offers: Default::default(),
         started: std::time::Instant::now(),
     });
     if let Some(job) = resume {

@@ -1,6 +1,6 @@
 //! Screen share rooms (PROTOCOL 10.2): the store and the device routes.
 use crate::config::ice_servers;
-use crate::screenshare::{Msg, Rooms};
+use crate::screenshare::{Msg, Rooms, STOPPED};
 use crate::test_util_ui::{ip, ui, ui_cfg, Res, Ui, SECRET};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -62,7 +62,7 @@ fn rooms_are_per_owner_capped_and_expire() {
     // keepalive re-creates a room the server forgot (restart), only from an id minted for the caller
     let gone = id(&r.create("b", "RM-2"));
     std::thread::sleep(Duration::from_millis(5));
-    r.expire(Duration::ZERO);
+    r.expire(Duration::ZERO, STOPPED);
     assert!(r.keepalive("a", "RM-1", &gone).is_none());
     assert!(r.keepalive("b", "RM-2", &crate::util::uuid()).is_none());
     assert_eq!(r.keepalive("b", "RM-2", &gone), Some(true));
@@ -76,7 +76,7 @@ fn rooms_are_per_owner_capped_and_expire() {
     assert!(r.keepalive("b", "RM-2", &a).is_none()); // evicted, still a's
 
     std::thread::sleep(Duration::from_millis(5));
-    r.expire(Duration::ZERO);
+    r.expire(Duration::ZERO, STOPPED);
     assert!(r.active("a").is_none() && r.active("b").is_none());
 }
 
@@ -150,11 +150,16 @@ async fn wait_for_offer_returns_offer_with_trailing_candidates() {
     let quiet = id(&r.create("a", "RM-1"));
     let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(100)).await;
     assert_eq!(w.unwrap_err(), 504);
-    // a room that goes during the wait is a 404, not a timeout
+    // a room that goes during the wait is a 404 at once, not a timeout
     let (r2, q2) = (r.clone(), quiet.clone());
-    tokio::spawn(async move { r2.delete("a", &q2) });
+    tokio::spawn(async move {
+        tokio::time::sleep(ms(50)).await;
+        r2.stop("a", &q2)
+    });
+    let t = std::time::Instant::now();
     let w = r.wait_for_offer("a", &quiet, "web-a", 0, ms(2000)).await;
     assert_eq!(w.unwrap_err(), 404);
+    assert!(t.elapsed() < ms(1000), "{:?}", t.elapsed());
 }
 
 async fn tablet(u: &Ui, uid: &str) -> String {
@@ -321,7 +326,7 @@ async fn signaling_is_relayed_to_devices() {
 
     // a restored room is announced again
     std::thread::sleep(Duration::from_millis(5));
-    u.st.rooms.expire(Duration::ZERO);
+    u.st.rooms.expire(Duration::ZERO, STOPPED);
     let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
     assert_eq!(next(&mut other).unwrap().0, "ScreenshareRoomCreated");
@@ -437,7 +442,14 @@ async fn web_viewer_signals_with_tablet() {
     let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 404);
     assert_eq!(st(&u, "GET", "room", &web, "").await, 404);
-    u.st.rooms.expire(Duration::from_secs(60));
+    u.st.rooms.expire(Duration::from_secs(60), STOPPED);
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 404);
+    // once the stop is pruned, keepalive restores the room again
+    u.st.rooms.expire(Duration::from_secs(60), Duration::ZERO);
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
+    // a stop on a room the server has forgotten (restart, expiry) sticks too
+    u.st.rooms.expire(Duration::ZERO, STOPPED);
+    assert_eq!(st(&u, "DELETE", &room, &web, "").await, 204);
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 404);
 }
 
@@ -455,7 +467,7 @@ async fn web_offer_times_out_and_is_rate_limited() {
     assert_eq!(code(&u, &a, "POST", "/screenshare/v1/rooms", "").await, 201);
     let r = u.req("GET", "/ui/api/screenshare/offer", &web, "").await;
     assert_eq!(r.json()["error"], "timeout waiting for offer");
-    // one open wait per browser; the finished one above no longer counts
+    // one open wait per browser: a newer request (a reload) ends the older one with 409
     let o = "/ui/api/screenshare/offer";
     let (r1, r2) = tokio::join!(u.req("GET", o, &web, ""), u.req("GET", o, &web, ""));
     let mut got = [r1.status, r2.status];

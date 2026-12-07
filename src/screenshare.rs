@@ -15,7 +15,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ const MAX_MSGS: usize = 256;
 /// Bounds a room's memory: 4 rooms × 1 MiB per user.
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
 /// A room the viewer stopped stays refused to keepalive this long; the tablet gives up long before.
-const STOPPED: Duration = Duration::from_secs(10 * 60);
+pub const STOPPED: Duration = Duration::from_secs(10 * 60);
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
 /// After the offer, the reply goes once no message came for this long (the ICE candidates)…
@@ -81,11 +81,6 @@ pub struct Rooms {
     /// Room ids the viewer stopped, with when: keepalive must not bring them back.
     stopped: Mutex<HashMap<String, Instant>>,
     key: Vec<u8>,
-    /// Each offer request makes the tablet start a negotiation and holds a request open up to
-    /// `offer_wait`, so a user gets a few per minute…
-    offers: Limiter<String>,
-    /// …and a browser one at a time (the viewer client ids waiting).
-    waiting: Mutex<HashSet<String>>,
 }
 
 impl Default for Rooms {
@@ -94,12 +89,10 @@ impl Default for Rooms {
     }
 }
 
-/// The viewer's open offer wait; dropping it lets the browser ask again.
-pub struct OfferWait<'a>(&'a Rooms, String);
-
-impl Drop for OfferWait<'_> {
-    fn drop(&mut self) {
-        relock(&self.0.waiting).remove(&self.1);
+/// A room leaves the store: its offer waiters see it gone now, not at their deadline.
+fn gone(r: Option<Room>) {
+    if let Some(r) = r {
+        r.wake.notify_waiters();
     }
 }
 
@@ -113,8 +106,6 @@ impl Rooms {
             rooms: Default::default(),
             stopped: Default::default(),
             key: key.to_vec(),
-            offers: Limiter::new(10, Instant::now()),
-            waiting: Default::default(),
         }
     }
 
@@ -159,7 +150,7 @@ impl Rooms {
             .collect();
         mine.sort();
         for (_, old) in mine.iter().rev().skip(PER_USER - 1) {
-            m.remove(old);
+            gone(m.remove(old));
         }
         let r = Room {
             owner: uid.into(),
@@ -220,32 +211,22 @@ impl Rooms {
     pub fn delete(&self, uid: &str, id: &str) {
         let mut m = self.lock();
         if m.get(id).is_some_and(|r| r.owner == uid) {
-            m.remove(id);
+            gone(m.remove(id));
             tracing::info!("screenshare: room {id} deleted");
         }
     }
 
     /// The viewer's "stop": unlike the tablet's own delete, the tablet keeps sending keepalives,
-    /// which must not re-create the room.
+    /// which must not re-create the room. Also an id the server has forgotten (restart, expiry)
+    /// whose next keepalive would restore it. The record is in memory: a restart forgets it.
     pub fn stop(&self, uid: &str, id: &str) {
         let mut m = self.lock();
-        if m.get(id).is_some_and(|r| r.owner == uid) {
-            m.remove(id);
+        let mine = m.get(id).map(|r| r.owner == uid);
+        if mine == Some(true) || (mine.is_none() && self.is_owned(uid, id)) {
+            gone(m.remove(id));
             relock(&self.stopped).insert(id.into(), Instant::now());
             tracing::info!("screenshare: room {id} stopped by the viewer");
         }
-    }
-
-    /// Err(Some(seconds)) over the user's rate, Err(None) while browser `cid` already waits.
-    pub fn offer_wait(&self, uid: &str, cid: &str) -> Result<OfferWait<'_>, Option<u64>> {
-        if !relock(&self.waiting).insert(cid.into()) {
-            return Err(None);
-        }
-        let w = OfferWait(self, cid.into());
-        self.offers
-            .check(uid.into(), Instant::now())
-            .map_err(Some)?;
-        Ok(w)
     }
 
     /// The message's `seq`, or Err as the HTTP status: 404 no such room, 429 room full. A broadcast
@@ -327,16 +308,79 @@ impl Rooms {
         self.with(uid, id, |r| to_viewer(r, cid, after).cloned().collect())
     }
 
-    pub fn expire(&self, idle: Duration) {
+    /// Drops rooms idle longer than `idle` and viewer stops older than `stopped`.
+    pub fn expire(&self, idle: Duration, stopped: Duration) {
         let mut m = self.lock();
-        m.retain(|id, r| {
-            let keep = r.last.elapsed() <= idle;
-            if !keep {
-                tracing::info!("screenshare: room {id} expired");
-            }
-            keep
-        });
-        relock(&self.stopped).retain(|_, at| at.elapsed() <= STOPPED);
+        let old: Vec<String> = m
+            .iter()
+            .filter(|(_, r)| r.last.elapsed() > idle)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old {
+            gone(m.remove(&id));
+            tracing::info!("screenshare: room {id} expired");
+        }
+        relock(&self.stopped).retain(|_, at| at.elapsed() < stopped);
+    }
+}
+
+/// Who may ask the tablet for an offer: each request starts a negotiation and holds a request
+/// open up to `offer_wait`, so a user gets a few per minute, and a browser one wait at a time.
+pub struct OfferGate {
+    per_user: Limiter<String>,
+    /// The open wait per viewer client id: its number and how to cancel it.
+    waiting: Mutex<HashMap<String, (u64, Arc<Notify>)>>,
+}
+
+impl Default for OfferGate {
+    fn default() -> OfferGate {
+        OfferGate {
+            per_user: Limiter::new(10, Instant::now()),
+            waiting: Default::default(),
+        }
+    }
+}
+
+/// A viewer's open offer wait; `replaced` resolves once a newer request of the same browser takes
+/// over (a reload, or an aborted fetch the server has not noticed yet), dropping frees the slot.
+pub struct OfferWait<'a> {
+    gate: &'a OfferGate,
+    cid: String,
+    n: u64,
+    cancel: Arc<Notify>,
+}
+
+impl OfferWait<'_> {
+    pub async fn replaced(&self) {
+        self.cancel.notified().await
+    }
+}
+
+impl Drop for OfferWait<'_> {
+    fn drop(&mut self) {
+        let mut w = relock(&self.gate.waiting);
+        if w.get(&self.cid).is_some_and(|(n, _)| *n == self.n) {
+            w.remove(&self.cid);
+        }
+    }
+}
+
+impl OfferGate {
+    /// Err(seconds until the next one) over the user's rate. Cancels browser `cid`'s older wait.
+    pub fn open(&self, uid: &str, cid: &str) -> Result<OfferWait<'_>, u64> {
+        self.per_user.check(uid.into(), Instant::now())?;
+        let (n, cancel) = (seq(), Arc::new(Notify::new()));
+        let old = relock(&self.waiting).insert(cid.into(), (n, cancel.clone()));
+        if let Some((_, older)) = old {
+            // a stored permit: the older wait ends even if it is not polling right now
+            older.notify_one();
+        }
+        Ok(OfferWait {
+            gate: self,
+            cid: cid.into(),
+            n,
+            cancel,
+        })
     }
 }
 
@@ -365,7 +409,7 @@ pub fn spawn_expiry(st: St) {
         let mut t = tokio::time::interval(Duration::from_secs(15));
         loop {
             t.tick().await;
-            st.rooms.expire(IDLE);
+            st.rooms.expire(IDLE, STOPPED);
         }
     });
 }
@@ -566,10 +610,9 @@ async fn ui_delete(State(st): State<St>, Web(u): Web, Path(id): Path<String>) ->
 /// Asks the tablet for a fresh offer and waits for it and its ICE candidates.
 async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
     let cid = web_client_id(&u);
-    let _wait = match st.rooms.offer_wait(&u.uid, &cid) {
+    let wait = match st.offers.open(&u.uid, &cid) {
         Ok(w) => w,
-        Err(Some(secs)) => return crate::ratelimit::too_many(secs),
-        Err(None) => return err_json(409, "an offer request is already open"),
+        Err(secs) => return crate::ratelimit::too_many(secs),
     };
     let Some(room) = st.rooms.active(&u.uid) else {
         return no_session();
@@ -593,7 +636,11 @@ async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
     let got = st
         .rooms
         .wait_for_offer(&u.uid, &id, &cid, after, st.cfg.offer_wait);
-    match got.await {
+    let got = tokio::select! {
+        got = got => got,
+        _ = wait.replaced() => return err_json(409, "replaced by a newer offer request"),
+    };
+    match got {
         Ok(messages) => {
             Json(json!({"roomId": id, "messages": messages, "iceServers": st.cfg.ice_servers}))
                 .into_response()

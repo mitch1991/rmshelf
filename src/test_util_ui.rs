@@ -101,6 +101,7 @@ pub fn ui_cfg(edit: impl FnOnce(&mut config::Config)) -> Ui {
         blobs: blobs::Blobs::new(blobs, Default::default()),
         hub: Default::default(),
         rooms: screenshare::Rooms::new(SECRET),
+        offers: Default::default(),
         started: std::time::Instant::now(),
     });
     Ui {
