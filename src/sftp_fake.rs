@@ -5,7 +5,7 @@
 //! Test-only module.
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{decode_secret_key, PrivateKey};
-use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};
+use russh::server::{self, Auth, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{Attrs, File, FileAttributes, Name, StatusCode};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -18,15 +18,21 @@ pub const HOME: &str = "/home/alice";
 
 /// A fresh OpenSSH key of type `t`, protected by `pass` (with `rounds` bcrypt rounds) unless empty.
 pub fn keygen(t: &str, pass: &str, rounds: &str) -> String {
-    let d = std::env::temp_dir().join(format!("rmshelf-key-{}", crate::util::uuid()));
-    std::fs::create_dir_all(&d).unwrap();
-    let f = format!("{}/k", d.display());
+    /// Removes the folder on every path, a failed assert included.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let d = Dir(std::env::temp_dir().join(format!("rmshelf-key-{}", crate::util::uuid())));
+    std::fs::create_dir_all(&d.0).unwrap();
+    let f = format!("{}/k", d.0.display());
     let a = ["-q", "-t", t, "-a", rounds, "-N", pass, "-C", "", "-f", &f];
     let st = std::process::Command::new("ssh-keygen").args(a).status();
-    assert!(st.unwrap().success());
-    let k = std::fs::read_to_string(&f).unwrap();
-    std::fs::remove_dir_all(&d).unwrap();
-    k
+    let st = st.expect("ssh-keygen (openssh-client) is required for the SFTP tests");
+    assert!(st.success(), "ssh-keygen -t {t} failed");
+    std::fs::read_to_string(&f).unwrap()
 }
 
 /// A fresh key without a passphrase, opened.
@@ -43,8 +49,10 @@ pub struct Fake {
     pub port: u16,
     /// Read on each new connection, so swapping it changes the key the next client sees.
     pub host: Arc<Mutex<PrivateKey>>,
-    /// Sign-in attempts of any method.
+    /// Sign-in requests of any method, key offers and `none` probes included: each names the user.
     pub auths: Arc<AtomicUsize>,
+    /// The algorithm of the last verified public-key signature, e.g. `rsa-sha2-512`.
+    pub sig: Arc<Mutex<String>>,
 }
 
 impl Fake {
@@ -55,8 +63,9 @@ impl Fake {
             port: l.local_addr().unwrap().port(),
             host: host.clone(),
             auths: Arc::default(),
+            sig: Arc::default(),
         };
-        let auths = f.auths.clone();
+        let (auths, sig) = (f.auths.clone(), f.sig.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = l.accept().await {
                 let cfg = server::Config {
@@ -68,6 +77,7 @@ impl Fake {
                 let h = Ssh {
                     client: client.clone(),
                     auths: auths.clone(),
+                    sig: sig.clone(),
                     ch: None,
                 };
                 tokio::spawn(async move {
@@ -93,11 +103,36 @@ impl Fake {
 struct Ssh {
     client: PublicKey,
     auths: Arc<AtomicUsize>,
+    sig: Arc<Mutex<String>>,
     ch: Option<Channel<Msg>>,
 }
 
 impl server::Handler for Ssh {
     type Error = russh::Error;
+
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        self.auths.fetch_add(1, SeqCst);
+        Ok(Auth::reject())
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        _: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.auths.fetch_add(1, SeqCst);
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        _: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        self.auths.fetch_add(1, SeqCst);
+        Ok(Auth::reject())
+    }
 
     async fn auth_password(&mut self, user: &str, pw: &str) -> Result<Auth, Self::Error> {
         self.auths.fetch_add(1, SeqCst);
@@ -113,6 +148,7 @@ impl server::Handler for Ssh {
         k: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         self.auths.fetch_add(1, SeqCst);
+        *self.sig.lock().unwrap() = k.algorithm.to_string();
         let ok = user == USER && k.public_key.key_data() == self.client.key_data();
         Ok(if ok { Auth::Accept } else { Auth::reject() })
     }

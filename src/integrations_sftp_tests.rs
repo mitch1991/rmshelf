@@ -17,6 +17,13 @@ fn key_cfg(port: u16, key: &str, pp: &str) -> Value {
            "user": USER, "auth": "key", "privateKey": key, "passphrase": pp})
 }
 
+/// The stored config, as it sits in the DB.
+fn row(u: &Ui) -> String {
+    let db = u.st.db.c();
+    db.query_row("SELECT config FROM integrations", [], |r| r.get(0))
+        .unwrap()
+}
+
 /// A UI with a signed-in admin.
 async fn admin() -> (Ui, String) {
     let u = ui();
@@ -95,6 +102,7 @@ async fn sftp_save_test_and_host_key_pinning() {
         (&json!(true), &json!(true))
     );
     assert!(c.get("password").is_none() && !r.body.contains(PASS));
+    assert!(!row(&u).contains(PASS), "{}", row(&u));
     let path = format!("{NEW}/{}", r.json()["ID"].as_str().unwrap());
 
     // a blank password keeps the saved one, but never for another account
@@ -103,7 +111,15 @@ async fn sftp_save_test_and_host_key_pinning() {
     let mut other = cfg(f.port, "", "");
     other["user"] = json!("mallory");
     let r = req("PUT", path.clone(), other).await;
-    assert_eq!(r.json(), json!({"error": "Enter the password."}));
+    let want = json!({"error": "Enter the password."});
+    assert_eq!((r.status, r.json()), (400, want));
+
+    // another server (here: port) never inherits the pin: its key must be confirmed anew
+    let f2 = Fake::start(key("ed25519").public_key().clone()).await;
+    let r = req("PUT", path.clone(), cfg(f2.port, PASS, "")).await;
+    let want = format!("SFTP sign-in failed: The server's host key is {}. Check it against the server (ssh-keygen -lf on its host key) and enter it to continue; nothing was sent yet.", f2.fp());
+    let want = json!({"error": want, "hostKey": f2.fp()});
+    assert_eq!((r.status, r.json(), f2.auths()), (400, want, 0));
 
     // the server's key changes: refused before any sign-in attempt, with the new key shown
     let old = f.fp();
@@ -153,16 +169,10 @@ async fn sftp_save_test_and_host_key_pinning() {
         )
         .await;
     assert_eq!(r.json(), json!({"integrations": []}));
-
-    let row: String =
-        u.st.db
-            .c()
-            .query_row("SELECT config FROM integrations", [], |r| r.get(0))
-            .unwrap();
-    assert!(!row.contains("PRIVATE KEY") && !row.contains(PASS), "{row}");
+    assert!(!row(&u).contains("PRIVATE KEY"), "{}", row(&u));
 }
 
-/// RSA, so the SHA-512 signature path is used.
+/// RSA: the provider signs with SHA-512 (the fake names no preference), never SHA-1.
 #[tokio::test]
 async fn sftp_passphrase_stays_with_its_key() {
     let locked = keygen("rsa", "pp1", "16");
@@ -178,6 +188,12 @@ async fn sftp_passphrase_stays_with_its_key() {
     let r = req("POST", NEW.into(), b).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["SFTP"]["passphraseSet"], json!(true));
+    assert_eq!(*f.sig.lock().unwrap(), "rsa-sha2-512");
+    let stored = row(&u);
+    assert!(
+        !stored.contains("PRIVATE KEY") && !stored.contains("pp1"),
+        "{stored}"
+    );
     let path = format!("{NEW}/{}", r.json()["ID"].as_str().unwrap());
     // blank key and passphrase: both kept, and the server still lets the key in
     let r = req("PUT", path.clone(), key_cfg(f.port, "", "")).await;
