@@ -378,7 +378,7 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   `keepVersions` 0-1000, `paused`): new integrations default to `both`/15/10/0; omitted keys on `PUT`
   keep their value; invalid → `400`.
 - `POST /integrations/test` (form as is) and `POST /integrations/:id/test` (a blank password is the
-  saved one only when `url` and `user` equal the stored ones, as for `PUT`; else `400 "Enter an app password."`) — admin only (`403`), `localfs` → `400 "Connection test is only available for Nextcloud."`, a provider this build does not know (also a saved row's) `501`, unknown id `404`. 10 s budget, `200`
+  saved one only when `url` and `user` equal the stored ones, as for `PUT`; else `400 "Enter an app password."`) — admin only (`403`), `localfs` → `400 "Connection test is not available for local folders."`, a provider this build does not know (also a saved row's) `501`, unknown id `404`. 10 s budget, `200`
   `{"ok", "checks":[{"name","ok","message"}]}` with checks `Sign in`, `Trash bin`, one per mapping,
   and `Clean up`. Messages never contain the app password.
 - Audit label: name and URL, never the password.

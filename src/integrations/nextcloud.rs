@@ -57,7 +57,7 @@ fn bad(m: impl std::fmt::Display) -> Response {
 /// Plain http only to this machine or a private network (not link-local: that is where cloud
 /// metadata services live), by the literal host in the URL, never a resolved address, unless the admin opts in: the
 /// app password would cross the internet in clear text.
-pub(super) fn local_host(u: &Url) -> bool {
+fn local_host(u: &Url) -> bool {
     let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
     let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private();
     match h.parse::<IpAddr>() {
@@ -67,6 +67,30 @@ pub(super) fn local_host(u: &Url) -> bool {
             .map_or(a.is_loopback() || a.is_unique_local(), v4),
         Err(_) => h == "localhost",
     }
+}
+
+/// The server URL as typed → stored form (no trailing `/`); `who` names the server in errors.
+pub(super) fn server_url(raw: &str, insecure_ok: bool, who: &str) -> R<String> {
+    let u = Url::parse(raw.trim()).map_err(|_| {
+        bad(format!(
+            "Enter the {who} URL, e.g. https://cloud.example.com."
+        ))
+    })?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(bad(format!(
+            "The {who} URL must be http(s)://host[/path], without a user name."
+        )));
+    }
+    if u.scheme() == "http" && !insecure_ok && !local_host(&u) {
+        return Err(bad("Use https:// or allow clear-text http explicitly."));
+    }
+    Ok(u.as_str().trim_end_matches('/').into())
 }
 
 pub(super) fn remote_path(p: &str, who: &str) -> Result<String, Response> {
@@ -105,23 +129,7 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let sync = Settings::merge(&mut v, old.map(|o| &o.sync)).map_err(bad)?;
     let mut c: Cfg = serde_json::from_value(v).map_err(bad)?;
     c.sync = sync;
-    let u = Url::parse(c.url.trim())
-        .map_err(|_| bad("Enter the Nextcloud URL, e.g. https://cloud.example.com."))?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-    {
-        return Err(bad(
-            "The Nextcloud URL must be http(s)://host[/path], without a user name.",
-        ));
-    }
-    if u.scheme() == "http" && !c.allow_insecure_http && !local_host(&u) {
-        return Err(bad("Use https:// or allow clear-text http explicitly."));
-    }
-    c.url = u.as_str().trim_end_matches('/').into();
+    c.url = server_url(&c.url, c.allow_insecure_http, "Nextcloud")?;
     c.user = c.user.trim().into();
     if c.user.is_empty() || c.user.chars().any(char::is_control) {
         return Err(bad("Enter the Nextcloud user name."));
@@ -306,7 +314,7 @@ fn up(e: DavError) -> Response {
 }
 
 /// `up` for the server named `who`.
-fn upstream(who: &str, e: DavError) -> Response {
+pub(super) fn upstream(who: &str, e: DavError) -> Response {
     let (code, msg) = match e {
         DavError::NotFound => return nf(),
         DavError::Auth | DavError::Forbidden => (502, format!("{who} refused access")),

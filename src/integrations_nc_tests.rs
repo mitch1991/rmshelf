@@ -174,7 +174,7 @@ async fn nextcloud_crud_keeps_the_app_password_secret() {
 }
 
 /// Pairs a tablet for `uid` and returns its user token (as in integrations_tests.rs).
-async fn tablet(u: &Ui, uid: &str) -> String {
+pub async fn tablet(u: &Ui, uid: &str) -> String {
     let code = crate::codes::new_code(&u.st.db, uid).unwrap();
     let b = json!({"code": code, "deviceDesc": "remarkable", "deviceID": "RM-1"}).to_string();
     let d = u.req("POST", "/token/json/2/device/new", "", &b).await;
@@ -384,7 +384,7 @@ async fn nextcloud_test_connection() {
     // Nextcloud only, admin only; another user's (or an unknown) id is a 404
     let local = json!({"name": "D", "provider": "localfs", "path": "x"});
     let r = test(NEW, &admin, local).await;
-    let only = json!({"error": "Connection test is only available for Nextcloud."});
+    let only = json!({"error": "Connection test is not available for local folders."});
     assert_eq!((r.status, r.json()), (400, only));
     let r = test(NEW, &bob, cfg(&f.url, PASS, one.clone())).await;
     assert_eq!(r.status, 403);
