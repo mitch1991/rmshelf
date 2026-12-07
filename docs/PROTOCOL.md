@@ -122,7 +122,7 @@ shape: a device token has `auth0-userid`, a user token has `auth0-profile.UserID
 | `version` | always `10`. Reject a token with any other value (token invalidation switch). |
 | `jti` | base64 std of bytes `"rM-"` + 3 random bytes + `"/E"` (8 bytes, 12 chars). |
 | `exp` | `iat + 3 h`. |
-| `scopes` | space-separated, in this order: `intgr docedit` (rmshelf leaves out the legacy server's `screenshare`, see 10.2), then `hwcmail:-1 hwc` (only when HWR is set), then `mail:-1` (only when SMTP is set), then `sync:tortoise` (user `Sync15=true`, the default for new users) or `sync:default`, then the user's additional scopes. |
+| `scopes` | space-separated, in this order: `intgr docedit`, or `intgr screenshare docedit` with `SCREENSHARE=true` (see 10.2), then `hwcmail:-1 hwc` (only when HWR is set), then `mail:-1` (only when SMTP is set), then `sync:tortoise` (user `Sync15=true`, the default for new users) or `sync:default`, then the user's additional scopes. |
 
 User id handling on each request: strip the prefix `auth0|`, then take the last path
 element (`filepath.Base` + `Clean`). Use the result as the storage key.
@@ -202,7 +202,7 @@ Values have no scheme (except blob-storage) and no trailing slash.
 | Rule | Value |
 |---|---|
 | Frames | Server sends text frames, one JSON object each. Server reads and ignores client frames. |
-| Fan-out | To all sockets of the same user, except sockets whose device id equals the source device id. |
+| Fan-out | To all sockets of the same user, except sockets whose device id equals the source device id. A direct screen share message (5.3) goes to the target device's sockets only. |
 | Write deadline | 10 s per message. On write error, close the socket. |
 | Queue | Per socket buffer 64. When full, drop the message. |
 
@@ -228,6 +228,18 @@ after `POST /api/v1/sync-complete`, after `POST /doc/v{1,2}/files`, and after we
 ```json
 {"message":{"attributes":{"auth0UserID":"u","event":"DocAdded","id":"<docid>","parent":"","sourceDeviceDesc":"some-client","sourceDeviceID":"<dev>","type":"DocumentType","version":"1","vissibleName":"Name"},"messageId":"<uuid>","message_id":"<uuid>","messageid":"<uuid>","publishTime":"<RFC3339Nano>","publish_time":"<RFC3339Nano>"},"subscription":"dummy-subscription"}
 ```
+
+
+### 5.3 `ScreenshareMessage` / `ScreenshareRoomCreated` (screen share, 10.2)
+
+```json
+{"message":{"attributes":{"auth0UserID":"u","event":"ScreenshareMessage","sourceDeviceDesc":"","sourceDeviceID":"RM110-123-45678"},"data":"<base64 JSON>","messageId":"<uuid>","message_id":"<uuid>","messageid":"<uuid>","publishTime":"<RFC3339Nano>","publish_time":"<RFC3339Nano>"}}
+```
+
+| Event | `data` (standard base64 of JSON) |
+|---|---|
+| `ScreenshareRoomCreated` | `{"roomId":<uuid>}`, to the user's other devices after a room is created or restored by keepalive |
+| `ScreenshareMessage` | the signaling payload (an object) plus `"sourceDeviceID"`. After a broadcast: to the user's other devices, with a `{"payload":…}` envelope unwrapped. After a direct message: to `targetClientId`'s sockets only |
 
 ---
 
@@ -635,7 +647,9 @@ by the same tablet routes, ids and shapes; the tablet cannot tell it from `local
 ### 10.2 Screen share signaling (`/screenshare/v1/rooms*`, user token, OS 3.27+)
 
 The server only keeps the WebRTC signaling; frames go peer to peer. MQTT signaling (older firmware) is
-not served. Scope `screenshare` is not issued yet, so the tablet still hides the feature.
+not served. Off by default: the scope `screenshare` is issued, and these routes answered, only with
+`SCREENSHARE=true`; otherwise every route below is `404` and the tablet hides the feature. Messages are
+also relayed to the user's devices over the notifications websocket (5.3).
 
 | Method, path | Response |
 |---|---|
@@ -651,10 +665,12 @@ not served. Scope `screenshare` is not issued yet, so the tablet still hides the
   `{"type":"broadcast"|"direct","seq","clientId","targetClientId"?,"payload"}`; `seq` only grows, so a
   reader's cursor survives a broadcast. A payload may be wrapped as `{"type":"webtrc","payload":{…}}`.
 - A room belongs to the user who created it; another user's room id answers `404` everywhere.
+- A closed room's id stays bound to its owner for 1 h, so keepalive cannot restore it for anyone else.
 - Limits: 4 rooms per user (a fifth drops the oldest), 256 messages and 1 MiB per room (`429`), 64 KiB
   per body (`413`). A room with no keepalive or message for 60 s is dropped (checked every 15 s).
-- `iceServers` is `[{"url":"stun:stun.l.google.com:19302"}]`: one `{"url":…}` entry per URL, as the
-  tablet rejects `urls` arrays.
+- `iceServers` comes from `ICE_SERVERS` (default `[{"url":"stun:stun.l.google.com:19302"}]`): one
+  `{"url":…}` entry per URL (other fields such as `username`/`credential` kept), as the tablet rejects
+  `urls` arrays. Entries without a URL are dropped.
 
 ---
 

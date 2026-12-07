@@ -2,9 +2,10 @@
 //! frames go peer to peer over WebRTC, the server only keeps the offer, answer and ICE messages.
 use crate::auth::DevUser;
 use crate::util::{empty, err_json, now_rfc3339};
-use crate::St;
+use crate::{notifications, St};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -22,6 +23,8 @@ const PER_USER: usize = 4;
 const MAX_MSGS: usize = 256;
 /// Bounds a room's memory: 4 rooms × 1 MiB per user.
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
+/// How long a closed room's id stays bound to its owner, so no one else can restore it.
+const TOMB: Duration = Duration::from_secs(3600);
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -62,13 +65,22 @@ impl Room {
     }
 }
 
-/// Every lookup takes the caller's uid: a room is only visible to the user who owns it.
+/// Every lookup takes the caller's uid: a room is only visible to the user who owns it. The second
+/// map remembers closed room ids (owner, when) for `TOMB`.
 #[derive(Default)]
-pub struct Rooms(Mutex<HashMap<String, Room>>);
+pub struct Rooms(
+    Mutex<HashMap<String, Room>>,
+    Mutex<HashMap<String, (String, Instant)>>,
+);
 
 impl Rooms {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Room>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn bury(&self, id: &str, owner: String) {
+        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(id.into(), (owner, Instant::now()));
     }
 
     /// Past `PER_USER` rooms the user's oldest goes: a tablet that crashed never deletes its room.
@@ -81,6 +93,7 @@ impl Rooms {
         mine.sort();
         for (_, old) in mine.iter().rev().skip(PER_USER - 1) {
             m.remove(old);
+            self.bury(old, uid.into());
         }
         let r = Room {
             owner: uid.into(),
@@ -103,19 +116,26 @@ impl Rooms {
     }
 
     /// Rooms live in memory but the tablet keeps its room id across a server restart, so an unknown
-    /// UUID is re-created for the caller. False when the room belongs to someone else.
-    pub fn keepalive(&self, uid: &str, dev: &str, id: &str) -> bool {
+    /// UUID is re-created for the caller: `Some(true)`. None when the room, or a recently closed one
+    /// with that id, belongs to someone else.
+    pub fn keepalive(&self, uid: &str, dev: &str, id: &str) -> Option<bool> {
         let mut m = self.lock();
         match m.get_mut(id) {
             Some(r) if r.owner == uid => r.last = Instant::now(),
-            Some(_) => return false,
+            Some(_) => return None,
             None if uuid::Uuid::parse_str(id).is_ok() => {
+                let g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+                if g.get(id).is_some_and(|(o, _)| o != uid) {
+                    return None;
+                }
+                drop(g);
                 tracing::info!("screenshare: room {id} restored on keepalive");
                 self.insert(&mut m, id, uid, dev);
+                return Some(true);
             }
-            None => return false,
+            None => return None,
         }
-        true
+        Some(false)
     }
 
     pub fn info(&self, uid: &str, id: &str) -> Option<Value> {
@@ -138,6 +158,7 @@ impl Rooms {
         let mut m = self.lock();
         if m.get(id).is_some_and(|r| r.owner == uid) {
             m.remove(id);
+            self.bury(id, uid.into());
             tracing::info!("screenshare: room {id} deleted");
         }
     }
@@ -174,10 +195,13 @@ impl Rooms {
         self.lock().retain(|id, r| {
             let keep = r.last.elapsed() <= idle;
             if !keep {
+                self.bury(id, r.owner.clone());
                 tracing::info!("screenshare: room {id} expired");
             }
             keep
         });
+        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (_, at)| at.elapsed() <= TOMB);
     }
 }
 
@@ -210,33 +234,42 @@ pub fn routes() -> Router<St> {
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
-/// Google STUN in the single-`url` form the tablet accepts: enough when tablet and viewer share a network.
-fn ice_servers() -> Value {
-    json!([{"url": "stun:stun.l.google.com:19302"}])
-}
-
 fn no_room() -> Response {
     err_json(404, "room not found")
 }
 
-async fn create(State(st): State<St>, u: DevUser) -> Response {
+/// `DevUser` while `SCREENSHARE=true`; otherwise every route answers 404 as if it did not exist.
+struct Dev(DevUser);
+
+impl FromRequestParts<St> for Dev {
+    type Rejection = Response;
+    async fn from_request_parts(p: &mut Parts, st: &St) -> Result<Self, Response> {
+        if !st.cfg.screenshare {
+            return Err(err_json(404, "not found"));
+        }
+        DevUser::from_request_parts(p, st).await.map(Dev)
+    }
+}
+
+async fn create(State(st): State<St>, Dev(u): Dev) -> Response {
     let r = st.rooms.create(&u.uid, &u.device_id);
-    let b =
-        json!({"roomId": r["roomId"], "createdAt": r["createdAt"], "iceServers": ice_servers()});
+    let id = r["roomId"].as_str().unwrap_or_default();
+    notifications::screenshare_room_created(&st, &u.uid, &u.device_id, id);
+    let b = json!({"roomId": r["roomId"], "createdAt": r["createdAt"], "iceServers": st.cfg.ice_servers});
     (StatusCode::CREATED, Json(b)).into_response()
 }
 
-async fn join_active(State(st): State<St>, u: DevUser) -> Response {
+async fn join_active(State(st): State<St>, Dev(u): Dev) -> Response {
     match st.rooms.active(&u.uid) {
         Some(r) => Json(
-            json!({"roomId": r["roomId"], "clients": r["clients"], "iceServers": ice_servers()}),
+            json!({"roomId": r["roomId"], "clients": r["clients"], "iceServers": st.cfg.ice_servers}),
         )
         .into_response(),
         None => err_json(404, "no active room"),
     }
 }
 
-async fn room(State(st): State<St>, u: DevUser, Path(id): Path<String>) -> Response {
+async fn room(State(st): State<St>, Dev(u): Dev, Path(id): Path<String>) -> Response {
     match st.rooms.info(&u.uid, &id) {
         Some(r) => Json(r).into_response(),
         None => no_room(),
@@ -244,16 +277,20 @@ async fn room(State(st): State<St>, u: DevUser, Path(id): Path<String>) -> Respo
 }
 
 /// 204 also for a room that is already gone: the tablet only wants it closed.
-async fn delete(State(st): State<St>, u: DevUser, Path(id): Path<String>) -> Response {
+async fn delete(State(st): State<St>, Dev(u): Dev, Path(id): Path<String>) -> Response {
     st.rooms.delete(&u.uid, &id);
     empty(204)
 }
 
-async fn keepalive(State(st): State<St>, u: DevUser, Path(id): Path<String>) -> Response {
-    if st.rooms.keepalive(&u.uid, &u.device_id, &id) {
-        empty(200)
-    } else {
-        no_room()
+async fn keepalive(State(st): State<St>, Dev(u): Dev, Path(id): Path<String>) -> Response {
+    match st.rooms.keepalive(&u.uid, &u.device_id, &id) {
+        Some(restored) => {
+            if restored {
+                notifications::screenshare_room_created(&st, &u.uid, &u.device_id, &id);
+            }
+            empty(200)
+        }
+        None => no_room(),
     }
 }
 
@@ -268,7 +305,7 @@ struct Direct {
 /// `broadcast` stores the whole body as the payload, `direct` is `{payload, targetClientId}`.
 async fn message(
     State(st): State<St>,
-    u: DevUser,
+    Dev(u): Dev,
     Path((id, to)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
@@ -283,6 +320,12 @@ async fn message(
     let Ok((kind_, payload, target_client_id)) = parsed else {
         return err_json(400, "invalid body");
     };
+    // devices get the signaling itself: a broadcast's `{payload: …}` envelope is unwrapped
+    let relay = match payload.get("payload") {
+        Some(p) if kind_ == "broadcast" => p.clone(),
+        _ => payload.clone(),
+    };
+    let to = (kind_ == "direct").then(|| target_client_id.clone());
     // the payload carries IPs and ICE credentials, and its type is client text: log known types only
     let k = ["offer", "answer", "candidate", "request-offer"]
         .into_iter()
@@ -291,13 +334,14 @@ async fn message(
     let msg = Msg {
         kind: kind_,
         seq: 0,
-        client_id: u.device_id,
+        client_id: u.device_id.clone(),
         target_client_id,
         payload,
     };
     match st.rooms.push(&u.uid, &id, msg) {
         Ok(()) => {
             tracing::info!("screenshare: {kind_} {k} in room {id}");
+            notifications::screenshare_message(&st, &u.uid, &u.device_id, to.as_deref(), &relay);
             empty(200)
         }
         Err(429) => err_json(429, "too many messages"),

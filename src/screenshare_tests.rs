@@ -1,8 +1,11 @@
 //! Screen share rooms (PROTOCOL 10.2): the store and the device routes.
+use crate::config::ice_servers;
 use crate::screenshare::{Msg, Rooms};
-use crate::test_util_ui::{ip, ui, Res, Ui};
+use crate::test_util_ui::{ip, ui, ui_cfg, Res, Ui, SECRET};
+use base64::Engine;
 use serde_json::{json, Value};
 use std::time::Duration;
+use tokio::sync::mpsc::{channel, Receiver};
 
 fn msg(kind: &'static str, payload: Value) -> Msg {
     Msg {
@@ -19,10 +22,35 @@ fn id(room: &Value) -> String {
 }
 
 #[test]
+fn ice_servers_split_into_single_url_entries() {
+    assert_eq!(
+        ice_servers(None),
+        vec![json!({"url": "stun:stun.l.google.com:19302"})]
+    );
+    assert_eq!(ice_servers(Some("not json")), ice_servers(None));
+    let raw = r#"[{"urls":["turn:a:3478","turn:b:3478"],"username":"u","credential":"c"},
+                  {"url":"stun:s"},{"urls":"stun:t"},{"username":"no-url"},"junk"]"#;
+    assert_eq!(
+        ice_servers(Some(raw)),
+        vec![
+            json!({"url": "turn:a:3478", "username": "u", "credential": "c"}),
+            json!({"url": "turn:b:3478", "username": "u", "credential": "c"}),
+            json!({"url": "stun:s"}),
+            json!({"url": "stun:t"}),
+        ]
+    );
+}
+
+#[test]
 fn rooms_are_per_owner_capped_and_expire() {
     let r = Rooms::default();
     let a = id(&r.create("a", "RM-1"));
+    assert!(r.info("b", &a).is_none());
+    assert!(r.keepalive("b", "RM-2", &a).is_none());
+    r.delete("b", &a);
+    assert!(r.info("a", &a).is_some());
     assert_eq!(r.push("b", &a, msg("direct", json!({}))), Err(404));
+
     // a fifth room evicts the oldest
     let ids: Vec<String> = (0..4).map(|_| id(&r.create("a", "RM-1"))).collect();
     assert!(r.info("a", &a).is_none());
@@ -31,9 +59,14 @@ fn rooms_are_per_owner_capped_and_expire() {
 
     // keepalive re-creates a UUID room after a restart, never a made-up id
     let gone = crate::util::uuid();
-    assert!(r.keepalive("b", "RM-2", &gone));
+    assert_eq!(r.keepalive("b", "RM-2", &gone), Some(true));
     assert!(r.info("b", &gone).unwrap()["clients"][0]["isOwner"] == true);
-    assert!(!r.keepalive("b", "RM-2", "not-a-uuid"));
+    assert!(r.keepalive("b", "RM-2", "not-a-uuid").is_none());
+    // a closed room's id stays its owner's: nobody else can restore it
+    r.delete("b", &gone);
+    assert!(r.keepalive("a", "RM-1", &gone).is_none());
+    assert_eq!(r.keepalive("b", "RM-2", &gone), Some(true));
+    assert!(r.keepalive("b", "RM-2", &a).is_none()); // evicted, still a's
 
     std::thread::sleep(Duration::from_millis(5));
     r.expire(Duration::ZERO);
@@ -147,7 +180,125 @@ async fn device_routes() {
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
     assert_eq!(code(&u, &a, "DELETE", &room, "").await, 204);
     assert_eq!(code(&u, &a, "GET", &room, "").await, 404);
-    // a room the server forgot (restart) comes back on keepalive
+    // a room the server forgot (restart) comes back on keepalive, for its owner only
+    assert_eq!(code(&u, &b, "POST", &ka, "").await, 404);
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
     assert_eq!(code(&u, &a, "GET", &room, "").await, 200);
+}
+
+/// A fake notifications socket of `uid`'s device `dev`.
+fn sock(u: &Ui, uid: &str, dev: &str) -> Receiver<String> {
+    let (tx, rx) = channel(crate::notifications::QUEUE);
+    u.st.hub.add(uid, dev, tx);
+    rx
+}
+
+/// The next frame's event and decoded `data`, or None when nothing is queued.
+fn next(rx: &mut Receiver<String>) -> Option<(String, Value)> {
+    let f: Value = serde_json::from_str(&rx.try_recv().ok()?).unwrap();
+    let data = crate::util::B64
+        .decode(f["message"]["data"].as_str()?)
+        .unwrap();
+    let ev = f["message"]["attributes"]["event"].as_str()?.to_string();
+    Some((ev, serde_json::from_slice(&data).unwrap()))
+}
+
+#[tokio::test]
+async fn signaling_is_relayed_to_devices() {
+    let u = ui();
+    let a = tablet(&u, "a@x").await;
+    let (mut me, mut other, mut stranger) = (
+        sock(&u, "a@x", "RM-1"),
+        sock(&u, "a@x", "RM-2"),
+        sock(&u, "b@x", "RM-2"),
+    );
+    let r = dev(&u, &a, "POST", "/screenshare/v1/rooms", "").await;
+    let id = r.json()["roomId"].as_str().unwrap().to_string();
+    let f: Value = serde_json::from_str(&other.try_recv().unwrap()).unwrap();
+    let m = &f["message"];
+    assert_eq!(
+        m["attributes"],
+        json!({"auth0UserID": "a@x", "event": "ScreenshareRoomCreated",
+            "sourceDeviceDesc": "", "sourceDeviceID": "RM-1"})
+    );
+    assert_eq!(
+        crate::util::B64
+            .decode(m["data"].as_str().unwrap())
+            .unwrap(),
+        json!({"roomId": id}).to_string().as_bytes()
+    );
+    for k in [
+        "messageId",
+        "message_id",
+        "messageid",
+        "publishTime",
+        "publish_time",
+    ] {
+        assert!(m[k].as_str().is_some_and(|v| !v.is_empty()), "{k}");
+    }
+
+    // a broadcast's envelope is unwrapped; the sender and other users get nothing
+    let bc = format!("/screenshare/v1/rooms/{id}/messages/broadcast");
+    let b = r#"{"payload":{"type":"offer","sdp":"v=0"}}"#;
+    assert_eq!(code(&u, &a, "POST", &bc, b).await, 200);
+    let offer = json!({"type": "offer", "sdp": "v=0", "sourceDeviceID": "RM-1"});
+    assert_eq!(next(&mut other), Some(("ScreenshareMessage".into(), offer)));
+    // a direct message reaches its target only
+    let dc = format!("/screenshare/v1/rooms/{id}/messages/direct");
+    let d = r#"{"targetClientId":"web","payload":{"type":"candidate"}}"#;
+    assert_eq!(code(&u, &a, "POST", &dc, d).await, 200);
+    let d = r#"{"targetClientId":"RM-2","payload":{"type":"answer"}}"#;
+    assert_eq!(code(&u, &a, "POST", &dc, d).await, 200);
+    let answer = json!({"type": "answer", "sourceDeviceID": "RM-1"});
+    assert_eq!(
+        next(&mut other),
+        Some(("ScreenshareMessage".into(), answer))
+    );
+    assert_eq!(code(&u, &a, "POST", &dc, "{}").await, 400);
+    assert_eq!(
+        (next(&mut me), next(&mut other), next(&mut stranger)),
+        (None, None, None)
+    );
+
+    // a restored room is announced again
+    u.st.rooms.expire(Duration::ZERO);
+    let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
+    assert_eq!(next(&mut other).unwrap().0, "ScreenshareRoomCreated");
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
+    assert_eq!(next(&mut other), None);
+
+    // an offer with a burst of candidates fits the socket queue
+    assert_eq!(code(&u, &a, "POST", &bc, r#"{"type":"offer"}"#).await, 200);
+    let c = r#"{"targetClientId":"RM-2","payload":{"type":"candidate"}}"#;
+    for _ in 0..40 {
+        assert_eq!(code(&u, &a, "POST", &dc, c).await, 200);
+    }
+    assert_eq!(std::iter::from_fn(|| next(&mut other)).count(), 41);
+}
+
+#[tokio::test]
+async fn screenshare_flag_gates_scope_and_routes() {
+    for on in [true, false] {
+        let u = ui_cfg(|c| c.screenshare = on);
+        let tok = tablet(&u, "a@x").await;
+        let c: Value = crate::auth::verify(SECRET, &tok).unwrap();
+        let scopes = if on {
+            "intgr screenshare docedit sync:tortoise"
+        } else {
+            "intgr docedit sync:tortoise"
+        };
+        assert_eq!(c["scopes"], scopes);
+        let r = dev(&u, &tok, "POST", "/screenshare/v1/rooms", "").await;
+        assert_eq!(r.status, if on { 201 } else { 404 }, "{}", r.body);
+        if !on {
+            let id = crate::util::uuid();
+            let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
+            assert_eq!(code(&u, &tok, "POST", &ka, "").await, 404);
+            assert_eq!(
+                u.req("POST", "/screenshare/v1/rooms", "", "").await.status,
+                404
+            );
+        }
+    }
 }

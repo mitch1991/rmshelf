@@ -1,17 +1,23 @@
 //! Websocket hub: one JSON text frame per event, fan-out to the user's other devices.
 use crate::auth::DevUser;
-use crate::util::now;
+use crate::util::{now, now_rfc3339, B64};
 use crate::St;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use base64::Engine;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Per socket. A tablet's offer arrives with its ICE candidates in one burst (a few dozen frames at
+/// most), which must all fit before the socket drains.
+pub(crate) const QUEUE: usize = 64;
 
 type Subs = HashMap<String, Vec<(u64, String, mpsc::Sender<String>)>>;
 
@@ -22,7 +28,7 @@ pub struct Hub {
 }
 
 impl Hub {
-    fn add(&self, uid: &str, dev: &str, tx: mpsc::Sender<String>) -> u64 {
+    pub(crate) fn add(&self, uid: &str, dev: &str, tx: mpsc::Sender<String>) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.subs
             .lock()
@@ -44,10 +50,20 @@ impl Hub {
         }
     }
 
-    /// Skips sockets of the source device. A full queue (64) drops the message.
+    /// Skips sockets of the source device.
     fn publish(&self, uid: &str, src: &str, msg: &str) {
+        self.send(uid, |dev| dev != src, msg)
+    }
+
+    /// Only the sockets of device `dev`.
+    fn send_to(&self, uid: &str, dev: &str, msg: &str) {
+        self.send(uid, |d| d == dev, msg)
+    }
+
+    /// A full queue (`QUEUE`) drops the message.
+    fn send(&self, uid: &str, to: impl Fn(&str) -> bool, msg: &str) {
         if let Some(v) = self.subs.lock().unwrap_or_else(|e| e.into_inner()).get(uid) {
-            for (_, dev, tx) in v.iter().filter(|s| s.1 != src) {
+            for (_, dev, tx) in v.iter().filter(|s| to(&s.1)) {
                 if tx.try_send(msg.to_string()).is_err() {
                     tracing::debug!("ws queue full for {uid}/{dev}, dropped");
                 }
@@ -66,6 +82,40 @@ pub fn sync_complete(st: &St, uid: &str, src_device: &str) -> String {
     id
 }
 
+/// The legacy server's full frame: `data` is the base64 of the JSON payload.
+fn frame(uid: &str, src: &str, event: &str, payload: &Value) -> String {
+    let id = crate::util::uuid();
+    let t = now_rfc3339();
+    json!({"message": {"attributes": {
+        "auth0UserID": uid, "event": event, "sourceDeviceDesc": "", "sourceDeviceID": src
+    }, "data": B64.encode(payload.to_string()), "messageId": id, "message_id": id, "messageid": id,
+       "publishTime": t, "publish_time": t}})
+    .to_string()
+}
+
+/// Screen share signaling to device `to`, or to all the user's other devices when `to` is None.
+/// A JSON object payload gets `sourceDeviceID` added; anything else is sent as `{sourceDeviceID}` only.
+pub fn screenshare_message(st: &St, uid: &str, src: &str, to: Option<&str>, payload: &Value) {
+    let mut p = payload.as_object().cloned().unwrap_or_default();
+    p.insert("sourceDeviceID".into(), src.into());
+    let m = frame(uid, src, "ScreenshareMessage", &Value::Object(p));
+    match to {
+        Some(dev) => st.hub.send_to(uid, dev, &m),
+        None => st.hub.publish(uid, src, &m),
+    }
+}
+
+/// Tells the user's other devices a room opened, so a viewer already running joins it.
+pub fn screenshare_room_created(st: &St, uid: &str, src: &str, room_id: &str) {
+    let m = frame(
+        uid,
+        src,
+        "ScreenshareRoomCreated",
+        &json!({"roomId": room_id}),
+    );
+    st.hub.publish(uid, src, &m);
+}
+
 pub fn routes() -> Router<St> {
     Router::new().route("/notifications/ws/json/1", get(ws))
 }
@@ -75,7 +125,7 @@ async fn ws(State(st): State<St>, u: DevUser, up: WebSocketUpgrade) -> Response 
 }
 
 async fn run(st: St, u: DevUser, mut sock: WebSocket) {
-    let (tx, mut rx) = mpsc::channel::<String>(64);
+    let (tx, mut rx) = mpsc::channel::<String>(QUEUE);
     let id = st.hub.add(&u.uid, &u.device_id, tx);
     tracing::info!("ws connected: {} {}", u.uid, u.device_id);
     loop {

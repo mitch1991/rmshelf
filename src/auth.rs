@@ -311,8 +311,13 @@ async fn user_new(State(st): State<St>, h: axum::http::HeaderMap) -> Response {
         },
         desc: d.desc,
         device_id: d.device_id,
-        // `screenshare` left out on purpose so the tablet hides a feature rmshelf does not serve.
-        scopes: "intgr docedit sync:tortoise".into(),
+        // without `screenshare` the tablet hides the feature, so it is only issued while it is served
+        scopes: if st.cfg.screenshare {
+            "intgr screenshare docedit sync:tortoise"
+        } else {
+            "intgr docedit sync:tortoise"
+        }
+        .into(),
         version: 10,
         level: "connect".into(),
         tectonic: "eu".into(),
