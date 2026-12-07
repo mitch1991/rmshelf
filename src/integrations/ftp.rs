@@ -72,9 +72,7 @@ pub fn ui(c: &Cfg) -> Value {
 /// before use, so a hand-edited one cannot widen the folder or send the password in clear text.
 /// CR/LF would inject FTP commands. `:` only in an IPv6 address: the port has its own field.
 fn check(c: &Cfg) -> R<()> {
-    let v6 = c.host.parse::<std::net::Ipv6Addr>().is_ok();
-    let host_ok = |ch: char| ch.is_ascii_alphanumeric() || ".-_".contains(ch) || (v6 && ch == ':');
-    if c.host.is_empty() || !c.host.chars().all(host_ok) || c.port == 0 {
+    if !host_ok(&c.host) || c.port == 0 {
         return Err(bad(HOST));
     }
     if c.mode == Mode::Ftp && !c.allow_insecure_ftp {
@@ -90,6 +88,13 @@ fn check(c: &Cfg) -> R<()> {
         remote_path(&c.path, "FTP")?;
     }
     Ok(())
+}
+
+/// A host name or IP address, without a port.
+pub(super) fn host_ok(h: &str) -> bool {
+    let v6 = h.parse::<std::net::Ipv6Addr>().is_ok();
+    let ok = |ch: char| ch.is_ascii_alphanumeric() || ".-_".contains(ch) || (v6 && ch == ':');
+    !h.is_empty() && h.chars().all(ok)
 }
 
 /// Form input → config, without any connection. A blank `password` keeps `old`'s only for the
