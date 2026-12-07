@@ -42,7 +42,7 @@ use webdav::WebDav;
 type R<T = Response> = Result<T, Response>;
 
 const LOCALFS: &str = "localfs";
-const NEXTCLOUD: &str = "nextcloud";
+pub const NEXTCLOUD: &str = "nextcloud";
 const WEBDAV: &str = "webdav";
 const FTP: &str = "ftp";
 const ROOT_ID: &str = "root";
@@ -231,7 +231,12 @@ pub trait Provider: Send + Sync {
 /// The user's integration and its provider.
 fn provider(st: &St, uid: &str, int: &str) -> R<(Integ, Box<dyn Provider>)> {
     let i = one(st, uid, int)?;
-    let p = kind(&i.provider)?.open(st, &i)?;
+    let k = kind(&i.provider)?;
+    // never sign in with a blank password: it only earns failed logins on the remote side
+    if secret_lost(&i.provider, &i.cfg) {
+        return Err(err_json(409, LOST));
+    }
+    let p = k.open(st, &i)?;
     Ok((i, p))
 }
 
@@ -369,7 +374,7 @@ impl Kind {
         }
     }
 
-    /// Config fields holding a secret: sealed in the DB (`seal_secrets`), opened on read
+    /// Config fields holding a secret: sealed in the DB (`stored`), opened on read
     /// (`open_secrets`), never sent to the UI (`ui` gives `secretSet`) nor put in a label.
     fn secrets(self) -> &'static [&'static str] {
         match self {
@@ -437,35 +442,44 @@ fn secret_fields(provider: &str) -> &'static [&'static str] {
     Kind::of(provider).map_or(&[], Kind::secrets)
 }
 
-/// Seals the secrets of `cfg` for storage. `all`: every one (a config about to be written, whose
-/// secrets are plain text even when one happens to look sealed); else only the not yet sealed.
-fn seal_secrets(st: &St, provider: &str, cfg: &mut Value, all: bool) {
-    for f in secret_fields(provider) {
-        let v = cfg[*f].as_str().filter(|v| !v.is_empty());
-        if let Some(v) = v.filter(|v| all || !encryption::is_sealed(v)) {
-            let v = encryption::seal(&st.cfg.secrets_key, v);
-            cfg[*f] = json!(v);
+/// Set in a stored config whose secrets are sealed. Marking the row, not guessing from each
+/// value's `enc:v1:` prefix, keeps a legacy plain password that happens to start with it intact.
+const SEALED_ROW: &str = "secretsV";
+
+/// `cfg` as stored for integration `id`: its secrets sealed, bound to `id` and field.
+fn stored(st: &St, id: &str, provider: &str, cfg: &Value) -> String {
+    let mut c = cfg.clone();
+    let fields = secret_fields(provider);
+    for f in fields {
+        if let Some(v) = c[*f].as_str().filter(|v| !v.is_empty()) {
+            let v = encryption::seal(&st.cfg.secrets_key, &format!("{id}:{f}"), v);
+            c[*f] = json!(v);
         }
     }
-}
-
-/// `cfg` as stored: its secrets sealed.
-fn stored(st: &St, provider: &str, cfg: &Value) -> String {
-    let mut c = cfg.clone();
-    seal_secrets(st, provider, &mut c, true);
+    if !fields.is_empty() {
+        c[SEALED_ROW] = json!(1);
+    }
     c.to_string()
 }
 
-/// Opens the sealed secrets of a config read from the DB. A plain one (saved before secrets were
-/// sealed) is used as is until `seal_stored` rewrites it. One that cannot be opened (another
-/// `.secrets_key`) becomes blank with a warning, so the UI shows it unset and asks for it again.
+fn sealed_row(cfg: &Value) -> bool {
+    cfg[SEALED_ROW] == json!(1)
+}
+
+/// Opens the sealed secrets of a config read from the DB. A row saved before sealing is used as
+/// is until `seal_stored` rewrites it. A secret that cannot be opened (another `.secrets_key`, or
+/// copied from another row) becomes blank, so the UI shows it unset and asks for it again, and
+/// `provider` refuses to connect; the warning comes once per integration and field per process.
 pub fn open_secrets(st: &St, id: &str, provider: &str, cfg: &mut Value) {
+    if !sealed_row(cfg) {
+        return;
+    }
     for f in secret_fields(provider) {
-        let Some(v) = cfg[*f].as_str().filter(|v| encryption::is_sealed(v)) else {
+        let Some(v) = cfg[*f].as_str().filter(|v| !v.is_empty()) else {
             continue;
         };
-        let plain = encryption::open(&st.cfg.secrets_key, v);
-        if plain.is_none() {
+        let plain = encryption::open(&st.cfg.secrets_key, &format!("{id}:{f}"), v);
+        if plain.is_none() && warn_once(format!("{id}:{f}")) {
             tracing::warn!(
                 "integration {id}: the saved {f} cannot be decrypted with DATADIR/.secrets_key; enter it again"
             );
@@ -474,8 +488,25 @@ pub fn open_secrets(st: &St, id: &str, provider: &str, cfg: &mut Value) {
     }
 }
 
-/// Seals the secrets a version before sealing saved as plain text. Run once at startup; a config
-/// that is not JSON is left alone (it is read as empty anyway). Returns how many were rewritten.
+fn warn_once(k: String) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    s.get_or_insert_with(Default::default).insert(k)
+}
+
+/// `true` when a stored secret was there but could not be decrypted (`open_secrets` blanked it).
+/// Every provider with secrets requires them, so a blank one is never a valid saved config.
+fn secret_lost(provider: &str, cfg: &Value) -> bool {
+    let f = secret_fields(provider);
+    f.iter().any(|f| cfg[*f].as_str().is_none_or(str::is_empty))
+}
+
+pub const LOST: &str = "The saved password cannot be decrypted (DATADIR/.secrets_key changed); enter it again in the integration's settings.";
+
+/// Seals the secrets of rows a version before sealing saved as plain text. Run once at startup;
+/// a row already marked, or whose config is not JSON (read as empty anyway), is left alone.
+/// Returns how many were rewritten.
 pub fn seal_stored(st: &St) -> rusqlite::Result<usize> {
     let c = st.db.c();
     let mut s = c.prepare("SELECT id, provider, config FROM integrations")?;
@@ -483,15 +514,14 @@ pub fn seal_stored(st: &St) -> rusqlite::Result<usize> {
     let rows: Vec<(String, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
     let mut n = 0;
     for (id, provider, cfg) in rows {
-        let Ok(mut v) = serde_json::from_str::<Value>(&cfg) else {
+        let Ok(v) = serde_json::from_str::<Value>(&cfg) else {
             continue;
         };
-        seal_secrets(st, &provider, &mut v, false);
-        let v = v.to_string();
-        if v != cfg {
-            let q = "UPDATE integrations SET config = ?2 WHERE id = ?1 AND config = ?3";
-            n += c.execute(q, [&id, &v, &cfg])?;
+        if secret_fields(&provider).is_empty() || sealed_row(&v) {
+            continue;
         }
+        let q = "UPDATE integrations SET config = ?2 WHERE id = ?1 AND config = ?3";
+        n += c.execute(q, [&id, &stored(st, &id, &provider, &v), &cfg])?;
     }
     Ok(n)
 }
@@ -661,7 +691,7 @@ async fn create(
         .c()
         .execute(
             "INSERT INTO integrations(id, user_id, name, provider, config, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![i.id, w.uid, i.name, i.provider, stored(&st, &i.provider, &i.cfg), i.created],
+            params![i.id, w.uid, i.name, i.provider, stored(&st, &i.id, &i.provider, &i.cfg), i.created],
         )
         .map_err(e500)?;
     audit::log(
@@ -694,7 +724,7 @@ async fn update(
     let row = (
         name.as_str(),
         provider.as_str(),
-        &*stored(&st, &provider, &cfg),
+        &*stored(&st, &id, &provider, &cfg),
     );
     if !st
         .db

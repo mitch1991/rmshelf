@@ -107,7 +107,7 @@ fn nextcloud(st: &St) -> rusqlite::Result<Vec<(String, String, Cfg)>> {
     for r in rows {
         let (id, uid, cfg): (String, String, String) = r?;
         let cfg = serde_json::from_str(&cfg).and_then(|mut v| {
-            crate::integrations::open_secrets(st, &id, "nextcloud", &mut v);
+            crate::integrations::open_secrets(st, &id, crate::integrations::NEXTCLOUD, &mut v);
             serde_json::from_value(v)
         });
         match cfg {

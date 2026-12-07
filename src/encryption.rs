@@ -5,7 +5,7 @@
 //! Also seals integration secrets (`seal`/`open`), always on, with its own key
 //! DATADIR/.secrets_key: losing that file makes every saved integration secret unreadable.
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use std::path::Path;
 
@@ -37,34 +37,77 @@ pub fn is_sealed(v: &str) -> bool {
     v.starts_with(SEALED)
 }
 
-/// `secret` → `enc:v1:` + base64(nonce || ciphertext+tag).
-pub fn seal(key: &Key, secret: &str) -> String {
-    let b = base64::engine::general_purpose::STANDARD.encode(encrypt(key, secret.as_bytes()));
-    format!("{SEALED}{b}")
+/// `secret` → `enc:v1:` + base64(nonce || ciphertext+tag). `aad` (e.g. `"<integration>:<field>"`)
+/// binds it to its place: copied into another row or field, it no longer opens.
+pub fn seal(key: &Key, aad: &str, secret: &str) -> String {
+    let nonce: [u8; 24] = rand::random();
+    let mut b = nonce.to_vec();
+    let msg = Payload {
+        msg: secret.as_bytes(),
+        aad: aad.as_bytes(),
+    };
+    let c = XChaCha20Poly1305::new(key.into()).encrypt(XNonce::from_slice(&nonce), msg);
+    b.extend(c.expect("encrypt"));
+    format!(
+        "{SEALED}{}",
+        base64::engine::general_purpose::STANDARD.encode(b)
+    )
 }
 
-/// A `seal`ed value back; `None` when it is not one, tampered, or sealed with another key.
-pub fn open(key: &Key, v: &str) -> Option<String> {
+/// A `seal`ed value back; `None` when it is not one, tampered, sealed with another key or `aad`.
+pub fn open(key: &Key, aad: &str, v: &str) -> Option<String> {
     let b = base64::engine::general_purpose::STANDARD
         .decode(v.strip_prefix(SEALED)?)
         .ok()?;
-    String::from_utf8(decrypt(key, &b)?).ok()
+    if b.len() < 24 {
+        return None;
+    }
+    let (n, ct) = b.split_at(24);
+    let msg = Payload {
+        msg: ct,
+        aad: aad.as_bytes(),
+    };
+    let p = XChaCha20Poly1305::new(key.into()).decrypt(XNonce::from_slice(n), msg);
+    String::from_utf8(p.ok()?).ok()
 }
 
+/// The key in `p`, or a new one. A new key is written to a temp file, synced, then linked into
+/// place, so a crash never leaves a short key file (which would fail every later start), and of
+/// two concurrent starts the second reads the first one's key.
 fn load_or_create(p: &Path) -> std::io::Result<Key> {
+    let bad = || std::io::Error::other(format!("{} must be 32 bytes of hex", p.display()));
     if let Ok(s) = std::fs::read_to_string(p) {
-        let b = hex::decode(s.trim()).map_err(std::io::Error::other)?;
-        return b
-            .try_into()
-            .map_err(|_| std::io::Error::other(".blob_key must be 32 bytes of hex"));
+        let b = hex::decode(s.trim()).map_err(|_| bad())?;
+        return b.try_into().map_err(|_| bad());
     }
     let k: Key = rand::random();
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    std::io::Write::write_all(&mut o.open(p)?, hex::encode(k).as_bytes())?;
-    Ok(k)
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{:x}", rand::random::<u64>()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let made = (|| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        std::io::Write::write_all(&mut f, hex::encode(k).as_bytes())?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, p)
+    })();
+    if let Err(e) = std::fs::remove_file(&tmp) {
+        tracing::warn!("cannot remove {}: {e}", tmp.display());
+    }
+    match made {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_or_create(p),
+        Err(e) => Err(e),
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::File::open(d)?.sync_all()?;
+            }
+            Ok(k)
+        }
+    }
 }
 
 pub fn encrypt(key: &Key, plain: &[u8]) -> Vec<u8> {
@@ -109,13 +152,23 @@ mod tests {
     #[test]
     fn sealed_secret_round_trip() {
         let k: Key = rand::random();
-        let s = seal(&k, "app-pass wörd");
+        let s = seal(&k, "i1:password", "app-pass wörd");
         assert!(is_sealed(&s) && !s.contains("app-pass"));
-        assert_eq!(open(&k, &s).as_deref(), Some("app-pass wörd"));
-        assert_ne!(seal(&k, "app-pass wörd"), s, "fresh nonce each time");
-        assert!(open(&rand::random(), &s).is_none(), "wrong key");
-        assert!(open(&k, "app-pass").is_none(), "plain text is not sealed");
-        assert!(open(&k, "enc:v1:!!").is_none(), "bad base64");
+        assert_eq!(
+            open(&k, "i1:password", &s).as_deref(),
+            Some("app-pass wörd")
+        );
+        assert_ne!(seal(&k, "i1:password", "app-pass wörd"), s, "fresh nonce");
+        assert!(
+            open(&rand::random(), "i1:password", &s).is_none(),
+            "wrong key"
+        );
+        assert!(open(&k, "i2:password", &s).is_none(), "bound to its row");
+        assert!(
+            open(&k, "i1:x", "app-pass").is_none(),
+            "plain text is not sealed"
+        );
+        assert!(open(&k, "i1:x", "enc:v1:!!").is_none(), "bad base64");
     }
 
     #[test]
@@ -125,6 +178,14 @@ mod tests {
         let p = d.join(".blob_key");
         let k = load_or_create(&p).unwrap();
         assert_eq!(load_or_create(&p).unwrap(), k);
+        assert_eq!(
+            std::fs::read_dir(&d).unwrap().count(),
+            1,
+            "no temp file left"
+        );
+        std::fs::write(d.join("short"), "").unwrap();
+        let e = load_or_create(&d.join("short")).unwrap_err().to_string();
+        assert!(e.contains("short must be 32 bytes"), "{e}");
         #[cfg(unix)]
         assert_eq!(
             std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&p).unwrap().permissions())

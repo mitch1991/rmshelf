@@ -209,29 +209,31 @@ async fn webdav_test_connection() {
 
 #[tokio::test]
 async fn webdav_password_is_sealed_at_rest() {
+    use crate::encryption::{is_sealed, open, seal};
     let (_f, url, u, admin) = setup().await;
     let stored = || -> Value {
         let q = "SELECT config FROM integrations";
         let c: String = u.st.db.c().query_row(q, [], |r| r.get(0)).unwrap();
         serde_json::from_str(&c).unwrap()
     };
-    let set = |pw: &str| {
-        let q = "UPDATE integrations SET config = json_set(config, '$.password', ?1)";
-        u.st.db.c().execute(q, [pw]).unwrap();
+    let sql = |q: &str, pw: &str| u.st.db.c().execute(q, [pw]).unwrap();
+    // a row as a version before sealing wrote it: plain password, no marker
+    let legacy = |pw: &str| {
+        sql("UPDATE integrations SET config = json_remove(json_set(config, '$.password', ?1), '$.secretsV')", pw)
     };
     let key = u.st.cfg.secrets_key;
     let r = u
         .req("POST", NEW, &admin, &cfg(&url, PASS, "Books").to_string())
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let path = format!("{NEW}/{}", r.json()["ID"].as_str().unwrap());
+    let id = r.json()["ID"].as_str().unwrap().to_string();
+    let (path, aad) = (format!("{NEW}/{id}"), format!("{id}:password"));
     let sealed = stored()["password"].as_str().unwrap().to_string();
-    assert!(crate::encryption::is_sealed(&sealed), "{sealed}");
-    assert!(!stored().to_string().contains(PASS));
-    assert_eq!(
-        crate::encryption::open(&key, &sealed).as_deref(),
-        Some(PASS)
+    assert!(
+        is_sealed(&sealed) && !stored().to_string().contains(PASS),
+        "{sealed}"
     );
+    assert_eq!(open(&key, &aad, &sealed).as_deref(), Some(PASS));
 
     // a blank password on edit keeps the saved one, opened (the fake accepts only the right one)
     let edit = cfg(&url, "", "Books").to_string();
@@ -242,25 +244,48 @@ async fn webdav_password_is_sealed_at_rest() {
         "sealed again, fresh nonce"
     );
 
-    // a row saved before sealing: still used, never shown, and sealed once at startup
-    set(PASS);
+    // a legacy row: still used, never shown, and sealed once at startup
+    legacy(PASS);
     let r = u.req("GET", NEW, &admin, "").await;
     assert_eq!(r.json()[0]["WebDAV"]["secretSet"], true);
     assert!(!r.body.contains(PASS), "{}", r.body);
     assert_eq!(u.req("PUT", &path, &admin, &edit).await.status, 200);
-    set(PASS);
+    legacy(PASS);
     assert_eq!(crate::integrations::seal_stored(&u.st).unwrap(), 1);
-    assert_eq!(crate::integrations::seal_stored(&u.st).unwrap(), 0);
-    let p = stored()["password"].as_str().unwrap().to_string();
-    assert_eq!(crate::encryption::open(&key, &p).as_deref(), Some(PASS));
-
-    // sealed with another key (a lost .secrets_key): shown unset, so the admin enters it again
-    set(&crate::encryption::seal(&rand::random(), PASS));
-    let r = u.req("GET", NEW, &admin, "").await;
-    assert_eq!(r.json()[0]["WebDAV"]["secretSet"], false);
-    let r = u.req("PUT", &path, &admin, &edit).await;
     assert_eq!(
-        (r.status, r.json()),
-        (400, json!({"error": "Enter the password."}))
+        crate::integrations::seal_stored(&u.st).unwrap(),
+        0,
+        "only once"
     );
+    let p = stored()["password"].as_str().unwrap().to_string();
+    assert_eq!(open(&key, &aad, &p).as_deref(), Some(PASS));
+    // ...also one whose plain password merely looks sealed
+    legacy("enc:v1:pw");
+    assert_eq!(crate::integrations::seal_stored(&u.st).unwrap(), 1);
+    let p = stored()["password"].as_str().unwrap().to_string();
+    assert_eq!(open(&key, &aad, &p).as_deref(), Some("enc:v1:pw"));
+
+    // sealed with another key, or copied from another row: shown unset, never sent to the
+    // server (the tablet gets 409), and the admin is asked for it again
+    let tok = crate::integrations_nc_tests::tablet(&u, "admin@x").await;
+    let auth = format!("Bearer {tok}");
+    let browse = format!("/integrations/v1/{id}/folders/root?folderDepth=1");
+    let set = "UPDATE integrations SET config = json_set(config, '$.password', ?1)";
+    for bad in [
+        seal(&rand::random(), &aad, PASS),
+        seal(&key, "other:password", PASS),
+    ] {
+        sql(set, &bad);
+        let r = u.req("GET", NEW, &admin, "").await;
+        assert_eq!(r.json()[0]["WebDAV"]["secretSet"], false);
+        let hs = [("authorization", auth.as_str()), ("content-length", "0")];
+        let r = u.call("GET", &browse, &ip(), &hs, "").await;
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert!(r.body.contains("cannot be decrypted"), "{}", r.body);
+        let r = u.req("PUT", &path, &admin, &edit).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (400, json!({"error": "Enter the password."}))
+        );
+    }
 }

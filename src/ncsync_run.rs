@@ -282,6 +282,10 @@ fn ancestors<'a>(up: &'a HashMap<String, String>, p: &'a str) -> impl Iterator<I
 
 impl Run<'_> {
     async fn go(&mut self, cfg: &Cfg) -> Result<(), String> {
+        // a secret `open_secrets` could not decrypt: never sign in blank (brute-force throttling)
+        if cfg.app_password.is_empty() {
+            return Err(crate::integrations::LOST.into());
+        }
         let dav = Dav::new(&cfg.url, &cfg.user_id, &cfg.app_password).map_err(err)?;
         let mut rows = self.rows().map_err(err)?;
         let (rems, listed) = self.remote(&dav, &rows).await?;

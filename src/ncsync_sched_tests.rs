@@ -234,3 +234,16 @@ async fn conflicts_dismiss_and_pause_resume_are_owner_and_admin_only() {
     u.st.db.c().execute(off, []).unwrap();
     assert_eq!(api(&u, &admin, "POST", &id, "/now").await.status, 400);
 }
+
+#[tokio::test]
+async fn an_undecryptable_app_password_fails_the_run_without_signing_in() {
+    let (u, _f, int) = setup().await;
+    let other = crate::encryption::seal(&rand::random(), &format!("{int}:appPassword"), PASS);
+    let q = "UPDATE integrations SET config = json_set(config, '$.appPassword', ?1)";
+    u.st.db.c().execute(q, [other]).unwrap();
+    assert_eq!(ticked(&u).await, 1);
+    assert_eq!(runs(&u, "failures"), 1);
+    let q = "SELECT last_error FROM nc_sync_runs";
+    let e: String = u.st.db.c().query_row(q, [], |r| r.get(0)).unwrap();
+    assert!(e.contains("cannot be decrypted"), "{e}");
+}
