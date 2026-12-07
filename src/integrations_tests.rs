@@ -568,4 +568,44 @@ async fn unknown_provider_is_501() {
         )
         .await;
     err(&r, 501);
+
+    // the web side still lists it, refuses to test or edit it, and can delete it
+    let r = t.u.req("GET", "/ui/api/integrations", &t.admin, "").await;
+    assert_eq!(r.json()[0]["Provider"], "other");
+    let path = format!("/ui/api/integrations/{iid}");
+    let r =
+        t.u.req("POST", &format!("{path}/test"), &t.admin, "{}")
+            .await;
+    err(&r, 501);
+    let r = t.u.req("PUT", &path, &t.admin, r#"{"name":"M"}"#).await;
+    err(&r, 501);
+    // naming a known provider does not rewrite it either: that would drop its config
+    let b = r#"{"name":"M","provider":"localfs","path":"lib"}"#;
+    let r = t.u.req("PUT", &path, &t.admin, b).await;
+    err(&r, 501);
+    let c: String =
+        t.u.st
+            .db
+            .c()
+            .query_row(
+                "SELECT provider FROM integrations WHERE id = ?1",
+                [&iid],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(c, "other");
+    // the unsaved form: an unknown provider is 501, localfs keeps its 400
+    let test = "/ui/api/integrations/test";
+    let r =
+        t.u.req("POST", test, &t.admin, r#"{"provider":"webdav"}"#)
+            .await;
+    err(&r, 501);
+    let r =
+        t.u.req("POST", test, &t.admin, r#"{"provider":"localfs"}"#)
+            .await;
+    err(&r, 400);
+    let only = "Connection test is only available for Nextcloud.";
+    assert_eq!(r.json()["error"], only);
+    let r = t.u.req("DELETE", &path, &t.admin, "").await;
+    assert_eq!(r.status, 202, "{}", r.body);
 }
