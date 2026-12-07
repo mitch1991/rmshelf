@@ -99,7 +99,7 @@ shape: a device token has `auth0-userid`, a user token has `auth0-profile.UserID
   },
   "device-desc": "remarkable",
   "device-id": "RM110-123-45678",
-  "scopes": "intgr screenshare docedit sync:tortoise",
+  "scopes": "intgr docedit sync:tortoise",
   "version": 10,
   "level": "connect",
   "tectonic": "eu",
@@ -122,7 +122,7 @@ shape: a device token has `auth0-userid`, a user token has `auth0-profile.UserID
 | `version` | always `10`. Reject a token with any other value (token invalidation switch). |
 | `jti` | base64 std of bytes `"rM-"` + 3 random bytes + `"/E"` (8 bytes, 12 chars). |
 | `exp` | `iat + 3 h`. |
-| `scopes` | space-separated, in this order: `intgr screenshare docedit`, then `hwcmail:-1 hwc` (only when HWR is set), then `mail:-1` (only when SMTP is set), then `sync:tortoise` (user `Sync15=true`, the default for new users) or `sync:default`, then the user's additional scopes. |
+| `scopes` | space-separated, in this order: `intgr docedit` (rmshelf leaves out the legacy server's `screenshare`, see 10.2), then `hwcmail:-1 hwc` (only when HWR is set), then `mail:-1` (only when SMTP is set), then `sync:tortoise` (user `Sync15=true`, the default for new users) or `sync:default`, then the user's additional scopes. |
 
 User id handling on each request: strip the prefix `auth0|`, then take the last path
 element (`filepath.Base` + `Clean`). Use the result as the storage key.
@@ -648,10 +648,10 @@ not served. Scope `screenshare` is not issued yet, so the tablet still hides the
 | `POST /screenshare/v1/rooms/:id/messages/direct` | Body `{"payload":…,"targetClientId":"…"}`. Appended. `200`, `400`, `404` |
 
 - `clients`: `[{"clientId":<device id>,"userId","isOwner":true}]`. A stored message is
-  `{"type":"broadcast"|"direct","clientId","targetClientId"?,"payload"}`. The tablet may wrap a payload as
-  `{"type":"webtrc","payload":{"type":"offer"|"answer"|"candidate",…}}`.
+  `{"type":"broadcast"|"direct","seq","clientId","targetClientId"?,"payload"}`; `seq` only grows, so a
+  reader's cursor survives a broadcast. A payload may be wrapped as `{"type":"webtrc","payload":{…}}`.
 - A room belongs to the user who created it; another user's room id answers `404` everywhere.
-- Limits: 4 rooms per user (a fifth drops the oldest), 256 messages per room (`429` beyond), 64 KiB
+- Limits: 4 rooms per user (a fifth drops the oldest), 256 messages and 1 MiB per room (`429`), 64 KiB
   per body (`413`). A room with no keepalive or message for 60 s is dropped (checked every 15 s).
 - `iceServers` is `[{"url":"stun:stun.l.google.com:19302"}]`: one `{"url":…}` entry per URL, as the
   tablet rejects `urls` arrays.

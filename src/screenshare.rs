@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,15 +20,15 @@ use std::time::{Duration, Instant};
 pub const IDLE: Duration = Duration::from_secs(60);
 const PER_USER: usize = 4;
 const MAX_MSGS: usize = 256;
+/// Bounds a room's memory: 4 rooms × 1 MiB per user.
+const MAX_ROOM_BYTES: usize = 1024 * 1024;
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Client {
-    pub client_id: String,
-    pub user_id: String,
-    pub is_owner: bool,
+/// Orders rooms and messages; never goes back, so a message cursor survives a broadcast clearing the room.
+fn seq() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,6 +36,8 @@ pub struct Client {
 pub struct Msg {
     #[serde(rename = "type")]
     pub kind: &'static str,
+    /// Set by `Rooms::push`; read messages with `seq > cursor`.
+    pub seq: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub client_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -42,28 +45,20 @@ pub struct Msg {
     pub payload: Value,
 }
 
-pub struct Info {
-    pub id: String,
-    pub created: String,
-    pub clients: Vec<Client>,
-}
-
 struct Room {
     owner: String,
     created: String,
-    born: Instant,
+    born: u64,
     last: Instant,
-    clients: Vec<Client>,
+    dev: String,
     msgs: Vec<Msg>,
+    bytes: usize,
 }
 
 impl Room {
-    fn info(&self, id: &str) -> Info {
-        Info {
-            id: id.into(),
-            created: self.created.clone(),
-            clients: self.clients.clone(),
-        }
+    fn info(&self, id: &str) -> Value {
+        let c = json!([{"clientId": self.dev, "userId": self.owner, "isOwner": true}]);
+        json!({"roomId": id, "createdAt": self.created, "clients": c})
     }
 }
 
@@ -77,8 +72,8 @@ impl Rooms {
     }
 
     /// Past `PER_USER` rooms the user's oldest goes: a tablet that crashed never deletes its room.
-    fn insert(m: &mut HashMap<String, Room>, id: &str, uid: &str, dev: &str) -> Info {
-        let mut mine: Vec<(Instant, String)> = m
+    fn insert(&self, m: &mut HashMap<String, Room>, id: &str, uid: &str, dev: &str) -> Value {
+        let mut mine: Vec<(u64, String)> = m
             .iter()
             .filter(|(_, r)| r.owner == uid)
             .map(|(k, r)| (r.born, k.clone()))
@@ -87,28 +82,24 @@ impl Rooms {
         for (_, old) in mine.iter().rev().skip(PER_USER - 1) {
             m.remove(old);
         }
-        let now = Instant::now();
         let r = Room {
             owner: uid.into(),
             created: now_rfc3339(),
-            born: now,
-            last: now,
-            clients: vec![Client {
-                client_id: dev.into(),
-                user_id: uid.into(),
-                is_owner: true,
-            }],
+            born: seq(),
+            last: Instant::now(),
+            dev: dev.into(),
             msgs: vec![],
+            bytes: 0,
         };
         let info = r.info(id);
         m.insert(id.into(), r);
         info
     }
 
-    pub fn create(&self, uid: &str, dev: &str) -> Info {
+    pub fn create(&self, uid: &str, dev: &str) -> Value {
         let id = crate::util::uuid();
         tracing::info!("screenshare: room {id} created");
-        Self::insert(&mut self.lock(), &id, uid, dev)
+        self.insert(&mut self.lock(), &id, uid, dev)
     }
 
     /// Rooms live in memory but the tablet keeps its room id across a server restart, so an unknown
@@ -120,14 +111,14 @@ impl Rooms {
             Some(_) => return false,
             None if uuid::Uuid::parse_str(id).is_ok() => {
                 tracing::info!("screenshare: room {id} restored on keepalive");
-                Self::insert(&mut m, id, uid, dev);
+                self.insert(&mut m, id, uid, dev);
             }
             None => return false,
         }
         true
     }
 
-    pub fn info(&self, uid: &str, id: &str) -> Option<Info> {
+    pub fn info(&self, uid: &str, id: &str) -> Option<Value> {
         self.lock()
             .get(id)
             .filter(|r| r.owner == uid)
@@ -135,7 +126,7 @@ impl Rooms {
     }
 
     /// The user's newest room.
-    pub fn active(&self, uid: &str) -> Option<Info> {
+    pub fn active(&self, uid: &str) -> Option<Value> {
         self.lock()
             .iter()
             .filter(|(_, r)| r.owner == uid)
@@ -153,25 +144,30 @@ impl Rooms {
 
     /// Err is the HTTP status: 404 no such room, 429 room full. A broadcast starts a new
     /// negotiation, so it drops the older messages (a reconnecting viewer must not get a stale offer).
-    pub fn push(&self, uid: &str, id: &str, msg: Msg) -> Result<(), u16> {
+    pub fn push(&self, uid: &str, id: &str, mut msg: Msg) -> Result<(), u16> {
+        let size = msg.payload.to_string().len();
         let mut m = self.lock();
         let r = m.get_mut(id).filter(|r| r.owner == uid).ok_or(404u16)?;
         if msg.kind == "broadcast" {
             r.msgs.clear();
+            r.bytes = 0;
         }
-        if r.msgs.len() >= MAX_MSGS {
+        if r.msgs.len() >= MAX_MSGS || r.bytes + size > MAX_ROOM_BYTES {
             return Err(429);
         }
+        msg.seq = seq();
+        r.bytes += size;
         r.msgs.push(msg);
         r.last = Instant::now();
         Ok(())
     }
 
-    pub fn messages(&self, uid: &str, id: &str, after: usize) -> Option<Vec<Msg>> {
-        self.lock()
-            .get(id)
-            .filter(|r| r.owner == uid)
-            .map(|r| r.msgs.iter().skip(after).cloned().collect())
+    /// The messages with `seq > after` (0 = all).
+    #[cfg_attr(not(test), allow(dead_code))] // the web viewer's offer endpoint is its caller
+    pub fn messages(&self, uid: &str, id: &str, after: u64) -> Option<Vec<Msg>> {
+        let m = self.lock();
+        let r = m.get(id).filter(|r| r.owner == uid)?;
+        Some(r.msgs.iter().filter(|x| x.seq > after).cloned().collect())
     }
 
     pub fn expire(&self, idle: Duration) {
@@ -225,22 +221,24 @@ fn no_room() -> Response {
 
 async fn create(State(st): State<St>, u: DevUser) -> Response {
     let r = st.rooms.create(&u.uid, &u.device_id);
-    let b = json!({"roomId": r.id, "createdAt": r.created, "iceServers": ice_servers()});
+    let b =
+        json!({"roomId": r["roomId"], "createdAt": r["createdAt"], "iceServers": ice_servers()});
     (StatusCode::CREATED, Json(b)).into_response()
 }
 
 async fn join_active(State(st): State<St>, u: DevUser) -> Response {
     match st.rooms.active(&u.uid) {
-        Some(r) => Json(json!({"roomId": r.id, "clients": r.clients, "iceServers": ice_servers()}))
-            .into_response(),
+        Some(r) => Json(
+            json!({"roomId": r["roomId"], "clients": r["clients"], "iceServers": ice_servers()}),
+        )
+        .into_response(),
         None => err_json(404, "no active room"),
     }
 }
 
 async fn room(State(st): State<St>, u: DevUser, Path(id): Path<String>) -> Response {
     match st.rooms.info(&u.uid, &id) {
-        Some(r) => Json(json!({"roomId": r.id, "createdAt": r.created, "clients": r.clients}))
-            .into_response(),
+        Some(r) => Json(r).into_response(),
         None => no_room(),
     }
 }
@@ -280,15 +278,19 @@ async fn message(
         }
         "direct" => serde_json::from_slice::<Direct>(&body)
             .map(|d| ("direct", d.payload, d.target_client_id)),
-        _ => return no_room(),
+        _ => return err_json(404, "unknown message route"),
     };
     let Ok((kind_, payload, target_client_id)) = parsed else {
         return err_json(400, "invalid body");
     };
-    // the payload carries IPs and ICE credentials: log the type only
-    let k = kind(&payload).chars().take(32).collect::<String>();
+    // the payload carries IPs and ICE credentials, and its type is client text: log known types only
+    let k = ["offer", "answer", "candidate", "request-offer"]
+        .into_iter()
+        .find(|t| *t == kind(&payload))
+        .unwrap_or("other");
     let msg = Msg {
         kind: kind_,
+        seq: 0,
         client_id: u.device_id,
         target_client_id,
         payload,
