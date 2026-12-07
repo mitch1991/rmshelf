@@ -2,8 +2,11 @@
 use crate::integrations_nc_tests::tablet;
 use crate::sftp_fake::{key, keygen, Fake, HOME, PASS, USER};
 use crate::test_util_ui::*;
+use base64::engine::general_purpose::URL_SAFE;
+use base64::Engine;
 use russh::keys::decode_secret_key;
 use serde_json::{json, Value};
+use std::os::unix::fs::symlink;
 
 const NEW: &str = "/ui/api/integrations";
 
@@ -150,7 +153,7 @@ async fn sftp_save_test_and_host_key_pinning() {
     let want = "Enter the host key fingerprint as ssh-keygen -l shows it: SHA256:...";
     assert_eq!((r.status, r.json()), (400, json!({"error": want})));
 
-    // a key signs in, and the tablet does not see SFTP integrations yet
+    // a key signs in, and the tablet sees the integration as every other one: as localfs
     let r = req("PUT", path.clone(), key_cfg(f.port, &client, "")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let c = &r.json()["SFTP"];
@@ -168,7 +171,11 @@ async fn sftp_save_test_and_host_key_pinning() {
             "",
         )
         .await;
-    assert_eq!(r.json(), json!({"integrations": []}));
+    let v = &r.json()["integrations"][0];
+    assert_eq!(
+        (&v["id"], &v["provider"]),
+        (&json!(path.rsplit('/').next().unwrap()), &json!("localfs"))
+    );
     assert!(!row(&u).contains("PRIVATE KEY"), "{}", row(&u));
 }
 
@@ -203,4 +210,69 @@ async fn sftp_passphrase_stays_with_its_key() {
     let r = req("PUT", path.clone(), key_cfg(f.port, &other, "")).await;
     let want = "The private key is protected by a passphrase; enter it.";
     assert_eq!((r.status, r.json()), (400, json!({"error": want})));
+}
+
+#[tokio::test]
+async fn sftp_tablet_browse_and_download() {
+    let f = Fake::start(key("ed25519").public_key().clone()).await;
+    let home = |p: &str| f.dir.join(format!("{}/{p}", &HOME[1..]));
+    std::fs::create_dir_all(home("Books/Deep")).unwrap();
+    std::fs::create_dir_all(home("Private")).unwrap();
+    for p in "a.pdf .h.pdf n.txt Deep/c.epub ../Private/s.pdf".split(' ') {
+        std::fs::write(home(&format!("Books/{p}")), "%PDF a").unwrap();
+    }
+    // links out of the folder are refused; one inside it is followed
+    for l in ["esc>../Private", "esc.pdf>../Private/s.pdf", "in.pdf>a.pdf"] {
+        let (l, to) = l.split_once('>').unwrap();
+        symlink(to, home(&format!("Books/{l}"))).unwrap();
+    }
+    let (u, admin) = admin().await;
+    let mut b = cfg(f.port, PASS, "Books");
+    b["hostKey"] = json!(f.fp());
+    let r = u.req("POST", NEW, &admin, &b.to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let iid = r.json()["ID"].as_str().unwrap().to_string();
+    let auth = format!("Bearer {}", tablet(&u, "admin@x").await);
+    let dev = |m: &'static str, p: String, h: &'static str, b: &'static str| {
+        let (u, auth) = (&u, auth.clone());
+        async move {
+            let hs = [("authorization", auth.as_str()), ("content-length", h)];
+            u.call(m, &p, &ip(), &hs, b).await
+        }
+    };
+    let get = |p: String| dev("GET", p, "0", "");
+    let id = |p: &str| URL_SAFE.encode(p);
+
+    // the configured folder is the root: pdf/epub only, no dot files, nothing outside it
+    let v = get(format!("/integrations/v1/{iid}/folders/root?folderDepth=2")).await;
+    let v = v.json();
+    assert_eq!(v["name"], "SFTP");
+    let ids = (&v["files"][0]["id"], &v["files"][1]["id"], &v["files"][2]);
+    assert_eq!(
+        ids,
+        (&json!(id("/a.pdf")), &json!(id("/in.pdf")), &json!(null))
+    );
+    assert_eq!(v["subFolders"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["subFolders"][0]["files"][0]["name"], "c");
+    let out = "/../Private /../Private/s.pdf /esc /esc/s.pdf /esc.pdf /Gone /.h.pdf /n.txt";
+    for p in out.split(' ') {
+        let r = get(format!("/integrations/v1/{iid}/folders/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+        let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;
+        assert_eq!(r.status, 404, "{p}");
+    }
+    for p in ["/a.pdf", "/in.pdf"] {
+        let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;
+        let got = (r.status, r.body.as_str(), r.hdr("content-length"));
+        assert_eq!(got, (200, "%PDF a", ""), "{p}");
+    }
+
+    // uploads are not offered yet; a changed host key is refused before any sign-in attempt
+    let up = format!("/integrations/v1/{iid}/files/root?name=a&fileType=pdf");
+    assert_eq!(dev("POST", up, "1", "x").await.status, 501);
+    *f.host.lock().unwrap() = key("ed25519");
+    let n = f.auths();
+    let r = get(format!("/integrations/v1/{iid}/folders/root")).await;
+    let want = json!({"error": "SFTP server host key changed; confirm the new one"});
+    assert_eq!((r.status, r.json(), f.auths()), (502, want, n));
 }
