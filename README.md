@@ -234,6 +234,8 @@ Settings > Integrations > Nextcloud pairs Nextcloud folders with rM Shelf folder
 - Clear-text `http://` is refused, except for localhost and private network addresses (not link-local, e.g. `169.254.169.254`; judged by the literal host in the URL, never a resolved address), unless the integration sets `allowInsecureHttp`. Leaving the app password blank when editing keeps the saved one only for the same URL and user name.
 - Tablet uploads to Nextcloud never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
+**Not yet for WebDAV, FTP or SFTP.** Two-way sync needs Nextcloud's stable file ids, folder ETags, guarded moves and deletes (`If-Match`) and trash bin, which plain WebDAV, FTP and SFTP lack or only partly offer, so it is deferred. [docs/REMOTE_SYNC.md](docs/REMOTE_SYNC.md) records the gap, a design for later, its risks and open questions.
+
 ## License
 
 AGPL-3.0, see [LICENSE](LICENSE).
