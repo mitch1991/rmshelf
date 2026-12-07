@@ -535,7 +535,6 @@ inside the auth group, so a preflight without a token gets `401` in the legacy s
 | `POST /api/v1/page`, `POST /convert/v1/handwriting` | user | `400` (HWR not configured; scope `hwc` is not issued) |
 | `POST /passcode/v1/resets/:uuid` | user | `201` empty (store `{DeviceID,DeviceName,RequestID,Created,Expires(+24h),Approved:false}`) |
 | `GET /passcode/v1/resets/:uuid` | user | `200` that object, or `404` |
-| `/screenshare/v1/rooms*` | user | `404` (scope `screenshare` is still issued by the legacy server. **OPEN:** drop `screenshare` from scopes in rmshelf so the tablet hides the feature.) |
 | `GET /mqtt` | none | not routed (`404`) |
 
 Passcode reset JSON (if implemented):
@@ -632,6 +631,30 @@ by the same tablet routes, ids and shapes; the tablet cannot tell it from `local
   `INTEGRATIONS_MAX_UPLOAD_MB` → `413`.
 - Errors: a missing item → `404`; any other Nextcloud failure → `502` with a fixed text, so nothing
   the server said (or the app password) reaches the tablet.
+
+### 10.2 Screen share signaling (`/screenshare/v1/rooms*`, user token, OS 3.27+)
+
+The server only keeps the WebRTC signaling; frames go peer to peer. MQTT signaling (older firmware) is
+not served. Scope `screenshare` is not issued yet, so the tablet still hides the feature.
+
+| Method, path | Response |
+|---|---|
+| `POST /screenshare/v1/rooms` | `201` `{"roomId":<uuid>,"createdAt":<RFC3339Nano>,"iceServers":[…]}` |
+| `POST /screenshare/v1/rooms/join-active` | `200` `{"roomId","clients","iceServers"}` (the caller's newest room), or `404 {"error":"no active room"}` |
+| `GET /screenshare/v1/rooms/:id` | `200` `{"roomId","createdAt","clients"}`, or `404 {"error":"room not found"}` |
+| `DELETE /screenshare/v1/rooms/:id` | `204`, also when the room is already gone |
+| `POST /screenshare/v1/rooms/:id/keepalive` | `200`. An unknown UUID is re-created for the caller (rooms are lost on restart, the tablet keeps its id); a non-UUID → `404` |
+| `POST /screenshare/v1/rooms/:id/messages/broadcast` | Body: any JSON, stored as the payload. Drops the room's older messages (a new negotiation). `200`, `400` not JSON, `404` |
+| `POST /screenshare/v1/rooms/:id/messages/direct` | Body `{"payload":…,"targetClientId":"…"}`. Appended. `200`, `400`, `404` |
+
+- `clients`: `[{"clientId":<device id>,"userId","isOwner":true}]`. A stored message is
+  `{"type":"broadcast"|"direct","clientId","targetClientId"?,"payload"}`. The tablet may wrap a payload as
+  `{"type":"webtrc","payload":{"type":"offer"|"answer"|"candidate",…}}`.
+- A room belongs to the user who created it; another user's room id answers `404` everywhere.
+- Limits: 4 rooms per user (a fifth drops the oldest), 256 messages per room (`429` beyond), 64 KiB
+  per body (`413`). A room with no keepalive or message for 60 s is dropped (checked every 15 s).
+- `iceServers` is `[{"url":"stun:stun.l.google.com:19302"}]`: one `{"url":…}` entry per URL, as the
+  tablet rejects `urls` arrays.
 
 ---
 
