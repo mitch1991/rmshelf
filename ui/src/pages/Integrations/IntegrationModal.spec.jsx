@@ -82,3 +82,21 @@ describe("IntegrationModal (FTP)", () => {
     expect(apiService.testintegration).toHaveBeenCalledWith(undefined, expect.objectContaining({ mode: "ftp", allowInsecureFtp: true }));
   });
 });
+
+describe("IntegrationModal (FTP edit and checks)", () => {
+  it("blocks plain FTP until the opt-in is ticked", async () => {
+    await act(async () => type($("int-provider"), "ftp"));
+    await act(async () => type($("int-ftp-mode"), "ftp"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]').textContent).toContain("Allow plain FTP");
+  });
+
+  it("promises to keep the saved password of an edited row with no stored port", async () => {
+    document.body.innerHTML = "<div id=r></div>";
+    const integration = { ID: "1", Name: "F", Provider: "ftp", FTP: { host: "h", port: 0, user: "a", mode: "ftps-explicit", secretSet: true } };
+    await act(async () => createRoot($("r")).render(<IntegrationModal integration={integration} onSave={onSave} onClose={() => {}} />));
+    await flush();
+    expect($("int-pass").placeholder).toContain("leave empty");
+  });
+});

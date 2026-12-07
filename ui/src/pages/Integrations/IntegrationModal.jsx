@@ -8,17 +8,21 @@ import { useSWR } from "../../lib/swr";
 import { SegmentedControl } from "../../components/ui";
 import { clearText, keepsSecret } from "../../lib/url";
 import { wdBody, wdForm } from "../../lib/webdav";
-import { FTP_MODES, ftpBody, ftpForm, ftpKeepsSecret, ftpMode } from "../../lib/ftp";
+import { FTP_MODES, ftpBody, ftpForm, ftpKeepsSecret, ftpMode, ftpProblem } from "../../lib/ftp";
 import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
+// Providers with a connection test; any other row (unknown to this build) has none.
+const TESTABLE = new Set(["nextcloud", "webdav", "ftp"]);
 const SOON = ["Dropbox", "Messaging webhook", "ICS Calendar"];
 
 // URL, clear-text warning, user and password: the same for every provider that signs in by URL.
-// `secret` is the form key holding the password.
-function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint }) {
+// `secret` is the form key holding the password; `keeps` says whether a blank one keeps the saved one.
+// Without `urlPlaceholder` the provider has its own address fields and only user and password show.
+function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint, keeps = keepsSecret }) {
   const lower = passLabel.toLowerCase();
   return (
     <>
+      {urlPlaceholder && <>
       <Form.Label htmlFor="int-url">Server URL</Form.Label>
       <Form.Control id="int-url" type="url" placeholder={urlPlaceholder} value={f.url}
         onChange={(e) => set("url", e.target.value)} />
@@ -32,11 +36,12 @@ function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, pa
             onChange={(e) => set("allowInsecureHttp", e.target.checked)} />
         </>
       )}
+      </>}
       <Form.Label htmlFor="int-user">User name</Form.Label>
       <Form.Control id="int-user" value={f.user} onChange={(e) => set("user", e.target.value)} />
       <Form.Label htmlFor="int-pass">{passLabel}</Form.Label>
       <Form.Control id="int-pass" type="password" autoComplete="new-password" value={f[secret]}
-        placeholder={keepsSecret(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
+        placeholder={keeps(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
         aria-describedby={passHint ? "int-pass-hint" : undefined} onChange={(e) => set(secret, e.target.value)} />
       {passHint && <div id="int-pass-hint" className={s.hint}>{passHint}</div>}
     </>
@@ -77,10 +82,13 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
     return { name: name.trim(), provider, path: path.trim() };
   };
 
+  const problem = () => (provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc)))
+    || (provider === "ftp" && ftpProblem(ftp)) || null;
+
   async function handleSubmit(event) {
     event.preventDefault();
     if (!name.trim()) return setError({ text: "Name is required." });
-    const bad = provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc));
+    const bad = problem();
     if (bad) return setError({ text: bad });
     setBusy(true);
     try {
@@ -94,7 +102,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   }
 
   async function runTest() {
-    const bad = provider === "nextcloud" && (mappingProblem(nc.mappings) || syncProblem(nc));
+    const bad = problem();
     if (bad) return setError({ text: bad });
     const n = ++run.current;
     setTest("busy");
@@ -170,14 +178,10 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
             <Form.Control id="int-ftp-host" placeholder="ftp.example.com" value={ftp.host}
               onChange={(e) => setFtpField("host", e.target.value)} />
             <Form.Label htmlFor="int-ftp-port">Port</Form.Label>
-            <Form.Control id="int-ftp-port" inputMode="numeric" value={ftp.port}
+            <Form.Control id="int-ftp-port" inputMode="numeric" placeholder="21" value={ftp.port}
               onChange={(e) => setFtpField("port", e.target.value)} />
-            <Form.Label htmlFor="int-user">User name</Form.Label>
-            <Form.Control id="int-user" value={ftp.user} onChange={(e) => setFtpField("user", e.target.value)} />
-            <Form.Label htmlFor="int-pass">Password</Form.Label>
-            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={ftp.password}
-              placeholder={ftpKeepsSecret(integration?.FTP, ftp) ? "Saved; leave empty to keep it" : integration?.FTP?.secretSet ? "Enter the password again" : ""}
-              onChange={(e) => setFtpField("password", e.target.value)} />
+            <CredentialFields f={ftp} set={setFtpField} saved={integration?.FTP} secret="password" passLabel="Password"
+              keeps={ftpKeepsSecret} />
             <Form.Label htmlFor="int-ftp-path">Folder</Form.Label>
             <Form.Control id="int-ftp-path" placeholder="Leave empty for the login folder" value={ftp.path}
               aria-describedby="int-ftp-hint" onChange={(e) => setFtpField("path", e.target.value)} />
@@ -231,7 +235,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
         )}
       </Modal.Body>
       <Modal.Footer className={s.footer}>
-        {provider !== "localfs" && (
+        {TESTABLE.has(provider) && (
           <Button variant="outline-secondary" className={s.testBtn} onClick={runTest} disabled={test === "busy" || !root}
             aria-busy={test === "busy"}>{test === "busy" ? "Testing…" : "Test connection"}</Button>
         )}

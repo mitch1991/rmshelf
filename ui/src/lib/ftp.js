@@ -8,6 +8,17 @@ export const FTP_MODES = [
 
 export const defaultPort = (mode) => (mode === "ftps-implicit" ? 990 : 21);
 
+// The port the server uses: a stored 0 or missing port means the mode's default.
+export const effPort = (port, mode) => Number(port) || defaultPort(mode);
+
+// A message for input the server would silently turn into a default, or null. Empty = the default.
+export function ftpProblem(f) {
+  const p = String(f.port).trim();
+  if (p !== "" && !(/^\d+$/.test(p) && Number(p) >= 1 && Number(p) <= 65535)) return "The port must be a number from 1 to 65535.";
+  if (f.mode === "ftp" && !f.allowInsecureFtp) return "Tick \"Allow plain FTP\" to use FTP without encryption, or pick FTPS.";
+  return null;
+}
+
 // Saved config (`FTP` of an integration) → form state. The password is never sent back.
 export function ftpForm(ftp) {
   const mode = ftp?.mode || "ftps-explicit";
@@ -36,7 +47,7 @@ export function ftpBody(name, f) {
     name: name.trim(),
     provider: "ftp",
     host: f.host.trim(),
-    port: Number(f.port) || 0,
+    port: Number(f.port) || 0, // 0 = the mode's default; ftpProblem rejects bad input first
     mode: f.mode,
     user: f.user.trim(),
     password: f.password,
@@ -47,5 +58,5 @@ export function ftpBody(name, f) {
 
 // The server keeps a saved password only for the same host, port, user and TLS state (docs/UI_API.md).
 export const ftpKeepsSecret = (saved, f) =>
-  !!saved?.secretSet && f.host.trim() === saved.host && (Number(f.port) || 0) === saved.port
+  !!saved?.secretSet && f.host.trim() === saved.host && effPort(f.port, f.mode) === effPort(saved.port, saved.mode)
   && f.user.trim() === saved.user && (f.mode === "ftp") === (saved.mode === "ftp");

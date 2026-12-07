@@ -185,12 +185,13 @@ Settings > Integrations > WebDAV lets a tablet browse, download and upload files
 
 Settings > Integrations > FTP / FTPS lets a tablet browse, download and upload files in one folder on an FTP server (no two-way sync). The tablet sees it as a `localfs` integration.
 
-1. Add an FTP / FTPS integration with host, port, security mode, user name, password and an optional folder under the login folder. The mode is **FTPS explicit** (default, port 21), **FTPS implicit** (port 990) or **plain FTP**. **Test connection** signs in, opens the folder and writes and removes a probe file; saving signs in too.
+1. Add an FTP / FTPS integration with host, port, security mode, user name, password and an optional folder under the login folder. The mode is **FTPS explicit** (default, port 21), **FTPS implicit** (port 990) or **plain FTP**. **Test connection** signs in, opens the folder and writes and removes a probe file; saving signs in and opens the folder.
 2. Plain FTP is refused unless **Allow plain FTP** is ticked: the password and every file then cross the network unencrypted. Prefer FTPS.
 3. Leaving the password blank when editing keeps the saved one only for the same host, port, user name and TLS state. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
 4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
 **Security notes**
+- FTPS checks the server certificate against the system root certificates. A self-signed or expired certificate is refused (the test shows a TLS error), so the connection is protected against a man in the middle; use a certificate from a trusted CA.
 - The address a server announces for the data connection (PASV) is ignored; data always goes to the host you configured, so a server cannot point rM Shelf at another machine.
 - FTP has no atomic "create only if missing". An upload goes to a hidden file, then is renamed to the first free name after a check; a file created by someone else in the instant between check and rename can be replaced.
 
