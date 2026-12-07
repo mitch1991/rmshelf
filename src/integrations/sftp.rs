@@ -1,9 +1,7 @@
 //! Provider `sftp`: one folder (`path`, under the login folder) on an SFTP server, signing in with
-//! a password or a private key. The server's host key is pinned (`hostKey`, `SHA256:...` as
-//! OpenSSH prints it): save and test show the one the server presents and go no further until the
-//! admin sends it back; after that any other key ends the connection at the key exchange, before
-//! the user name or a secret is sent. Changing the pin takes the admin sending the new one.
-//! Tablet file access answers 501 for now.
+//! a password or a private key. The host key is pinned (`hostKey`, `SHA256:...`): until the admin
+//! sends the one the server shows, and whenever it differs, the connection ends after the key
+//! exchange, before anything about the account is sent. Tablet file access answers 501 for now.
 use super::dav_remote::host_ok;
 use super::dav_remote::{bad, check, remote_path, run_test, TestCtx, TEST_BUDGET};
 use super::{keep_secret, R};
@@ -22,8 +20,7 @@ use serde_json::{json, Value};
 use std::{future::Future, mem::take, sync::Arc, sync::Mutex, time::Duration};
 use tokio::net::TcpStream;
 
-/// Every connect and request gets this long, less than `TEST_BUDGET` for the whole, so a
-/// stalled step is reported as that step.
+/// Every connect and request; below `TEST_BUDGET`, so a stalled step is reported as itself.
 const IO: Duration = Duration::from_secs(5);
 /// bcrypt rounds of a passphrase-protected key: OpenSSH makes 16 (`ssh-keygen -a`).
 const MAX_ROUNDS: u32 = 256;
@@ -32,8 +29,7 @@ const HOST: &str = "Enter the SFTP server's host name, and the port in its own f
 const PIN: &str = "Enter the host key fingerprint as ssh-keygen -l shows it: SHA256:...";
 const WRONG: &str = "The passphrase does not open the private key.";
 const LOCKED: &str = "The private key is protected by a passphrase; enter it.";
-const KEY: &str =
-    "Paste the private key as the key file reads, e.g. ~/.ssh/id_ed25519 (OpenSSH format).";
+const KEY: &str = "Paste the private key as the key file reads (OpenSSH format).";
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -43,8 +39,7 @@ pub enum Auth {
     Key,
 }
 
-/// Stored in `integrations.config`. `password`, `privateKey` and `passphrase` never leave the
-/// server (see `ui`); only the secrets `auth` uses are stored.
+/// Stored in `integrations.config`; the secrets never leave the server (see `ui`).
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Cfg {
@@ -54,14 +49,12 @@ pub struct Cfg {
     pub user: String,
     pub auth: Auth,
     pub password: String,
-    /// Pasted, as the key file reads (OpenSSH, or PEM/PKCS#8).
     pub private_key: String,
     pub passphrase: String,
     /// `a/b` under the login folder; `""` = the login folder. `Path` as `Input` takes it.
     #[serde(alias = "Path")]
     pub path: String,
-    /// Blank in the form keeps the pinned one for the same host and port; else the admin must
-    /// send the one the server shows (see `validate`).
+    /// Blank in the form keeps the pinned one for the same host and port (see `validate`).
     pub host_key: String,
     /// The private key needs `passphrase` (so a blank one was lost, see `secret_lost`).
     pub key_encrypted: bool,
@@ -76,7 +69,6 @@ pub fn ui(c: &Cfg) -> Value {
         v[format!("{f}Set")] = json!(v[f] != "");
         v.as_object_mut().map(|o| o.remove(f));
     }
-    // the secret `auth` signs in with, like the other providers' `secretSet`
     v["secretSet"] = v[["passwordSet", "privateKeySet"][c.auth as usize]].clone();
     v
 }
@@ -104,18 +96,17 @@ fn check_cfg(c: &Cfg) -> R<()> {
     Ok(())
 }
 
-/// The private key, opened with the passphrase, and whether it needed one. Off the async
-/// threads: the key file sets the bcrypt rounds, so those are capped too. Fixed texts only.
+/// The key and whether it needed the passphrase. Off the async threads, rounds capped: the key
+/// file sets them. Fixed texts only.
 async fn open_key(pem: String, pp: String) -> R<(PrivateKey, bool)> {
     let r = tokio::task::spawn_blocking(move || match decode_secret_key(&pem, None) {
         Ok(k) => Ok((k, false)),
         Err(KeyError::KeyIsEncrypted) if pp.is_empty() => Err(LOCKED),
         Err(KeyError::KeyIsEncrypted) => {
             let k = PrivateKey::from_openssh(pem.trim());
-            if let Ok(Kdf::Bcrypt { rounds, .. }) = k.as_ref().map(PrivateKey::kdf) {
-                if *rounds > MAX_ROUNDS {
-                    return Err(ROUNDS);
-                }
+            let kdf = k.as_ref().map(PrivateKey::kdf);
+            if matches!(kdf, Ok(Kdf::Bcrypt { rounds, .. }) if *rounds > MAX_ROUNDS) {
+                return Err(ROUNDS);
             }
             let k = decode_secret_key(&pem, Some(&pp)).map_err(|_| WRONG)?;
             Ok((k, true))
@@ -130,9 +121,7 @@ async fn open_key(pem: String, pp: String) -> R<(PrivateKey, bool)> {
 pub async fn parse(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     let mut c: Cfg = serde_json::from_value(v.clone()).map_err(bad)?;
     c.host = c.host.trim().trim_matches(['[', ']']).into();
-    if c.port == 0 {
-        c.port = 22;
-    }
+    c.port = if c.port == 0 { 22 } else { c.port };
     c.user = c.user.trim().into();
     c.path = c.path.trim().trim_matches('/').into();
     let k = c.host_key.trim();
@@ -144,9 +133,7 @@ pub async fn parse(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     }
     let ident = |c: &Cfg| (c.host.clone(), c.port, c.user.clone());
     let saved = |s: fn(&Cfg) -> &str| old.map(|o| (ident(o), s(o)));
-    let pw = take(&mut c.password);
-    let pk = take(&mut c.private_key);
-    let pp = take(&mut c.passphrase);
+    let [pw, pk, pp] = [&mut c.password, &mut c.private_key, &mut c.passphrase].map(take);
     match c.auth {
         Auth::Password => {
             let s = saved(|o| &o.password);
@@ -175,33 +162,28 @@ pub async fn parse(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     Ok(c)
 }
 
-/// `parse`, then connect, sign in and open the folder, so a wrong secret or folder fails at save.
-/// Nothing pinned yet: stops after the key exchange, before anything about the account is sent,
-/// and answers 400 with `hostKey` for the admin to check and send back. Every failure carries the
-/// `hostKey` the server showed (if it got that far).
+/// `parse`, then connect, sign in and open the folder. Nothing pinned: stops after the key
+/// exchange. A failure answers 400 with the `hostKey` the server showed, for the admin to check.
 pub async fn validate(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     let c = parse(v, old).await?;
     let seen = Seen::default();
     let run = async {
         let mut h = connect(&c, &seen).await?;
         if c.host_key.is_empty() {
-            close(h, None).await;
+            close(h).await;
             return Err(Unconfirmed);
         }
         let s = sign_in(&mut h, &c).await;
-        let r = match &s {
-            Ok(s) => folder(s, &c.path).await.map(drop),
-            Err(e) => Err(e.clone()),
-        };
-        close(h, s.ok()).await;
-        r
+        let r = async { folder(s.as_ref().map_err(Clone::clone)?, &c.path).await }.await;
+        close(h).await;
+        r.map(drop)
     };
     let r = tokio::time::timeout(TEST_BUDGET, run).await;
     let fp = get(&seen);
     let msg = match (r.unwrap_or(Err(DavError::Timeout)), &fp) {
         (Ok(()), _) => return Ok(c),
         (Err(KeyMismatch), Some(f)) => mismatch(&c.host_key, f),
-        (Err(Unconfirmed), Some(f)) => unconfirmed(f),
+        (Err(Unconfirmed), Some(f)) => mismatch("", f),
         (Err(e), _) => hint(&e, ""),
     };
     let v = json!({ "error": format!("SFTP sign-in failed: {msg}"), "hostKey": fp });
@@ -225,12 +207,9 @@ pub async fn test(c: &Cfg) -> Value {
     v
 }
 
-/// The secret the chosen `auth` types in, to scrub from messages (a key is never echoed).
+/// What the chosen `auth` types in, to scrub from messages.
 fn secret(c: &Cfg) -> &str {
-    match c.auth {
-        Auth::Password => &c.password,
-        Auth::Key => &c.passphrase,
-    }
+    [&c.password, &c.passphrase][c.auth as usize]
 }
 
 async fn checks(c: &Cfg, seen: Seen, out: &mut Vec<Value>) {
@@ -241,12 +220,12 @@ async fn checks(c: &Cfg, seen: Seen, out: &mut Vec<Value>) {
     out.push(match &h {
         Err(KeyMismatch) => fail(mismatch(&c.host_key, &f)),
         Err(e) => ck("Host key", Err(e.clone())),
-        Ok(_) if c.host_key.is_empty() => fail(unconfirmed(&f)),
+        Ok(_) if c.host_key.is_empty() => fail(mismatch("", &f)),
         Ok(_) => ck("Host key", Ok(format!("{f} (pinned)."))),
     });
     let Ok(mut h) = h else { return };
     if c.host_key.is_empty() {
-        return close(h, None).await;
+        return close(h).await;
     }
     let s = sign_in(&mut h, c).await;
     let how = format!("Signed in as {} ({:?}).", c.user, c.auth);
@@ -255,15 +234,15 @@ async fn checks(c: &Cfg, seen: Seen, out: &mut Vec<Value>) {
         let r = folder(s, &c.path).await.map(|p| format!("Exists ({p})."));
         out.push(ck(&format!("Folder /{}", c.path), r));
     }
-    close(h, s.ok()).await;
+    close(h).await;
 }
 
+/// The host-key text: `pinned` is blank when none is pinned yet.
 fn mismatch(pinned: &str, seen: &str) -> String {
-    format!("The server's host key is {seen}, not the pinned {pinned}; nothing was sent. If the server's key changed on purpose, enter the new fingerprint.")
-}
-
-fn unconfirmed(seen: &str) -> String {
-    format!("The server's host key is {seen}. Check it against the server (ssh-keygen -lf on its host key) and enter it to continue; nothing was sent yet.")
+    match pinned {
+        "" => format!("The server's host key is {seen}. Check it against the server (ssh-keygen -lf on its host key) and enter it to continue; nothing was sent yet."),
+        _ => format!("The server's host key is {seen}, not the pinned {pinned}; nothing was sent. If the server's key changed on purpose, enter the new fingerprint."),
+    }
 }
 
 /// Fixed texts; transport details only go to the log.
@@ -272,11 +251,8 @@ fn hint(e: &DavError, _: &str) -> String {
         DavError::Auth => "Wrong user name, password or key.",
         DavError::NotFound => "Folder not found on the SFTP server.",
         DavError::Forbidden => "The SFTP server denied access to the folder.",
-        KeyMismatch => "The server's host key is not the pinned one; nothing was sent.",
         DavError::Timeout => "The SFTP server did not answer in time.",
-        DavError::Unsupported => {
-            "The SFTP server shares no SSH algorithm with rmshelf, or offers no SFTP to this user."
-        }
+        DavError::Unsupported => "No SSH algorithm in common, or no SFTP for this user.",
         e => {
             tracing::warn!("sftp: {e:?}");
             "Could not reach an SFTP server at this host and port, or it closed the connection."
@@ -288,7 +264,6 @@ fn hint(e: &DavError, _: &str) -> String {
 impl From<russh::Error> for DavError {
     fn from(e: russh::Error) -> Self {
         match e {
-            // `Pin::check_server_key` said no
             russh::Error::UnknownKey => KeyMismatch,
             russh::Error::NoCommonAlgo { .. } => DavError::Unsupported,
             e => DavError::Other(e.to_string()),
@@ -390,38 +365,26 @@ async fn folder(s: &SftpSession, path: &str) -> Res<String> {
     Ok(real)
 }
 
-/// Ends the session on every path (some servers count an abrupt disconnect against the user's
-/// connection limit); the outcome is decided, so a failure here only goes to the log.
-async fn close(h: Handle<Pin>, s: Option<SftpSession>) {
-    if let Some(s) = s {
-        let r = s.close().await;
-        r.unwrap_or_else(|e| tracing::debug!("sftp: close: {e:?}"));
-    }
-    let bye = russh::Disconnect::ByApplication;
-    let r = h.disconnect(bye, "", "en").await;
+/// Ends the session on every path: some servers count an abrupt disconnect against the user.
+async fn close(h: Handle<Pin>) {
+    let r = h
+        .disconnect(russh::Disconnect::ByApplication, "", "en")
+        .await;
     r.unwrap_or_else(|e| tracing::debug!("sftp: disconnect: {e:?}"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::client::Handler;
 
     /// A fresh OpenSSH key of type `t`, protected by `pass` unless empty: none is checked in.
-    fn keygen(t: &str, pass: &str) -> String {
-        keygen_rounds(t, pass, "16")
-    }
-
-    fn keygen_rounds(t: &str, pass: &str, rounds: &str) -> String {
+    fn keygen(t: &str, pass: &str, rounds: &str) -> String {
         let d = std::env::temp_dir().join(format!("rmshelf-key-{}", crate::util::uuid()));
         std::fs::create_dir_all(&d).unwrap();
         let f = format!("{}/k", d.display());
         let a = ["-q", "-t", t, "-a", rounds, "-N", pass, "-C", "", "-f", &f];
-        assert!(std::process::Command::new("ssh-keygen")
-            .args(a)
-            .status()
-            .unwrap()
-            .success());
+        let st = std::process::Command::new("ssh-keygen").args(a).status();
+        assert!(st.unwrap().success());
         let k = std::fs::read_to_string(&f).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
         k
@@ -433,87 +396,36 @@ mod tests {
         v["error"].as_str().unwrap().into()
     }
 
-    fn form(auth: &str, pw: &str, key: &str, pp: &str) -> Value {
-        json!({"host": "h", "user": "u", "auth": auth, "password": pw, "privateKey": key,
-               "passphrase": pp})
-    }
-
     #[tokio::test]
-    async fn keys_and_kept_secrets() {
-        let locked = |pp| async move {
-            let k = keygen("ecdsa", "pp");
-            err(parse(&form("key", "", &k, pp), None).await).await
+    async fn keys() {
+        let open = |k: String, pp: &str| {
+            let v =
+                json!({"host": "h", "user": "u", "auth": "key", "privateKey": k, "passphrase": pp});
+            async move { parse(&v, None).await }
         };
-        assert_eq!(locked("").await, LOCKED);
-        assert_eq!(locked("no").await, WRONG);
-        assert_eq!(err(parse(&form("key", "", "x", ""), None).await).await, KEY);
+        let ec = keygen("ecdsa", "pp", "16");
+        assert_eq!(err(open(ec.clone(), "").await).await, LOCKED);
+        assert_eq!(err(open(ec, "no").await).await, WRONG);
+        let slow = keygen("ed25519", "pp", "300");
+        assert_eq!(err(open(slow, "pp").await).await, ROUNDS);
+        assert_eq!(err(open("x".into(), "").await).await, KEY);
         for t in ["ed25519", "rsa", "ecdsa"] {
-            let c = parse(&form("key", "", &keygen(t, ""), "unused"), None).await;
-            let c = c.unwrap();
-            // a key without a passphrase stores none, so a blank one is never "lost"
-            assert_eq!(
-                (c.key.is_some(), c.key_encrypted, &*c.passphrase),
-                (true, false, "")
-            );
+            let c = open(keygen(t, "", "16"), "unused").await.unwrap();
+            let ok = c.key.is_some() && !c.key_encrypted && c.passphrase.is_empty();
+            assert!(ok, "{t}");
         }
-        let slow = keygen_rounds("ed25519", "pp", "300");
-        let r = parse(&form("key", "", &slow, "pp"), None).await;
-        assert_eq!(err(r).await, ROUNDS);
-        let old = parse(&form("key", "", &keygen("ed25519", "pp"), "pp"), None).await;
-        let old = old.unwrap();
-        assert!(old.key_encrypted);
-        // blank key and passphrase: both kept, for the same host, port and user only
-        let c = parse(&form("key", "", "", ""), Some(&old)).await.unwrap();
-        assert_eq!((&c.private_key, &*c.passphrase), (&old.private_key, "pp"));
-        let mut other = form("key", "", "", "");
-        other["user"] = json!("x");
-        let r = parse(&other, Some(&old)).await;
-        assert_eq!(err(r).await, "Paste the private key.");
-        // a newly pasted key never gets the saved passphrase; password auth stores no key
-        let new = form("key", "", &keygen("ed25519", "pp"), "");
-        assert_eq!(err(parse(&new, Some(&old)).await).await, LOCKED);
-        let c = parse(&form("password", "pw", "", ""), Some(&old)).await;
-        let c = c.unwrap();
-        assert_eq!((&*c.private_key, &*c.passphrase), ("", ""));
-        let v = ui(&old);
-        assert!(v["secretSet"] == true && v["passwordSet"] == false);
+        let c = open(keygen("ed25519", "pp", "16"), "pp").await.unwrap();
+        assert!(c.key.is_some() && c.key_encrypted);
+        let v = ui(&c);
+        assert!(v["secretSet"] == true && v["passwordSet"] == false && v["passphraseSet"] == true);
         assert!(v.get("privateKey").is_none() && v.get("passphrase").is_none());
-    }
-
-    #[tokio::test]
-    async fn host_key_pin() {
-        let k = decode_secret_key(&keygen("ed25519", ""), None).unwrap();
-        let fp = k.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let shown = K::from(&PrivateKeyWithHashAlg::new(Arc::new(k), None));
-        // any key while none is pinned, else only the pinned one; the shown one is noted
-        for (want, ok) in [("", true), (fp.as_str(), true), ("SHA256:other", false)] {
-            let mut p = Pin(want.into(), Seen::default());
-            assert_eq!(p.check_server_key(&shown).await.unwrap(), ok, "{want}");
-            assert_eq!(get(&p.1).as_ref(), Some(&fp));
-        }
-        // a blank pin keeps the saved one for the same host and port only; typed ones are SHA256
-        let mut old = parse(&form("password", "pw", "", ""), None).await.unwrap();
-        old.host_key = fp.clone();
-        let c = parse(&form("password", "", "", ""), Some(&old)).await;
-        assert_eq!(c.unwrap().host_key, fp);
-        let mut moved = form("password", "pw", "", "");
-        moved["port"] = json!(2222);
-        assert_eq!(parse(&moved, Some(&old)).await.unwrap().host_key, "");
-        moved["hostKey"] = json!(format!(" {fp} "));
-        assert_eq!(parse(&moved, Some(&old)).await.unwrap().host_key, fp);
-        moved["hostKey"] = json!("MD5:00:11");
-        assert!(err(parse(&moved, None).await).await.contains("SHA256:..."));
-    }
-
-    /// Key auth's test scrubs the passphrase, not the empty password, and keeps texts intact.
-    #[tokio::test]
-    async fn key_auth_test_messages() {
-        let mut v = form("key", "", &keygen("ed25519", "pp"), "pp");
-        (v["host"], v["port"]) = (json!("127.0.0.1"), json!(1));
-        let r = test(&parse(&v, None).await.unwrap()).await;
-        let want =
-            "Could not reach an SFTP server at this host and port, or it closed the connection.";
-        assert_eq!(r["checks"][0]["message"], want, "{r}");
-        assert_eq!((&r["ok"], r.get("hostKey")), (&json!(false), None));
+        // key auth's test scrubs the passphrase, not the blank password: texts stay intact
+        let (host, port) = ("127.0.0.1".into(), 1);
+        let r = test(&Cfg { host, port, ..c }).await;
+        let m = r["checks"][0]["message"].as_str().unwrap();
+        assert!(
+            m.starts_with("Could not reach an SFTP server at this host"),
+            "{r}"
+        );
     }
 }

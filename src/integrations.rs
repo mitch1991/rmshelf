@@ -338,17 +338,19 @@ impl Kind {
                 let u = i.cfg["url"].as_str()?;
                 Some(format!("{:?} webdav {u:?} path {:?}", i.name, i.path))
             }
-            Kind::Ftp | Kind::Sftp => {
+            Kind::Ftp => {
                 let c = &i.cfg;
-                // FTP's TLS mode, SFTP's sign-in method
-                let m = c["mode"].as_str().or(c["auth"].as_str())?;
+                let (h, m) = (c["host"].as_str()?, c["mode"].as_str()?);
                 Some(format!(
-                    "{:?} {} {:?} port {} {m} path {:?}",
-                    i.name,
-                    i.provider,
-                    c["host"].as_str()?,
-                    c["port"],
-                    i.path
+                    "{:?} ftp {h:?} port {} {m} path {:?}",
+                    i.name, c["port"], i.path
+                ))
+            }
+            Kind::Sftp => {
+                let (c, n, p) = (&i.cfg, &i.name, &i.path);
+                Some(format!(
+                    "{n:?} sftp {} port {} {} path {p:?}",
+                    c["host"], c["port"], c["auth"]
                 ))
             }
         }
@@ -527,8 +529,8 @@ fn warn_once(k: String) -> bool {
     s.get_or_insert_with(Default::default).insert(k)
 }
 
-/// `true` when a stored secret was there but could not be decrypted (`open_secrets` blanked it):
-/// a required one is never blank in a valid saved config.
+/// `true` when a stored secret was there but could not be decrypted (`open_secrets` blanked it).
+/// A required one (`required_secrets`) is never blank in a valid saved config.
 fn secret_lost(provider: &str, cfg: &Value) -> bool {
     let f = Kind::of(provider).map_or(&[][..], |k| k.required_secrets(cfg));
     f.iter().any(|f| cfg[*f].as_str().is_none_or(str::is_empty))
