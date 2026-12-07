@@ -16,16 +16,19 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub struct Dav {
     http: reqwest::Client,
-    /// `{server}/remote.php/dav/files/{user}/`
+    /// `{server}/remote.php/dav/files/{user}/`; for `plain`, the URL itself
     files: Url,
+    /// `None` for `plain`: a generic server has neither, so no call can reach them by mistake.
+    nc: Option<NcUrls>,
+    user: String,
+    pass: String,
+}
+
+struct NcUrls {
     /// `{server}/remote.php/dav/`
     dav: Url,
     /// `{server}/remote.php/dav/trashbin/{user}/trash/`
     trash: Url,
-    user: String,
-    pass: String,
-    /// `false` for `plain`: no `dav`/`trash` endpoints there.
-    nextcloud: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +48,8 @@ pub enum DavError {
     /// Refused to DELETE: the trash bin app is off, so the file would be gone for good.
     NoTrash,
     Status(u16),
+    /// A Nextcloud-only call (user ID, trash bin) on a generic WebDAV server.
+    Unsupported,
     /// Transport or parse failure, already scrubbed.
     Other(String),
 }
@@ -64,6 +69,7 @@ impl std::fmt::Display for DavError {
             DavError::Timeout => "Nextcloud did not answer in time",
             DavError::NoTrash => "the Nextcloud trash bin is disabled; nothing was deleted",
             DavError::Status(s) => return write!(f, "Nextcloud answered {s}"),
+            DavError::Unsupported => "not supported by this WebDAV server",
             DavError::Other(m) => m,
         })
     }
@@ -123,20 +129,26 @@ impl Dav {
                 .push("");
             Ok::<_, DavError>(u)
         };
-        Ok(Dav {
+        let nc = NcUrls {
             dav: root(&[])?,
-            files: root(&["files", user])?,
             trash: root(&["trashbin", user, "trash"])?,
+        };
+        Ok(Dav {
+            files: root(&["files", user])?,
+            nc: Some(nc),
             http: client(pass)?,
             user: user.into(),
             pass: pass.into(),
-            nextcloud: true,
         })
     }
 
     /// A generic WebDAV server: `url` itself is the files root. Only file calls work; the
     /// Nextcloud-only ones (`user_id`, trash bin) fail.
     pub fn plain(url: &str, user: &str, pass: &str) -> Res<Dav> {
+        // Basic auth (RFC 7617) splits user and password at the first `:`
+        if user.is_empty() || user.contains(':') || user.chars().any(char::is_control) {
+            return Err(DavError::Other(format!("invalid user {user:?}")));
+        }
         let mut files = server_url(url, "WebDAV")?;
         files
             .path_segments_mut()
@@ -144,19 +156,21 @@ impl Dav {
             .pop_if_empty()
             .push("");
         Ok(Dav {
-            dav: files.clone(),
-            trash: files.clone(),
             files,
+            nc: None,
             http: client(pass)?,
             user: user.into(),
             pass: pass.into(),
-            nextcloud: false,
         })
     }
 
-    fn nextcloud_only(&self) -> Res<()> {
-        let no = || DavError::Other("only available on Nextcloud".into());
-        self.nextcloud.then_some(()).ok_or_else(no)
+    /// `false` for a `plain` Dav.
+    pub fn is_nextcloud(&self) -> bool {
+        self.nc.is_some()
+    }
+
+    fn nc(&self) -> Res<&NcUrls> {
+        self.nc.as_ref().ok_or(DavError::Unsupported)
     }
 
     /// `url` would silently drop `.`/`..` (`a/../x` → `a/x`, another file), so they are refused.
@@ -272,10 +286,9 @@ impl Dav {
     }
 
     pub async fn user_id(&self) -> Res<String> {
-        self.nextcloud_only()?;
         const Q: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
         let hs = [("Depth", "0"), ("Content-Type", "application/xml")];
-        let r = self.send("PROPFIND", self.dav.clone(), &hs, Some(Q.into()));
+        let r = self.send("PROPFIND", self.nc()?.dav.clone(), &hs, Some(Q.into()));
         let xml = self.multistatus(r.await?).await?;
         principal(&xml).ok_or_else(|| bad_answer(&"no current-user-principal"))
     }
@@ -355,15 +368,13 @@ impl Dav {
 
     /// Trash bin entries; `path` is the name inside the trash. `NotFound` when the app is disabled.
     pub async fn trash(&self) -> Res<Vec<Entry>> {
-        self.nextcloud_only()?;
-        let mut v = self.propfind(&self.trash, "", 1, TRASH_PROPS).await?;
+        let mut v = self.propfind(&self.nc()?.trash, "", 1, TRASH_PROPS).await?;
         v.retain(|e| !e.path.is_empty());
         Ok(v)
     }
 
     pub async fn trash_enabled(&self) -> Res<bool> {
-        self.nextcloud_only()?;
-        match self.propfind(&self.trash, "", 0, TRASH_PROPS).await {
+        match self.propfind(&self.nc()?.trash, "", 0, TRASH_PROPS).await {
             Err(DavError::NotFound) => Ok(false),
             r => r.map(|_| true),
         }
@@ -371,8 +382,7 @@ impl Dav {
 
     /// Removes one trash bin entry (by its trash name) for good.
     pub async fn trash_purge(&self, name: &str) -> Res<()> {
-        self.nextcloud_only()?;
-        self.send("DELETE", Self::item(&self.trash, name)?, &[], None)
+        self.send("DELETE", Self::item(&self.nc()?.trash, name)?, &[], None)
             .await
             .map(drop)
     }

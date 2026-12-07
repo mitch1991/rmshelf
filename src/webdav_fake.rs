@@ -1,5 +1,7 @@
 //! In-process fake of Nextcloud's WebDAV (files + trash bin) for tests: fileids, etags, the
 //! conditional headers, `Overwrite: F`, a trash bin that can be switched off, a redirecting path.
+//! Under `PLAIN` the same files act as a generic WebDAV server at its weakest: no `oc:` props or
+//! headers, and `If-None-Match` ignored (`Overwrite: F` on MOVE is still honoured).
 //! Shared by the client tests and, later, the provider and sync engine tests.
 use crate::webdav::Dav;
 use axum::body::{to_bytes, Body};
@@ -122,6 +124,11 @@ fn href(prefix: &str, path: &str) -> String {
 }
 
 fn entry(href: &str, n: &Node, extra: &str) -> String {
+    entry_as(href, n, extra, true)
+}
+
+/// `nc`: with Nextcloud's `oc:` props.
+fn entry_as(href: &str, n: &Node, extra: &str, nc: bool) -> String {
     let (rt, len) = match &n.data {
         None => ("<d:collection/>".to_string(), String::new()),
         Some(d) => (
@@ -129,14 +136,19 @@ fn entry(href: &str, n: &Node, extra: &str) -> String {
             format!("<d:getcontentlength>{}</d:getcontentlength>", d.len()),
         ),
     };
+    let oc = match nc {
+        true => format!(
+            "<oc:fileid>{}</oc:fileid><oc:permissions>RGDNVW</oc:permissions>",
+            n.fileid
+        ),
+        false => String::new(),
+    };
     format!(
         "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype>\
          <d:getetag>{}</d:getetag>{len}<d:getlastmodified>Sat, 05 Dec 2026 10:00:00 GMT</d:getlastmodified>\
-         <oc:fileid>{}</oc:fileid><oc:permissions>RGDNVW</oc:permissions>{extra}</d:prop>\
-         <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+         {oc}{extra}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         esc(href),
         esc(&n.etag),
-        n.fileid
     )
 }
 
@@ -225,8 +237,9 @@ fn trash(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str) -> Response {
 fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, pre: &str, p: &str, data: Vec<u8>) -> Response {
     let hdr = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let cur = fs.nodes.get(p).cloned();
+    let nc = pre != PLAIN;
     if hdr("if-match").is_some_and(|e| cur.as_ref().is_none_or(|c| c.etag != e))
-        || (hdr("if-none-match") == Some("*") && cur.is_some())
+        || (nc && hdr("if-none-match") == Some("*") && cur.is_some())
     {
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
@@ -236,13 +249,13 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, pre: &str, p: &str, data: Vec<u
             let Some(n) = cur else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let mut out = entry(&href(pre, p), &n, "");
+            let mut out = entry_as(&href(pre, p), &n, "", nc);
             if hdr("depth") == Some("1") && n.data.is_none() {
                 let kids = fs
                     .nodes
                     .iter()
                     .filter(|(k, _)| !k.is_empty() && parent(k) == p);
-                out.extend(kids.map(|(k, c)| entry(&href(pre, k), c, "")));
+                out.extend(kids.map(|(k, c)| entry_as(&href(pre, k), c, "", nc)));
             }
             multistatus(out)
         }
@@ -259,10 +272,12 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, pre: &str, p: &str, data: Vec<u
             let n = fs.node(Some(data), cur.as_ref().map(|c| c.fileid));
             fs.nodes.insert(p.into(), n.clone());
             fs.touch(p);
-            written(
-                &n,
-                cur.map_or(StatusCode::CREATED, |_| StatusCode::NO_CONTENT),
-            )
+            let s = cur.map_or(StatusCode::CREATED, |_| StatusCode::NO_CONTENT);
+            if nc {
+                written(&n, s)
+            } else {
+                s.into_response()
+            }
         }
         "MKCOL" if cur.is_some() => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         "MKCOL" if !parent_ok(fs, p) => StatusCode::CONFLICT.into_response(),
@@ -292,7 +307,10 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, pre: &str, p: &str, data: Vec<u
             }
             fs.touch(p);
             fs.touch(&to);
-            written(&fs.nodes[&to], StatusCode::CREATED)
+            match nc {
+                true => written(&fs.nodes[&to], StatusCode::CREATED),
+                false => StatusCode::CREATED.into_response(),
+            }
         }
         "DELETE" => {
             let moved = take(fs, p);

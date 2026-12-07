@@ -81,31 +81,6 @@ pub(super) fn remote_path(p: &str, who: &str) -> Result<String, Response> {
     Ok(p.into())
 }
 
-/// Server URL as typed → `http(s)://host[/path]` without a trailing `/`; clear text only as
-/// `local_host` allows.
-pub(super) fn server_url(raw: &str, insecure_ok: bool, who: &str) -> R<String> {
-    let u = Url::parse(raw.trim()).map_err(|_| {
-        bad(format!(
-            "Enter the {who} URL, e.g. https://cloud.example.com."
-        ))
-    })?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-    {
-        return Err(bad(format!(
-            "The {who} URL must be http(s)://host[/path], without a user name."
-        )));
-    }
-    if u.scheme() == "http" && !insecure_ok && !local_host(&u) {
-        return Err(bad("Use https:// or allow clear-text http explicitly."));
-    }
-    Ok(u.as_str().trim_end_matches('/').into())
-}
-
 fn overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
@@ -130,7 +105,23 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let sync = Settings::merge(&mut v, old.map(|o| &o.sync)).map_err(bad)?;
     let mut c: Cfg = serde_json::from_value(v).map_err(bad)?;
     c.sync = sync;
-    c.url = server_url(&c.url, c.allow_insecure_http, "Nextcloud")?;
+    let u = Url::parse(c.url.trim())
+        .map_err(|_| bad("Enter the Nextcloud URL, e.g. https://cloud.example.com."))?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
+        return Err(bad(
+            "The Nextcloud URL must be http(s)://host[/path], without a user name.",
+        ));
+    }
+    if u.scheme() == "http" && !c.allow_insecure_http && !local_host(&u) {
+        return Err(bad("Use https:// or allow clear-text http explicitly."));
+    }
+    c.url = u.as_str().trim_end_matches('/').into();
     c.user = c.user.trim().into();
     if c.user.is_empty() || c.user.chars().any(char::is_control) {
         return Err(bad("Enter the Nextcloud user name."));
@@ -257,7 +248,7 @@ pub(super) async fn probe(
         r = dav.remove(&p, None).await;
     }
     if let Err(e) = r {
-        tracing::warn!("nextcloud test: removing {p}: {e}");
+        tracing::warn!("connection test: removing {p}: {e}");
         return Ok(format!("Writable, but could not remove {}.", base(&p)));
     }
     gone.push(p);
@@ -324,11 +315,13 @@ fn upstream(who: &str, e: DavError) -> Response {
         }
         DavError::Timeout => (504, format!("{who} did not answer in time")),
         DavError::Tls => (502, format!("{who} TLS certificate is not trusted")),
+        DavError::Unsupported => (501, format!("not supported by {who}")),
         DavError::Redirect(_) | DavError::Status(_) | DavError::NoTrash | DavError::Other(_) => {
             (502, format!("{who} is unreachable"))
         }
     };
-    tracing::warn!("{who}: {e}");
+    // the variant, not `Display`: those texts are worded for Nextcloud
+    tracing::warn!("{who}: {e:?}");
     err_json(code, msg)
 }
 
@@ -448,6 +441,7 @@ impl Remote {
     fn sweep(&self) {
         for e in std::fs::read_dir(&self.tmp).into_iter().flatten().flatten() {
             let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+            // the name predates the webdav provider; kept so older leftovers are still swept
             if e.file_name().to_string_lossy().starts_with("nc-upload-")
                 && age.is_ok_and(|a| a.is_ok_and(|a| a > STALE))
             {
@@ -487,18 +481,14 @@ impl Remote {
         self.sweep();
         let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
         let size = spool(&tmp.0, body, false).await?;
+        if !self.dav.is_nextcloud() {
+            return self.put_moved(&tmp.0, size, (dir, stem, ext), &taken).await;
+        }
         // the free name comes from the listing, so the body is sent once; If-None-Match only
-        // guards against a file created in between, and then the folder is listed again. A
-        // generic server may ignore If-None-Match: then a file created by someone else between
-        // the listing and the PUT is overwritten, a short window WebDAV offers no way to close.
+        // guards against a file created in between, and then the folder is listed again
         for _ in 0..3 {
             let name = candidates(stem, ext).find(|n| !taken.contains(n));
-            let name = name.ok_or_else(too_many_names)?;
-            let path = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
+            let path = join(dir, &name.ok_or_else(too_many_names)?);
             let f = tokio::fs::File::open(&tmp.0).await.map_err(e500)?;
             match self.dav.put(&path, Put::New, size, f.into()).await {
                 Ok(_) => return Ok((format!("/{path}"), size)),
@@ -507,6 +497,39 @@ impl Remote {
             }
         }
         Err(err_json(409, "the folder keeps changing; try again"))
+    }
+
+    /// Upload to a generic server, which may ignore `If-None-Match` on PUT: the body goes to a
+    /// fresh hidden name first and is then renamed with `MOVE` + `Overwrite: F` (RFC 4918), which
+    /// refuses a taken name on the server side, so a file created meanwhile is never replaced.
+    async fn put_moved(
+        &self,
+        tmp: &std::path::Path,
+        size: u64,
+        (dir, stem, ext): (&str, &str, &str),
+        taken: &[String],
+    ) -> R<(String, u64)> {
+        let part = join(dir, &format!(".rmshelf-upload-{}", uuid()));
+        let f = tokio::fs::File::open(tmp).await.map_err(e500)?;
+        let put = self.dav.put(&part, Put::New, size, f.into()).await;
+        put.map_err(|e| self.up(e))?;
+        let mut r = Err(too_many_names());
+        for name in candidates(stem, ext).filter(|n| !taken.contains(n)) {
+            let path = join(dir, &name);
+            match self.dav.mv(&part, &path, None).await {
+                Ok(_) => return Ok((format!("/{path}"), size)),
+                Err(DavError::Precondition) => continue,
+                Err(e) => {
+                    r = Err(self.up(e));
+                    break;
+                }
+            }
+        }
+        // the part file is ours (fresh UUID): no trash bin needed to remove it
+        if let Err(e) = self.dav.remove(&part, None).await {
+            tracing::warn!("{}: removing {part}: {e}", self.who);
+        }
+        r
     }
 }
 
@@ -547,6 +570,48 @@ impl Provider for Nextcloud {
         self.check(dir)?;
         self.r.put_new(dir, stem, ext, body).await
     }
+}
+
+/// `n` in folder `dir` (`""` = the files root).
+fn join(dir: &str, n: &str) -> String {
+    match dir {
+        "" => n.to_string(),
+        _ => format!("{dir}/{n}"),
+    }
+}
+
+/// Uploads to a generic server (If-None-Match ignored) go through a hidden part file and
+/// `MOVE` + `Overwrite: F`: a file created after the listing is skipped, never replaced.
+#[tokio::test]
+async fn generic_upload_never_overwrites() {
+    use crate::webdav_fake::{Fake, PASS, PLAIN, USER};
+    let f = Fake::start().await;
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/a.pdf", Some(b"old"));
+    let url = format!("{}{PLAIN}", f.url);
+    let dav = Dav::plain(&url, USER, PASS).unwrap();
+    let tmp = std::env::temp_dir().join(format!("rmshelf-dav-{}", uuid()));
+    let r = Remote {
+        dav,
+        who: "WebDAV server",
+        tmp: tmp.clone(),
+    };
+    // someone else's file appears between the listing and the rename
+    f.fs.lock().unwrap().before = Some(("MOVE", |fs| fs.put("Books/a (2).pdf", Some(b"them"))));
+    let body = futures::stream::iter([Ok(bytes::Bytes::from_static(b"new"))]).boxed();
+    let got = r.put_new("Books", "a", "pdf", body).await.unwrap();
+    assert_eq!(got, ("/Books/a (3).pdf".to_string(), 3));
+    for (p, want) in [
+        ("a.pdf", "old"),
+        ("a (2).pdf", "them"),
+        ("a (3).pdf", "new"),
+    ] {
+        let n = f.get(&format!("Books/{p}")).unwrap();
+        assert_eq!(n.data.unwrap(), want.as_bytes(), "{p}");
+    }
+    let fs = f.fs.lock().unwrap();
+    assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload-")));
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
