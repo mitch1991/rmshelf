@@ -234,18 +234,20 @@ impl Db {
             "UPDATE integrations SET name = ?3, provider = ?4, config = ?5 WHERE user_id = ?1 AND id = ?2",
             params![uid, id, name, provider, cfg],
         )?;
-        let keep = serde_json::to_string(keep).unwrap_or_default();
-        for t in ["nc_sync", "nc_sync_runs"] {
+        if n == 1 {
+            let keep = serde_json::to_string(keep).unwrap_or_default();
+            for t in ["nc_sync", "nc_sync_runs"] {
+                tx.execute(
+                    &format!("DELETE FROM {t} WHERE integration_id = ?1 AND mapping_id NOT IN (SELECT value FROM json_each(?2))"),
+                    params![id, keep],
+                )?;
+            }
+            // a skipped folder hides what has no row below it: list everything again under new settings
             tx.execute(
-                &format!("DELETE FROM {t} WHERE integration_id = ?1 AND ?2 = 1 AND mapping_id NOT IN (SELECT value FROM json_each(?3))"),
-                params![id, n as i64, keep],
+                "UPDATE nc_sync SET remote_etag = NULL WHERE integration_id = ?1 AND kind = 'folder'",
+                params![id],
             )?;
         }
-        // a skipped folder hides what has no row below it: list everything again under new settings
-        tx.execute(
-            "UPDATE nc_sync SET remote_etag = NULL WHERE integration_id = ?1 AND ?2 = 1 AND kind = 'folder'",
-            params![id, n as i64],
-        )?;
         tx.commit()?;
         Ok(n == 1)
     }

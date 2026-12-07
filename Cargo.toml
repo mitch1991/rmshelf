@@ -19,7 +19,7 @@ httpdate = "1"
 jsonwebtoken = "9"
 lopdf = { version = "0.48", default-features = false }
 percent-encoding = "2"
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 qrcodegen = "1.8"
 quick-xml = "0.41"
 rand = "0.8"

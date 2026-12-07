@@ -103,21 +103,6 @@ jobs:
           image=$(sed -n 's/^IMAGE=${IMAGE:-\(.*\)}$/\1/p' scripts/remote-fs-test.sh)
           docker rmi -f "$image" || true
 
-  audit:
-    name: cargo audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      # pinned: a new cargo-audit must not change what fails a build. Also covers the russh/ssh-key release candidates.
-      - run: cargo install cargo-audit --version 0.23.0 --locked
-      # ignores and their reasons live in .cargo/audit.toml
-      - run: cargo audit --deny warnings
-      - name: cleanup
-        if: always()
-        run: rm -rf ~/.cargo/registry ~/.cargo/git ~/.cargo/advisory-db ~/.cargo/bin/cargo-audit
-
   scripts:
     name: scripts
     runs-on: ubuntu-latest

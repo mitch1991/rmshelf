@@ -1,0 +1,31 @@
+name: audit
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    paths: [Cargo.toml, Cargo.lock, .cargo/audit.toml, .github/workflows/audit.yml]
+  schedule:
+    # new advisories show up on an unchanged lockfile, so master is re-checked daily
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # pinned prebuilt binary: a new cargo-audit must not change what fails a build.
+      # --deny warnings also covers the russh/ssh-key release candidates; ignores live in .cargo/audit.toml
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit --deny warnings
+      # nothing stays on the runner; hosted runners are discarded anyway, this is for self-hosted ones
+      - name: cleanup
+        if: always()
+        run: rm -rf ~/.cargo/registry ~/.cargo/git ~/.cargo/advisory-db ~/.cargo/bin/cargo-audit
