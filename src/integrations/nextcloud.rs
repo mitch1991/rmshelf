@@ -126,9 +126,10 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     if c.user.is_empty() || c.user.chars().any(char::is_control) {
         return Err(bad("Enter the Nextcloud user name."));
     }
-    let saved = old.filter(|o| o.url == c.url && o.user == c.user);
-    let saved = saved.map(|o| o.app_password.as_str());
-    c.app_password = keep_secret(c.app_password, saved, "Enter an app password.")?;
+    let new = std::mem::take(&mut c.app_password);
+    let saved = old.map(|o| ((&o.url, &o.user), o.app_password.as_str()));
+    let missing = "Enter an app password.";
+    c.app_password = keep_secret(new, (&c.url, &c.user), saved, missing)?;
     if c.mappings.is_empty() {
         return Err(bad("Add at least one folder mapping."));
     }

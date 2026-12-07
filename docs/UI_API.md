@@ -348,8 +348,9 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
   - non-admin POST/PUT → `403 {"error":"Only an admin can add or change a directory integration."}`;
     non-admin `GET /integrations/root` → `403 {"error":"forbidden"}`.
   - another provider (not `localfs`, `nextcloud`) → `501 {"error":"provider not supported"}`, also on
-    `PUT` of a saved row whose provider this build does not know; such a row is still listed
-    and can be deleted.
+    any `PUT` of a saved row whose provider this build does not know (e.g. written by a newer
+    version), even one naming a known provider, so its config is never dropped; such a row is
+    still listed and can be deleted.
   - empty name → `400 {"error":"Name is required."}`.
   - bad path (absolute, `..`, outside the root after symlinks) → `400 {"error":"Pick a folder inside the root. Do not use .. or start with /."}`.
 - `path` empty = the root itself. A missing folder is created (only under the checked part).
