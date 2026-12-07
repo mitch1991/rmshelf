@@ -1,17 +1,21 @@
-//! Code shared by the `nextcloud` and `webdav` providers: tablet file access (`Remote`), server
-//! URL and folder checks, error texts for the tablet, the connection-test probe and runner.
+//! Code shared by the remote providers: for `nextcloud` and `webdav` the tablet file access
+//! (`Remote`), server URL and folder checks, the connection-test probe; for all of them (`ftp`
+//! and `sftp` too) error texts for the tablet, the test runner, the transfer limits and the
+//! upload spooling helpers.
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{TmpFile, UploadStream, R};
 use crate::util::*;
-use crate::webdav::{Dav, DavError, Entry, Put};
+use crate::webdav::{Dav, DavError, Entry, Put, Res};
 use crate::St;
 use axum::response::Response;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use reqwest::Url;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The "did not answer" text of the connection test, from `TEST_BUDGET`.
 pub(super) fn budget_text(who: &str) -> String {
@@ -157,6 +161,111 @@ pub(super) async fn probe(
     Ok("Exists and is writable.".into())
 }
 
+/// The slowest transfer rate allowed on top of `BUDGET` (see `limit`), in bytes per second.
+const MIN_RATE: u64 = 16 << 10;
+
+/// Longest a transfer of `size` bytes may take in all: a server that trickles data cannot hold
+/// the request and its connections open for as long as it likes.
+pub(super) fn limit(size: u64) -> Duration {
+    BUDGET + Duration::from_secs(size / MIN_RATE)
+}
+
+pub(super) fn other(e: impl std::fmt::Display) -> DavError {
+    DavError::Other(e.to_string())
+}
+
+/// `f` within `BUDGET`, its error as the tablet's response (`map_err`); a timeout goes through
+/// `map_err` too, so the server's name comes from one place.
+pub(super) async fn timed<T>(
+    map_err: impl Fn(DavError) -> Response,
+    f: impl Future<Output = Res<T>>,
+) -> R<T> {
+    match tokio::time::timeout(BUDGET, f).await {
+        Ok(r) => r.map_err(map_err),
+        Err(_) => Err(map_err(DavError::Timeout)),
+    }
+}
+
+/// Spools `body` to a new file `{prefix}-upload-<uuid>.tmp` in `tmp_dir` and returns it with its
+/// size. Files a crash left behind (`TmpFile` never dropped) are swept first, whoever made them.
+pub(super) async fn spool_tmp(
+    tmp_dir: &std::path::Path,
+    prefix: &str,
+    body: UploadStream,
+) -> R<(TmpFile, u64)> {
+    tokio::fs::create_dir_all(tmp_dir).await.map_err(e500)?;
+    sweep(tmp_dir).await;
+    let tmp = TmpFile(tmp_dir.join(format!("{prefix}-upload-{}.tmp", uuid())));
+    let size = spool(&tmp.0, body, false).await?;
+    Ok((tmp, size))
+}
+
+/// Removes spool files older than any live upload.
+async fn sweep(dir: &std::path::Path) {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !(name.contains("-upload-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let age = e
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed());
+        if age.is_ok_and(|a| a.is_ok_and(|a| a > STALE)) {
+            if let Err(x) = tokio::fs::remove_file(e.path()).await {
+                tracing::warn!("removing stale spool file {name}: {x}");
+            }
+        }
+    }
+}
+
+/// The spooled upload body of a remote provider: spooled before connecting (a session could idle
+/// out while the tablet sends), then stored by `store` in its own task that owns the spool file.
+/// A tablet that disconnects drops this future, and what `store` left half-written on the server
+/// must still be removed. Returns the stored path and the size.
+pub(super) async fn spool_store<F, Fut>(
+    tmp_dir: &std::path::Path,
+    prefix: &str,
+    body: UploadStream,
+    (dir, stem, ext): (&str, &str, &str),
+    store: F,
+) -> R<(String, u64)>
+where
+    F: FnOnce(TmpFile, u64, (String, String, String)) -> Fut + Send + 'static,
+    Fut: Future<Output = R<String>> + Send,
+{
+    let (tmp, size) = spool_tmp(tmp_dir, prefix, body).await?;
+    let names = (dir.to_string(), stem.to_string(), ext.to_string());
+    let task = tokio::spawn(async move { store(tmp, size, names).await });
+    let name = task.await.map_err(e500)??;
+    Ok((format!("/{}", join(dir, &name)), size))
+}
+
+/// The spool file `tmp` into `w`, each write given `wait`; a failed write is `map_err`. `w` is not
+/// closed: how a transfer ends differs per protocol.
+pub(super) async fn copy_spooled(
+    tmp: &std::path::Path,
+    w: &mut (impl AsyncWrite + Unpin),
+    wait: Duration,
+    map_err: fn(std::io::Error) -> DavError,
+) -> Res<()> {
+    let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut buf).await.map_err(other)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let r = tokio::time::timeout(wait, w.write_all(&buf[..n])).await;
+        r.map_err(|_| DavError::Timeout)?.map_err(map_err)?;
+    }
+}
+
 /// A WebDAV error → a fixed-text response for the tablet, naming the server `who`; the details
 /// only go to the log.
 pub(super) fn upstream(who: &str, e: DavError) -> Response {
@@ -190,7 +299,7 @@ pub(super) fn join(dir: &str, n: &str) -> String {
     }
 }
 
-/// A whole tablet request (a deep browse is many PROPFINDs) gets this long.
+/// A whole tablet request (a deep browse is many listings, a download's start) gets this long.
 const BUDGET: Duration = Duration::from_secs(30);
 
 /// Temp files a crash left behind (`TmpFile` never dropped) are older than any live upload.
@@ -231,13 +340,9 @@ impl Remote {
     }
 
     pub(super) async fn timed<T>(&self, f: impl std::future::Future<Output = R<T>>) -> R<T> {
-        let late = |_| {
-            Err(err_json(
-                504,
-                format!("{} did not answer in time", self.who),
-            ))
-        };
-        tokio::time::timeout(BUDGET, f).await.unwrap_or_else(late)
+        tokio::time::timeout(BUDGET, f)
+            .await
+            .unwrap_or_else(|_| Err(self.up(DavError::Timeout)))
     }
 
     /// `rel` (its own entry, which must be a folder) and its children. `Dav::list` already
@@ -278,17 +383,6 @@ impl Remote {
         Ok(kids.iter().map(|e| base(&e.path).to_string()).collect())
     }
 
-    fn sweep(&self) {
-        for e in std::fs::read_dir(&self.tmp).into_iter().flatten().flatten() {
-            let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
-            // the name predates the webdav provider; kept so older leftovers are still swept
-            if e.file_name().to_string_lossy().starts_with("nc-upload-")
-                && age.is_ok_and(|a| a.is_ok_and(|a| a > STALE))
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
     pub(super) async fn meta(&self, rel: &str) -> R<FileMeta> {
         let v = self.timed(async { self.dav.list(rel, 0).await.map_err(|e| self.up(e)) });
         let v = v.await?;
@@ -317,10 +411,7 @@ impl Remote {
         // before spooling: a file id or a missing folder fails without writing the body to disk
         let mut taken = self.timed(self.names(dir)).await?;
         // WebDAV needs the length up front (see `Dav::put`), so the body is spooled first
-        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
-        self.sweep();
-        let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
-        let size = spool(&tmp.0, body, false).await?;
+        let (tmp, size) = spool_tmp(&self.tmp, "nc", body).await?;
         if !self.dav.is_nextcloud() {
             return self.put_moved(&tmp.0, size, (dir, stem, ext), &taken).await;
         }

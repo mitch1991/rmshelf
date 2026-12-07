@@ -3,12 +3,11 @@
 //! sends the one the server shows, and whenever it differs, the connection ends after the key
 //! exchange, before anything about the account is sent. Each tablet request opens its own
 //! connection, and every path it names is resolved by the server and must stay in the folder.
-use super::dav_remote::{bad, base, check, host_ok, join, remote_path, run_test, upstream};
-use super::dav_remote::{TestCtx, TEST_BUDGET};
-use super::ftp::{limit, other};
-use super::{candidates, keep_secret, mime, spool, too_many_names, ByteStream, FileMeta, Folder};
+use super::dav_remote::{self, bad, base, check, host_ok, join, remote_path, run_test};
+use super::dav_remote::{copy_spooled, limit, spool_store, upstream, TestCtx, TEST_BUDGET};
+use super::{candidates, keep_secret, mime, too_many_names, ByteStream, FileMeta, Folder};
 use super::{Provider, TmpFile, UploadStream, R};
-use crate::util::{e500, err_json, sha256_hex, uuid};
+use crate::util::{e500, err_json, sha256_hex};
 use crate::webdav::DavError::{Precondition as Unconfirmed, Tls as KeyMismatch};
 use crate::webdav::{DavError, Res};
 use crate::St;
@@ -41,8 +40,6 @@ const PIN: &str = "Enter the host key fingerprint as ssh-keygen -l shows it: SHA
 const WRONG: &str = "The passphrase does not open the private key.";
 const LOCKED: &str = "The private key is protected by a passphrase; enter it.";
 const KEY: &str = "Paste the private key as the key file reads (OpenSSH format).";
-/// A whole browse, or the start of a download (a deep browse is many listings).
-const BUDGET: Duration = Duration::from_secs(30);
 const WHO: &str = "SFTP server";
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
@@ -395,12 +392,8 @@ fn up(e: DavError) -> axum::response::Response {
     }
 }
 
-/// `f` within `BUDGET`, its error as the tablet's response.
 async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
-    match tokio::time::timeout(BUDGET, f).await {
-        Ok(r) => r.map_err(up),
-        Err(_) => Err(err_json(504, format!("{WHO} did not answer in time"))),
-    }
+    dav_remote::timed(up, f).await
 }
 
 /// One signed-in connection; `root` is the configured folder as the server resolves it. Dropped on
@@ -561,15 +554,7 @@ impl Session {
 /// `tmp` into `f`, which is closed at the end. russh_sftp sends writes without waiting for each
 /// answer, so a slow link is not held to one chunk per round trip.
 async fn copy(tmp: &std::path::Path, f: &mut File) -> Res<()> {
-    let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
-    let mut buf = vec![0; 64 << 10];
-    loop {
-        let n = src.read(&mut buf).await.map_err(other)?;
-        if n == 0 {
-            break;
-        }
-        io(async { f.write_all(&buf[..n]).await.map_err(wrote) }).await?;
-    }
+    copy_spooled(tmp, f, IO, wrote).await?;
     io(async { f.shutdown().await.map_err(wrote) }).await
 }
 
@@ -735,16 +720,11 @@ impl Provider for Sftp {
         body: UploadStream,
     ) -> R<(String, u64)> {
         let c = self.cfg().await?;
-        // spooled before connecting: the session could idle out while the tablet sends
-        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
-        let tmp = TmpFile(self.tmp.join(format!("sftp-upload-{}.tmp", uuid())));
-        let size = spool(&tmp.0, body, false).await?;
-        // its own task, which owns the spool file: a tablet that disconnects drops this future,
-        // and a half-written file on the server must still be removed
-        let (d, n, e) = (dir.to_string(), stem.to_string(), ext.to_string());
-        let task = tokio::spawn(async move { store(&c, &tmp, size, (&d, &n, &e)).await });
-        let name = task.await.map_err(e500)??;
-        Ok((format!("/{}", join(dir, &name)), size))
+        let names = (dir, stem, ext);
+        let store = move |tmp: TmpFile, size, (d, n, e): (String, String, String)| async move {
+            store(&c, &tmp, size, (&d, &n, &e)).await
+        };
+        spool_store(&self.tmp, "sftp", body, names, store).await
     }
 }
 

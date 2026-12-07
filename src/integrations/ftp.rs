@@ -1,9 +1,9 @@
 //! Provider `ftp`: tablet file access to one folder (`path`, under the login folder) on an FTP
 //! server. FTPS (explicit `AUTH TLS`, or implicit) by default; plain FTP sends the password in
 //! clear text, so it needs `allowInsecureFtp`. Each tablet request opens its own connection.
-use super::dav_remote::{bad, base, budget_text, host_ok, join, remote_path, run_test, upstream};
-use super::dav_remote::{TestCtx, TEST_BUDGET};
-use super::{candidates, keep_secret, mime, spool, too_many_names, ByteStream, FileMeta, Folder};
+use super::dav_remote::{self, bad, base, budget_text, host_ok, join, remote_path, run_test};
+use super::dav_remote::{copy_spooled, limit, other, spool_store, upstream, TestCtx, TEST_BUDGET};
+use super::{candidates, keep_secret, mime, too_many_names, ByteStream, FileMeta, Folder};
 use super::{Provider, TmpFile, UploadStream, R};
 use crate::util::*;
 use crate::webdav::{DavError, Res};
@@ -22,7 +22,7 @@ use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream as Conn};
 use suppaftp::tokio::{AsyncRustlsStream, TransferStream};
 use suppaftp::types::FileType;
 use suppaftp::FtpError;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
@@ -30,11 +30,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 const IO: Duration = Duration::from_secs(10);
 const HOST: &str = "Enter the FTP server's host name, and the port in its own field.";
 const CTL: &str = "The user name and password must not contain control characters.";
-/// A whole browse, or the start of a download (a deep browse is many listings).
-const BUDGET: Duration = Duration::from_secs(30);
 const WHO: &str = "FTP server";
-/// The slowest transfer rate allowed on top of `BUDGET` (see `limit`), in bytes per second.
-const MIN_RATE: u64 = 16 << 10;
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "kebab-case")]
@@ -228,16 +224,6 @@ fn write_denied(e: DavError) -> DavError {
     }
 }
 
-/// Longest a transfer of `size` bytes may take in all: a server that trickles data cannot hold
-/// the request and both connections open for as long as it likes.
-pub(super) fn limit(size: u64) -> Duration {
-    BUDGET + Duration::from_secs(size / MIN_RATE)
-}
-
-pub(super) fn other(e: impl std::fmt::Display) -> DavError {
-    DavError::Other(e.to_string())
-}
-
 async fn io<T>(f: impl Future<Output = Result<T, FtpError>>) -> Res<T> {
     let r = tokio::time::timeout(IO, f).await;
     r.map_err(|_| DavError::Timeout)?.map_err(DavError::from)
@@ -425,16 +411,7 @@ impl Session {
     ) -> Res<Option<String>> {
         let t = io(self.f.put_with_stream(self.abs(part))).await;
         let mut t = t.map_err(write_denied)?;
-        let mut f = tokio::fs::File::open(tmp).await.map_err(other)?;
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            let n = f.read(&mut buf).await.map_err(other)?;
-            if n == 0 {
-                break;
-            }
-            let w = tokio::time::timeout(IO, t.write_all(&buf[..n])).await;
-            w.map_err(|_| DavError::Timeout)?.map_err(other)?;
-        }
+        copy_spooled(tmp, &mut t, IO, other).await?;
         io(t.finish()).await?;
         // RNTO replaces an existing file on many servers and FTP has no "only if absent": the name
         // comes from one listing and is checked again just before the rename. A file created
@@ -485,12 +462,8 @@ fn body(s: Session, t: TransferStream<AsyncRustlsStream>, size: u64) -> ByteStre
     st.boxed()
 }
 
-/// `f` within `BUDGET`, its error as the tablet's response.
 async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
-    match tokio::time::timeout(BUDGET, f).await {
-        Ok(r) => r.map_err(|e| upstream(WHO, e)),
-        Err(_) => Err(err_json(504, format!("{WHO} did not answer in time"))),
-    }
+    dav_remote::timed(|e| upstream(WHO, e), f).await
 }
 
 /// The server side of an upload: the folder must exist (else 404), the spooled body goes to a
@@ -585,17 +558,12 @@ impl Provider for Ftp {
         ext: &str,
         body: UploadStream,
     ) -> R<(String, u64)> {
-        // spooled before connecting: the control connection could idle out while the tablet sends
-        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
-        let tmp = TmpFile(self.tmp.join(format!("ftp-upload-{}.tmp", uuid())));
-        let size = spool(&tmp.0, body, false).await?;
-        // its own task, which owns the spool file: a tablet that disconnects drops this future,
-        // and the hidden part file on the server must still be removed
         let c = self.c.clone();
-        let (d, n, e) = (dir.to_string(), stem.to_string(), ext.to_string());
-        let task = tokio::spawn(async move { store(&c, &tmp, size, (&d, &n, &e)).await });
-        let name = task.await.map_err(e500)??;
-        Ok((format!("/{}", join(dir, &name)), size))
+        let names = (dir, stem, ext);
+        let store = move |tmp: TmpFile, size, (d, n, e): (String, String, String)| async move {
+            store(&c, &tmp, size, (&d, &n, &e)).await
+        };
+        spool_store(&self.tmp, "ftp", body, names, store).await
     }
 }
 
