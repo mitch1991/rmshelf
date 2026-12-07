@@ -10,11 +10,26 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+/// The "did not answer" text of the connection test, from `TEST_BUDGET`.
+pub(super) fn budget_text(who: &str) -> String {
+    format!(
+        "{who} did not answer within {} seconds.",
+        TEST_BUDGET.as_secs()
+    )
+}
+
 /// The whole connection test gets this long; what finished before is still reported.
 pub(super) const TEST_BUDGET: Duration = Duration::from_secs(10);
 
 /// Fixed texts for a failed check, worded for the check `name`.
 pub(super) type Hint = fn(&DavError, &str) -> String;
+
+/// What `run_test` needs besides the checks: the server's name, its secret to scrub, its texts.
+pub(super) struct TestCtx<'a> {
+    pub who: &'a str,
+    pub secret: &'a str,
+    pub hint: Hint,
+}
 
 /// One entry of the connection test's `checks`; the message never carries `secret`.
 pub(super) fn check(secret: &str, hint: Hint, name: &str, r: crate::webdav::Res<String>) -> Value {
@@ -29,12 +44,21 @@ pub(super) fn check(secret: &str, hint: Hint, name: &str, r: crate::webdav::Res<
 /// Runs `checks` for `TEST_BUDGET`; what finished before is still reported, plus a timeout entry
 /// named `who`. Result: `{"ok", "checks": [{"name", "ok", "message"}]}`.
 pub(super) async fn run_test<C>(
-    (who, secret, hint): (&str, &str, Hint),
+    ctx: TestCtx<'_>,
+    cfg: &C,
+    checks: impl for<'a> FnOnce(&'a C, &'a mut Vec<Value>) -> BoxFuture<'a, ()>,
+) -> Value {
+    run_within(TEST_BUDGET, ctx, cfg, checks).await
+}
+
+async fn run_within<C>(
+    budget: Duration,
+    TestCtx { who, secret, hint }: TestCtx<'_>,
     cfg: &C,
     checks: impl for<'a> FnOnce(&'a C, &'a mut Vec<Value>) -> BoxFuture<'a, ()>,
 ) -> Value {
     let mut out = vec![];
-    let done = tokio::time::timeout(TEST_BUDGET, checks(cfg, &mut out)).await;
+    let done = tokio::time::timeout(budget, checks(cfg, &mut out)).await;
     if done.is_err() {
         out.push(check(secret, hint, who, Err(DavError::Timeout)));
     }
@@ -123,7 +147,8 @@ pub(super) async fn probe(
     Ok("Exists and is writable.".into())
 }
 
-/// `up` for the server named `who`.
+/// A WebDAV error → a fixed-text response for the tablet, naming the server `who`; the details
+/// only go to the log.
 pub(super) fn upstream(who: &str, e: DavError) -> Response {
     let (code, msg) = match e {
         DavError::NotFound => return nf(),
@@ -162,4 +187,37 @@ fn clear_text_only_to_local_hosts() {
     assert!(yes.split(' ').all(local), "{yes}");
     let no = "cloud.example.com 169.254.169.254 [fe80::1] 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
     assert!(!no.split(' ').any(local), "{no}");
+}
+
+#[tokio::test]
+async fn test_run_keeps_finished_checks_on_timeout() {
+    let hint: Hint = |_, _| "slow".into();
+    let ctx = TestCtx {
+        who: "Srv",
+        secret: "s3cret",
+        hint,
+    };
+    fn checks<'a>(_: &'a (), out: &'a mut Vec<Value>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            out.push(json!({ "name": "A", "ok": true, "message": "" }));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+    }
+    let r = run_within(Duration::from_millis(50), ctx, &(), checks).await;
+    assert_eq!(r["ok"], false);
+    let names: Vec<_> = r["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["name"])
+        .collect();
+    assert_eq!(names, ["A", "Srv"]);
+}
+
+#[test]
+fn check_scrubs_the_secret() {
+    let hint: Hint = |_, _| "failed with s3cret inside".into();
+    let c = check("s3cret", hint, "Sign in", Err(DavError::Auth));
+    assert_eq!(c["ok"], false);
+    assert!(!c["message"].as_str().unwrap().contains("s3cret"));
 }

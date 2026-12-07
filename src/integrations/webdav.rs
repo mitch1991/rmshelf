@@ -2,7 +2,8 @@
 //! `Dav` is rooted at that folder, so every path the tablet sends stays inside it; the listing and
 //! upload logic is the one Nextcloud uses (`nextcloud::Remote`).
 use super::dav_remote::{self, bad, probe, remote_path, run_test, server_url, upstream};
-use super::dav_remote::{Hint, TEST_BUDGET};
+use super::dav_remote::{budget_text, TestCtx, TEST_BUDGET};
+// TODO(A2d): `Remote` moves into `dav_remote`; the generic provider should not import nextcloud.
 use super::nextcloud::Remote;
 use super::{keep_secret, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
 use crate::util::*;
@@ -83,7 +84,11 @@ fn folder(c: &Cfg) -> crate::webdav::Res<Dav> {
 /// Connection test for the admin form, shaped like Nextcloud's: sign in (the URL answers WebDAV
 /// for this user), then the folder exists and takes a write (a probe is created and deleted).
 pub async fn test(c: &Cfg) -> Value {
-    let who = ("WebDAV", c.password.as_str(), hint as Hint);
+    let who = TestCtx {
+        who: "WebDAV",
+        secret: &c.password,
+        hint,
+    };
     run_test(who, c, |c, out| Box::pin(checks(c, out))).await
 }
 
@@ -120,7 +125,7 @@ fn hint(e: &DavError, name: &str) -> String {
         }
         DavError::Forbidden => "The WebDAV server denied access.",
         DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
-        DavError::Timeout => "The WebDAV server did not answer within 10 seconds.",
+        DavError::Timeout => return budget_text("The WebDAV server"),
         DavError::Redirect(s) => {
             return format!("The WebDAV server redirects ({s}); use the final URL.")
         }

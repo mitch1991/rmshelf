@@ -3,7 +3,7 @@
 //! `remotePath` as a top-level folder; ids encode the real Nextcloud path, nothing outside the
 //! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
 use super::dav_remote::{self, bad, base, join, probe, remote_path, run_test, server_url};
-use super::dav_remote::{upstream, Hint};
+use super::dav_remote::{budget_text, upstream, TestCtx, TEST_BUDGET};
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{keep_secret, Provider, TmpFile, UploadStream, R};
 use crate::ncsync::Settings;
@@ -59,7 +59,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let mut c = parse(v, old)?;
     let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
-    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
+    let id = tokio::time::timeout(TEST_BUDGET, login.user_id()).await;
     let id = id.unwrap_or(Err(DavError::Timeout));
     c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
     // the ID becomes a URL segment: refuse here what the real client would refuse later
@@ -138,7 +138,11 @@ pub fn kept_mappings(old: &Cfg, new: &Cfg) -> Vec<String> {
 /// and takes a write. `{"ok", "checks": [{"name", "ok", "message"}]}`; messages never carry the
 /// app password.
 pub async fn test(c: &Cfg) -> Value {
-    let who = ("Nextcloud", c.app_password.as_str(), hint as Hint);
+    let who = TestCtx {
+        who: "Nextcloud",
+        secret: &c.app_password,
+        hint,
+    };
     run_test(who, c, |c, out| Box::pin(checks(c, out))).await
 }
 
@@ -202,7 +206,7 @@ fn hint(e: &DavError, name: &str) -> String {
         }
         DavError::Forbidden => "Nextcloud denied access.",
         DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
-        DavError::Timeout => "Nextcloud did not answer within 10 seconds.",
+        DavError::Timeout => return budget_text("Nextcloud"),
         DavError::NoTrash => "The trash bin app is disabled; rmshelf deletes nothing there.",
         DavError::Redirect(_) => return e.to_string(),
         e => {
