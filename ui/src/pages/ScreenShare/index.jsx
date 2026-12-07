@@ -124,6 +124,9 @@ function parseMessage(data) {
   }
 }
 
+const DISCONNECT_GRACE_MS = 5000;
+const MAX_OFFER_TIMEOUTS = 3;
+
 const STATUS = {
   WAITING: "waiting",
   CONNECTING: "connecting",
@@ -217,8 +220,12 @@ export default function ScreenShare() {
   const dcRef = useRef(null);
   const roomIdRef = useRef(null);
   const tabletClientIdRef = useRef(null);
+  const disconnectTimerRef = useRef(null);
+  const offerTimeoutsRef = useRef(0);
 
   const cleanup = useCallback(() => {
+    clearTimeout(disconnectTimerRef.current);
+    disconnectTimerRef.current = null;
     dcRef.current = null;
     if (pcRef.current) {
       pcRef.current.close();
@@ -294,15 +301,6 @@ export default function ScreenShare() {
           const buf = new ArrayBuffer(header.length + 2);
           new Uint8Array(buf).set(header);
           dc.send(buf);
-          pc.getStats().then(stats => {
-            stats.forEach(s => {
-              if (s.type === "candidate-pair" && s.state === "succeeded") {
-                const local = stats.get(s.localCandidateId);
-                const remote = stats.get(s.remoteCandidateId);
-                console.log("[screenshare] peer:", remote?.address, s.nominated ? "(active)" : "");
-              }
-            });
-          });
         };
 
         dc.onmessage = (e) => {
@@ -378,18 +376,29 @@ export default function ScreenShare() {
       // The SDP answer already contains our ICE info for LAN connectivity.
       pc.onicecandidate = () => {};
 
-      pc.oniceconnectionstatechange = () =>
+      // "disconnected" is often transient (brief network hiccup), so give it a
+      // grace period to recover before tearing the connection down.
+      const teardown = () => {
+        // A stale peer must not tear down the connection that replaced it.
+        if (pcRef.current !== pc) return;
+        cleanup();
+        if (!disconnectedRef.current) {
+          setStatus(STATUS.WAITING);
+        }
+      };
 
       pc.onconnectionstatechange = () => {
-
-        if (
-          pc.connectionState === "failed" ||
-          pc.connectionState === "disconnected"
-        ) {
-          cleanup();
-          if (!disconnectedRef.current) {
-            setStatus(STATUS.WAITING);
-          }
+        if (pc.connectionState !== "disconnected") {
+          clearTimeout(disconnectTimerRef.current);
+          disconnectTimerRef.current = null;
+        }
+        if (pc.connectionState === "failed") {
+          teardown();
+        } else if (pc.connectionState === "disconnected" && disconnectTimerRef.current === null) {
+          disconnectTimerRef.current = setTimeout(() => {
+            // Skip if this connection was already replaced or closed.
+            if (pcRef.current === pc && pc.connectionState === "disconnected") teardown();
+          }, DISCONNECT_GRACE_MS);
         }
       };
 
@@ -403,8 +412,20 @@ export default function ScreenShare() {
       setStatus(STATUS.CONNECTING);
 
       const offerRes = await api("offer");
+      if (offerRes.status === 504) {
+        // The tablet didn't answer in time; back off and retry a few times
+        // before giving up so a stale room can't loop forever.
+        offerTimeoutsRef.current += 1;
+        if (offerTimeoutsRef.current >= MAX_OFFER_TIMEOUTS) {
+          throw new Error("Tablet isn't responding. Check that screen sharing is active on it, then reconnect.");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000 * 2 ** offerTimeoutsRef.current));
+        setStatus(STATUS.WAITING);
+        return;
+      }
       if (!offerRes.ok) throw new Error("Failed to get offer from device");
 
+      offerTimeoutsRef.current = 0;
       const data = await offerRes.json();
       roomIdRef.current = data.roomId;
 
@@ -455,7 +476,7 @@ export default function ScreenShare() {
         });
       }
 
-      await api(`room/${data.roomId}/answer`, {
+      const answerRes = await api(`room/${data.roomId}/answer`, {
         method: "POST",
         body: JSON.stringify({
           targetClientId: offerMsg.clientId,
@@ -465,11 +486,16 @@ export default function ScreenShare() {
           },
         }),
       });
+      if (!answerRes.ok) {
+        throw new Error(`Failed to send answer to device (HTTP ${answerRes.status})`);
+      }
     } catch (e) {
+      console.error("[screenshare] join failed:", e);
+      cleanup();
       setErrorMsg(e.message);
       setStatus(STATUS.ERROR);
     }
-  }, [setupPeerConnection]);
+  }, [setupPeerConnection, cleanup]);
 
   useEffect(() => {
     if (status !== STATUS.WAITING) return;
@@ -506,6 +532,7 @@ export default function ScreenShare() {
 
   const reconnect = () => {
     disconnectedRef.current = false;
+    offerTimeoutsRef.current = 0;
     setStatus(STATUS.WAITING);
   };
 
