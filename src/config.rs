@@ -18,6 +18,18 @@ fn var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// `true` turns it on; anything but `true`/`false` warns, so a typo does not silently leave it off.
+fn flag(k: &str) -> bool {
+    match var(k).as_deref().map(str::trim) {
+        Some("true") => true,
+        None | Some("false") => false,
+        Some(_) => {
+            tracing::warn!("{k} must be true or false, treating it as false");
+            false
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Config {
         let port = var("PORT").and_then(|p| p.parse().ok()).unwrap_or(3100);
@@ -57,7 +69,7 @@ impl Config {
             storage_url,
             host,
             ice_servers: ice_servers(var("ICE_SERVERS").as_deref()),
-            screenshare: var("SCREENSHARE").is_some_and(|v| v.trim() == "true"),
+            screenshare: flag("SCREENSHARE"),
         }
     }
 }
@@ -77,11 +89,16 @@ pub fn ice_servers(raw: Option<&str>) -> Vec<serde_json::Value> {
             None
         }
     });
-    let servers = parsed
-        .unwrap_or_else(|| vec![serde_json::json!({"urls": ["stun:stun.l.google.com:19302"]})]);
+    let default = || vec![serde_json::json!({"url": "stun:stun.l.google.com:19302"})];
+    let Some(servers) = parsed else {
+        return default();
+    };
     let mut out = vec![];
     for s in servers {
-        let Value::Object(o) = s else { continue };
+        let Value::Object(o) = s else {
+            tracing::warn!("ICE_SERVERS: an entry that is not an object was skipped");
+            continue;
+        };
         let urls: Vec<Value> = ["url", "urls"]
             .iter()
             .flat_map(|k| match &o.get(*k) {
@@ -104,6 +121,10 @@ pub fn ice_servers(raw: Option<&str>) -> Vec<serde_json::Value> {
             );
             out.push(Value::Object(e));
         }
+    }
+    if out.is_empty() {
+        tracing::warn!("ICE_SERVERS has no usable entry, using the default STUN server");
+        return default();
     }
     out
 }

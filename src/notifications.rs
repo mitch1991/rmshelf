@@ -94,9 +94,13 @@ fn frame(uid: &str, src: &str, event: &str, payload: &Value) -> String {
 }
 
 /// Screen share signaling to device `to`, or to all the user's other devices when `to` is None.
-/// A JSON object payload gets `sourceDeviceID` added; anything else is sent as `{sourceDeviceID}` only.
+/// Signaling is always a JSON object (it gets `sourceDeviceID` added); anything else is not relayed,
+/// only kept in the room for the web viewer.
 pub fn screenshare_message(st: &St, uid: &str, src: &str, to: Option<&str>, payload: &Value) {
-    let mut p = payload.as_object().cloned().unwrap_or_default();
+    let Some(mut p) = payload.as_object().cloned() else {
+        tracing::debug!("screenshare: payload from {src} is not an object, not relayed");
+        return;
+    };
     p.insert("sourceDeviceID".into(), src.into());
     let m = frame(uid, src, "ScreenshareMessage", &Value::Object(p));
     match to {

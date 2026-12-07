@@ -239,7 +239,7 @@ after `POST /api/v1/sync-complete`, after `POST /doc/v{1,2}/files`, and after we
 | Event | `data` (standard base64 of JSON) |
 |---|---|
 | `ScreenshareRoomCreated` | `{"roomId":<uuid>}`, to the user's other devices after a room is created or restored by keepalive |
-| `ScreenshareMessage` | the signaling payload (an object) plus `"sourceDeviceID"`. After a broadcast: to the user's other devices, with a `{"payload":…}` envelope unwrapped. After a direct message: to `targetClientId`'s sockets only |
+| `ScreenshareMessage` | the signaling payload plus `"sourceDeviceID"` (only object payloads are relayed). After a broadcast: to the user's other devices, with a `{"payload":…}` envelope unwrapped. After a direct message: to `targetClientId`'s sockets only |
 
 ---
 
@@ -657,20 +657,22 @@ also relayed to the user's devices over the notifications websocket (5.3).
 | `POST /screenshare/v1/rooms/join-active` | `200` `{"roomId","clients","iceServers"}` (the caller's newest room), or `404 {"error":"no active room"}` |
 | `GET /screenshare/v1/rooms/:id` | `200` `{"roomId","createdAt","clients"}`, or `404 {"error":"room not found"}` |
 | `DELETE /screenshare/v1/rooms/:id` | `204`, also when the room is already gone |
-| `POST /screenshare/v1/rooms/:id/keepalive` | `200`. An unknown UUID is re-created for the caller (rooms are lost on restart, the tablet keeps its id); a non-UUID → `404` |
+| `POST /screenshare/v1/rooms/:id/keepalive` | `200`. An unknown id minted for the caller is re-created (rooms are lost on restart, the tablet keeps its id); any other unknown id → `404` |
 | `POST /screenshare/v1/rooms/:id/messages/broadcast` | Body: any JSON, stored as the payload. Drops the room's older messages (a new negotiation). `200`, `400` not JSON, `404` |
-| `POST /screenshare/v1/rooms/:id/messages/direct` | Body `{"payload":…,"targetClientId":"…"}`. Appended. `200`, `400`, `404` |
+| `POST /screenshare/v1/rooms/:id/messages/direct` | Body `{"payload":…,"targetClientId":"…"}` (target required). Appended. `200`, `400`, `404` |
 
 - `clients`: `[{"clientId":<device id>,"userId","isOwner":true}]`. A stored message is
   `{"type":"broadcast"|"direct","seq","clientId","targetClientId"?,"payload"}`; `seq` only grows, so a
   reader's cursor survives a broadcast. A payload may be wrapped as `{"type":"webtrc","payload":{…}}`.
 - A room belongs to the user who created it; another user's room id answers `404` everywhere.
-- A closed room's id stays bound to its owner for 1 h, so keepalive cannot restore it for anyone else.
+- A room id is bound to its owner (its last 7 bytes are a MAC of the rest and the user id, keyed with
+  `JWT_SECRET_KEY`), so keepalive restores a room only for that user, also after a restart; any other
+  id → `404`.
 - Limits: 4 rooms per user (a fifth drops the oldest), 256 messages and 1 MiB per room (`429`), 64 KiB
   per body (`413`). A room with no keepalive or message for 60 s is dropped (checked every 15 s).
 - `iceServers` comes from `ICE_SERVERS` (default `[{"url":"stun:stun.l.google.com:19302"}]`): one
   `{"url":…}` entry per URL (other fields such as `username`/`credential` kept), as the tablet rejects
-  `urls` arrays. Entries without a URL are dropped.
+  `urls` arrays. Entries without a URL are dropped; invalid JSON or no usable entry falls back to the default.
 
 ---
 

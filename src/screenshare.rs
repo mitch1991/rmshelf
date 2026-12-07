@@ -10,8 +10,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -23,8 +25,6 @@ const PER_USER: usize = 4;
 const MAX_MSGS: usize = 256;
 /// Bounds a room's memory: 4 rooms × 1 MiB per user.
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
-/// How long a closed room's id stays bound to its owner, so no one else can restore it.
-const TOMB: Duration = Duration::from_secs(3600);
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -65,22 +65,46 @@ impl Room {
     }
 }
 
-/// Every lookup takes the caller's uid: a room is only visible to the user who owns it. The second
-/// map remembers closed room ids (owner, when) for `TOMB`.
+/// Every lookup takes the caller's uid: a room is only visible to the user who owns it. The key
+/// binds room ids to their owner (`owned_id`).
 #[derive(Default)]
-pub struct Rooms(
-    Mutex<HashMap<String, Room>>,
-    Mutex<HashMap<String, (String, Instant)>>,
-);
+pub struct Rooms(Mutex<HashMap<String, Room>>, Vec<u8>);
 
 impl Rooms {
+    pub fn new(key: &[u8]) -> Rooms {
+        Rooms(Default::default(), key.to_vec())
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Room>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn bury(&self, id: &str, owner: String) {
-        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(id.into(), (owner, Instant::now()));
+    /// The last 7 bytes of a room id are a MAC of the first 9 (a v4 UUID's random part, version and
+    /// variant) and the owner. Keepalive re-creates only rooms whose id is the caller's, which holds
+    /// after a restart too, when the server has forgotten every room.
+    fn mac(&self, uid: &str, head: &[u8]) -> Hmac<Sha256> {
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.1).expect("hmac takes any key");
+        for part in [b"screenshare-room".as_slice(), uid.as_bytes(), &[0], head] {
+            m.update(part);
+        }
+        m
+    }
+
+    fn owned_id(&self, uid: &str) -> String {
+        let mut b = *uuid::Uuid::new_v4().as_bytes();
+        let tag = self.mac(uid, &b[..9]).finalize().into_bytes();
+        b[9..].copy_from_slice(&tag[..7]);
+        uuid::Uuid::from_bytes(b).to_string()
+    }
+
+    fn is_owned(&self, uid: &str, id: &str) -> bool {
+        let Ok(u) = uuid::Uuid::parse_str(id) else {
+            return false;
+        };
+        let b = u.as_bytes();
+        self.mac(uid, &b[..9])
+            .verify_truncated_left(&b[9..])
+            .is_ok()
     }
 
     /// Past `PER_USER` rooms the user's oldest goes: a tablet that crashed never deletes its room.
@@ -93,7 +117,6 @@ impl Rooms {
         mine.sort();
         for (_, old) in mine.iter().rev().skip(PER_USER - 1) {
             m.remove(old);
-            self.bury(old, uid.into());
         }
         let r = Room {
             owner: uid.into(),
@@ -110,25 +133,20 @@ impl Rooms {
     }
 
     pub fn create(&self, uid: &str, dev: &str) -> Value {
-        let id = crate::util::uuid();
+        let id = self.owned_id(uid);
         tracing::info!("screenshare: room {id} created");
         self.insert(&mut self.lock(), &id, uid, dev)
     }
 
     /// Rooms live in memory but the tablet keeps its room id across a server restart, so an unknown
-    /// UUID is re-created for the caller: `Some(true)`. None when the room, or a recently closed one
-    /// with that id, belongs to someone else.
+    /// id minted for the caller is re-created: `Some(true)`. None when the room is someone else's or
+    /// the id was not minted for the caller.
     pub fn keepalive(&self, uid: &str, dev: &str, id: &str) -> Option<bool> {
         let mut m = self.lock();
         match m.get_mut(id) {
             Some(r) if r.owner == uid => r.last = Instant::now(),
             Some(_) => return None,
-            None if uuid::Uuid::parse_str(id).is_ok() => {
-                let g = self.1.lock().unwrap_or_else(|e| e.into_inner());
-                if g.get(id).is_some_and(|(o, _)| o != uid) {
-                    return None;
-                }
-                drop(g);
+            None if self.is_owned(uid, id) => {
                 tracing::info!("screenshare: room {id} restored on keepalive");
                 self.insert(&mut m, id, uid, dev);
                 return Some(true);
@@ -158,7 +176,6 @@ impl Rooms {
         let mut m = self.lock();
         if m.get(id).is_some_and(|r| r.owner == uid) {
             m.remove(id);
-            self.bury(id, uid.into());
             tracing::info!("screenshare: room {id} deleted");
         }
     }
@@ -195,13 +212,10 @@ impl Rooms {
         self.lock().retain(|id, r| {
             let keep = r.last.elapsed() <= idle;
             if !keep {
-                self.bury(id, r.owner.clone());
                 tracing::info!("screenshare: room {id} expired");
             }
             keep
         });
-        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|_, (_, at)| at.elapsed() <= TOMB);
     }
 }
 
@@ -320,6 +334,10 @@ async fn message(
     let Ok((kind_, payload, target_client_id)) = parsed else {
         return err_json(400, "invalid body");
     };
+    // an empty target would match the sockets of a token without a device id
+    if kind_ == "direct" && target_client_id.is_empty() {
+        return err_json(400, "targetClientId required");
+    }
     // devices get the signaling itself: a broadcast's `{payload: …}` envelope is unwrapped
     let relay = match payload.get("payload") {
         Some(p) if kind_ == "broadcast" => p.clone(),

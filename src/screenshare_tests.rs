@@ -27,7 +27,9 @@ fn ice_servers_split_into_single_url_entries() {
         ice_servers(None),
         vec![json!({"url": "stun:stun.l.google.com:19302"})]
     );
-    assert_eq!(ice_servers(Some("not json")), ice_servers(None));
+    for bad in ["not json", "[]", r#"[{"username":"u"},1]"#] {
+        assert_eq!(ice_servers(Some(bad)), ice_servers(None), "{bad}");
+    }
     let raw = r#"[{"urls":["turn:a:3478","turn:b:3478"],"username":"u","credential":"c"},
                   {"url":"stun:s"},{"urls":"stun:t"},{"username":"no-url"},"junk"]"#;
     assert_eq!(
@@ -57,12 +59,17 @@ fn rooms_are_per_owner_capped_and_expire() {
     assert_eq!(id(&r.active("a").unwrap()), ids[3]);
     assert!(r.active("b").is_none());
 
-    // keepalive re-creates a UUID room after a restart, never a made-up id
-    let gone = crate::util::uuid();
+    // keepalive re-creates a room the server forgot (restart), only from an id minted for the caller
+    let gone = id(&r.create("b", "RM-2"));
+    std::thread::sleep(Duration::from_millis(5));
+    r.expire(Duration::ZERO);
+    assert!(r.keepalive("a", "RM-1", &gone).is_none());
+    assert!(r.keepalive("b", "RM-2", &crate::util::uuid()).is_none());
     assert_eq!(r.keepalive("b", "RM-2", &gone), Some(true));
+    assert_eq!(r.keepalive("b", "RM-2", &gone), Some(false));
     assert!(r.info("b", &gone).unwrap()["clients"][0]["isOwner"] == true);
     assert!(r.keepalive("b", "RM-2", "not-a-uuid").is_none());
-    // a closed room's id stays its owner's: nobody else can restore it
+    // a deleted or evicted room's id stays its owner's
     r.delete("b", &gone);
     assert!(r.keepalive("a", "RM-1", &gone).is_none());
     assert_eq!(r.keepalive("b", "RM-2", &gone), Some(true));
@@ -254,13 +261,18 @@ async fn signaling_is_relayed_to_devices() {
         next(&mut other),
         Some(("ScreenshareMessage".into(), answer))
     );
-    assert_eq!(code(&u, &a, "POST", &dc, "{}").await, 400);
+    for bad in ["{}", r#"{"payload":{"type":"answer"}}"#] {
+        assert_eq!(code(&u, &a, "POST", &dc, bad).await, 400);
+    }
+    // only object payloads are signaling
+    assert_eq!(code(&u, &a, "POST", &bc, r#"{"payload":"x"}"#).await, 200);
     assert_eq!(
         (next(&mut me), next(&mut other), next(&mut stranger)),
         (None, None, None)
     );
 
     // a restored room is announced again
+    std::thread::sleep(Duration::from_millis(5));
     u.st.rooms.expire(Duration::ZERO);
     let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
     assert_eq!(code(&u, &a, "POST", &ka, "").await, 200);
