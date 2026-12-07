@@ -106,7 +106,11 @@ fn nextcloud(st: &St) -> rusqlite::Result<Vec<(String, String, Cfg)>> {
     let mut v = vec![];
     for r in rows {
         let (id, uid, cfg): (String, String, String) = r?;
-        match serde_json::from_str(&cfg) {
+        let cfg = serde_json::from_str(&cfg).and_then(|mut v| {
+            crate::integrations::open_secrets(st, &id, "nextcloud", &mut v);
+            serde_json::from_value(v)
+        });
+        match cfg {
             Ok(c) => v.push((id, uid, c)),
             Err(e) => tracing::warn!("integration {id}: unreadable nextcloud config: {e}"),
         }

@@ -56,6 +56,9 @@ fn runs(u: &Ui, col: &str) -> i64 {
 #[tokio::test]
 async fn the_tick_runs_what_is_due_and_backs_off_after_a_failure() {
     let (u, _f, _) = setup().await;
+    let q = "SELECT config FROM integrations";
+    let c: String = u.st.db.c().query_row(q, [], |r| r.get(0)).unwrap();
+    assert!(!c.contains(PASS), "sealed at rest, opened by the tick: {c}");
     assert_eq!(ticked(&u).await, 1);
     let imported =
         u.st.db

@@ -4,6 +4,8 @@ pub struct Config {
     pub port: u16,
     pub datadir: PathBuf,
     pub secret: Vec<u8>,
+    /// Seals integration secrets in the DB (`encryption::seal`); DATADIR/.secrets_key.
+    pub secrets_key: crate::encryption::Key,
     /// Public base URL, no trailing slash.
     pub storage_url: String,
     /// Host part of `storage_url` (Go `url.Host`).
@@ -52,6 +54,8 @@ impl Config {
                 }
             }
         };
+        let secrets_key = crate::encryption::secrets_key(&datadir)
+            .expect("cannot read or create DATADIR/.secrets_key");
         let storage_url = var("STORAGE_URL")
             .unwrap_or_else(|| "https://local.appspot.com".into())
             .trim_end_matches('/')
@@ -68,6 +72,7 @@ impl Config {
             port,
             datadir,
             secret,
+            secrets_key,
             storage_url,
             host,
             ice_servers: ice_servers(var("ICE_SERVERS").as_deref()),

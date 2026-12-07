@@ -2,6 +2,9 @@
 //! Not wired into blob reads/writes yet; a later step wraps the BlobBackend with it.
 //! `BLOB_ENCRYPTION=none|xchacha20` (default none). Key: DATADIR/.blob_key (32 random bytes, hex, mode 0600).
 //! Format: 24-byte random nonce || ciphertext+tag.
+//! Also seals integration secrets (`seal`/`open`), always on, with its own key
+//! DATADIR/.secrets_key: losing that file makes every saved integration secret unreadable.
+use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use std::path::Path;
@@ -20,6 +23,32 @@ pub fn key_from_env(datadir: &Path) -> std::io::Result<Option<Key>> {
             "BLOB_ENCRYPTION={v}: use none or xchacha20"
         ))),
     }
+}
+
+/// The key integration secrets are sealed with, created on first start.
+pub fn secrets_key(datadir: &Path) -> std::io::Result<Key> {
+    load_or_create(&datadir.join(".secrets_key"))
+}
+
+/// Marks a sealed value; the version leaves room for another cipher or key later.
+const SEALED: &str = "enc:v1:";
+
+pub fn is_sealed(v: &str) -> bool {
+    v.starts_with(SEALED)
+}
+
+/// `secret` → `enc:v1:` + base64(nonce || ciphertext+tag).
+pub fn seal(key: &Key, secret: &str) -> String {
+    let b = base64::engine::general_purpose::STANDARD.encode(encrypt(key, secret.as_bytes()));
+    format!("{SEALED}{b}")
+}
+
+/// A `seal`ed value back; `None` when it is not one, tampered, or sealed with another key.
+pub fn open(key: &Key, v: &str) -> Option<String> {
+    let b = base64::engine::general_purpose::STANDARD
+        .decode(v.strip_prefix(SEALED)?)
+        .ok()?;
+    String::from_utf8(decrypt(key, &b)?).ok()
 }
 
 fn load_or_create(p: &Path) -> std::io::Result<Key> {
@@ -75,6 +104,18 @@ mod tests {
         assert!(decrypt(&k, &bad).is_none(), "tag check");
         assert!(decrypt(&rand::random(), &c).is_none(), "wrong key");
         assert!(decrypt(&k, &c[..10]).is_none(), "short");
+    }
+
+    #[test]
+    fn sealed_secret_round_trip() {
+        let k: Key = rand::random();
+        let s = seal(&k, "app-pass wörd");
+        assert!(is_sealed(&s) && !s.contains("app-pass"));
+        assert_eq!(open(&k, &s).as_deref(), Some("app-pass wörd"));
+        assert_ne!(seal(&k, "app-pass wörd"), s, "fresh nonce each time");
+        assert!(open(&rand::random(), &s).is_none(), "wrong key");
+        assert!(open(&k, "app-pass").is_none(), "plain text is not sealed");
+        assert!(open(&k, "enc:v1:!!").is_none(), "bad base64");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! (integrations/ftp.rs) one folder on an FTPS (or, opted in, plain FTP) server.
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
-use crate::{audit, St};
+use crate::{audit, encryption, St};
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path as P, Query, State};
@@ -369,6 +369,16 @@ impl Kind {
         }
     }
 
+    /// Config fields holding a secret: sealed in the DB (`seal_secrets`), opened on read
+    /// (`open_secrets`), never sent to the UI (`ui` gives `secretSet`) nor put in a label.
+    fn secrets(self) -> &'static [&'static str] {
+        match self {
+            Kind::LocalFs => &[],
+            Kind::Nextcloud => &["appPassword"],
+            Kind::WebDav | Kind::Ftp => &["password"],
+        }
+    }
+
     /// What the tablet shows as the name of the integration's top folder.
     fn root_name(self) -> &'static str {
         match self {
@@ -414,13 +424,77 @@ fn keep_secret<K: PartialEq>(
     if !new.is_empty() {
         return Ok(new);
     }
-    let saved = saved.filter(|(k, _)| *k == ident);
+    // an empty saved one is a secret that could not be decrypted (`open_secrets`)
+    let saved = saved.filter(|(k, s)| *k == ident && !s.is_empty());
     saved
         .map(|(_, s)| s.to_string())
         .ok_or_else(|| err_json(400, missing))
 }
 
 // ---------- storage ----------
+
+fn secret_fields(provider: &str) -> &'static [&'static str] {
+    Kind::of(provider).map_or(&[], Kind::secrets)
+}
+
+/// Seals the secrets of `cfg` for storage. `all`: every one (a config about to be written, whose
+/// secrets are plain text even when one happens to look sealed); else only the not yet sealed.
+fn seal_secrets(st: &St, provider: &str, cfg: &mut Value, all: bool) {
+    for f in secret_fields(provider) {
+        let v = cfg[*f].as_str().filter(|v| !v.is_empty());
+        if let Some(v) = v.filter(|v| all || !encryption::is_sealed(v)) {
+            let v = encryption::seal(&st.cfg.secrets_key, v);
+            cfg[*f] = json!(v);
+        }
+    }
+}
+
+/// `cfg` as stored: its secrets sealed.
+fn stored(st: &St, provider: &str, cfg: &Value) -> String {
+    let mut c = cfg.clone();
+    seal_secrets(st, provider, &mut c, true);
+    c.to_string()
+}
+
+/// Opens the sealed secrets of a config read from the DB. A plain one (saved before secrets were
+/// sealed) is used as is until `seal_stored` rewrites it. One that cannot be opened (another
+/// `.secrets_key`) becomes blank with a warning, so the UI shows it unset and asks for it again.
+pub fn open_secrets(st: &St, id: &str, provider: &str, cfg: &mut Value) {
+    for f in secret_fields(provider) {
+        let Some(v) = cfg[*f].as_str().filter(|v| encryption::is_sealed(v)) else {
+            continue;
+        };
+        let plain = encryption::open(&st.cfg.secrets_key, v);
+        if plain.is_none() {
+            tracing::warn!(
+                "integration {id}: the saved {f} cannot be decrypted with DATADIR/.secrets_key; enter it again"
+            );
+        }
+        cfg[*f] = json!(plain.unwrap_or_default());
+    }
+}
+
+/// Seals the secrets a version before sealing saved as plain text. Run once at startup; a config
+/// that is not JSON is left alone (it is read as empty anyway). Returns how many were rewritten.
+pub fn seal_stored(st: &St) -> rusqlite::Result<usize> {
+    let c = st.db.c();
+    let mut s = c.prepare("SELECT id, provider, config FROM integrations")?;
+    let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+    let mut n = 0;
+    for (id, provider, cfg) in rows {
+        let Ok(mut v) = serde_json::from_str::<Value>(&cfg) else {
+            continue;
+        };
+        seal_secrets(st, &provider, &mut v, false);
+        let v = v.to_string();
+        if v != cfg {
+            let q = "UPDATE integrations SET config = ?2 WHERE id = ?1 AND config = ?3";
+            n += c.execute(q, [&id, &v, &cfg])?;
+        }
+    }
+    Ok(n)
+}
 
 struct Integ {
     id: String,
@@ -460,13 +534,22 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Integ> {
     })
 }
 
+/// A row with its secrets opened.
+fn opened(st: &St, mut i: Integ) -> Integ {
+    open_secrets(st, &i.id, &i.provider, &mut i.cfg);
+    i
+}
+
 fn all(st: &St, uid: &str) -> Result<Vec<Integ>, Response> {
     let c = st.db.c();
     let mut s = c
         .prepare("SELECT id, name, config, created_at, provider FROM integrations WHERE user_id = ?1 ORDER BY created_at, rowid")
         .map_err(e500)?;
     let v: rusqlite::Result<Vec<Integ>> = s.query_map([uid], row).map_err(e500)?.collect();
-    v.map_err(e500)
+    Ok(v.map_err(e500)?
+        .into_iter()
+        .map(|i| opened(st, i))
+        .collect())
 }
 
 fn one(st: &St, uid: &str, id: &str) -> Result<Integ, Response> {
@@ -479,6 +562,7 @@ fn one(st: &St, uid: &str, id: &str) -> Result<Integ, Response> {
         )
         .optional()
         .map_err(e500)?
+        .map(|i| opened(st, i))
         .ok_or_else(|| err_json(404, "not found"))
 }
 
@@ -577,7 +661,7 @@ async fn create(
         .c()
         .execute(
             "INSERT INTO integrations(id, user_id, name, provider, config, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![i.id, w.uid, i.name, i.provider, i.cfg.to_string(), i.created],
+            params![i.id, w.uid, i.name, i.provider, stored(&st, &i.provider, &i.cfg), i.created],
         )
         .map_err(e500)?;
     audit::log(
@@ -607,7 +691,11 @@ async fn update(
         Some(k) if i.provider == provider => k.kept_state(&i, &cfg),
         _ => vec![],
     };
-    let row = (name.as_str(), provider.as_str(), &*cfg.to_string());
+    let row = (
+        name.as_str(),
+        provider.as_str(),
+        &*stored(&st, &provider, &cfg),
+    );
     if !st
         .db
         .update_integration(&w.uid, &id, row, &keep)

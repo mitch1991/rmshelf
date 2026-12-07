@@ -85,6 +85,7 @@ pub fn ui_cfg(edit: impl FnOnce(&mut config::Config)) -> Ui {
         port: 0,
         datadir: dir.clone(),
         secret: SECRET.to_vec(),
+        secrets_key: rand::random(),
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
         ice_servers: crate::config::ice_servers(None),

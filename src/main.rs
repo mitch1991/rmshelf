@@ -6,7 +6,7 @@ mod codes;
 mod config;
 mod db;
 mod embed;
-#[allow(dead_code)] // scaffold, not wired into blob I/O yet
+#[allow(dead_code)] // the blob part is a scaffold, not wired into blob I/O yet
 mod encryption;
 #[cfg(test)]
 mod ftp_fake;
@@ -166,6 +166,11 @@ async fn serve(args: Vec<String>) {
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(st.clone());
 
+    match integrations::seal_stored(&st) {
+        Ok(n) if n > 0 => tracing::info!("integrations: encrypted the saved secrets of {n}"),
+        Err(e) => tracing::warn!("integrations: encrypting saved secrets failed: {e}"),
+        _ => {}
+    }
     ncsync_sched::spawn(st.clone());
     screenshare::spawn_expiry(st.clone());
 

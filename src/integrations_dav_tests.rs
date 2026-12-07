@@ -206,3 +206,61 @@ async fn webdav_test_connection() {
     assert_eq!(names(&v), want);
     assert_eq!(msg(&v, 1), "Folder not found on the WebDAV server.");
 }
+
+#[tokio::test]
+async fn webdav_password_is_sealed_at_rest() {
+    let (_f, url, u, admin) = setup().await;
+    let stored = || -> Value {
+        let q = "SELECT config FROM integrations";
+        let c: String = u.st.db.c().query_row(q, [], |r| r.get(0)).unwrap();
+        serde_json::from_str(&c).unwrap()
+    };
+    let set = |pw: &str| {
+        let q = "UPDATE integrations SET config = json_set(config, '$.password', ?1)";
+        u.st.db.c().execute(q, [pw]).unwrap();
+    };
+    let key = u.st.cfg.secrets_key;
+    let r = u
+        .req("POST", NEW, &admin, &cfg(&url, PASS, "Books").to_string())
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = format!("{NEW}/{}", r.json()["ID"].as_str().unwrap());
+    let sealed = stored()["password"].as_str().unwrap().to_string();
+    assert!(crate::encryption::is_sealed(&sealed), "{sealed}");
+    assert!(!stored().to_string().contains(PASS));
+    assert_eq!(
+        crate::encryption::open(&key, &sealed).as_deref(),
+        Some(PASS)
+    );
+
+    // a blank password on edit keeps the saved one, opened (the fake accepts only the right one)
+    let edit = cfg(&url, "", "Books").to_string();
+    assert_eq!(u.req("PUT", &path, &admin, &edit).await.status, 200);
+    assert_ne!(
+        stored()["password"],
+        json!(sealed),
+        "sealed again, fresh nonce"
+    );
+
+    // a row saved before sealing: still used, never shown, and sealed once at startup
+    set(PASS);
+    let r = u.req("GET", NEW, &admin, "").await;
+    assert_eq!(r.json()[0]["WebDAV"]["secretSet"], true);
+    assert!(!r.body.contains(PASS), "{}", r.body);
+    assert_eq!(u.req("PUT", &path, &admin, &edit).await.status, 200);
+    set(PASS);
+    assert_eq!(crate::integrations::seal_stored(&u.st).unwrap(), 1);
+    assert_eq!(crate::integrations::seal_stored(&u.st).unwrap(), 0);
+    let p = stored()["password"].as_str().unwrap().to_string();
+    assert_eq!(crate::encryption::open(&key, &p).as_deref(), Some(PASS));
+
+    // sealed with another key (a lost .secrets_key): shown unset, so the admin enters it again
+    set(&crate::encryption::seal(&rand::random(), PASS));
+    let r = u.req("GET", NEW, &admin, "").await;
+    assert_eq!(r.json()[0]["WebDAV"]["secretSet"], false);
+    let r = u.req("PUT", &path, &admin, &edit).await;
+    assert_eq!(
+        (r.status, r.json()),
+        (400, json!({"error": "Enter the password."}))
+    );
+}
