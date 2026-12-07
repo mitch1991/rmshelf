@@ -26,6 +26,9 @@ rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 rustls-native-certs = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# SFTP integrations: ring crypto (no aws-lc-rs/OpenSSL); RSA/ECDSA/Ed25519 keys, passphrase-protected keys
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-gcm", "key-rsa", "key-ecdsa", "key-encryption"] }
+russh-sftp = "4"
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
