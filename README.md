@@ -53,7 +53,7 @@ docker exec rmshelf curl -s -d '{"email":"me@example.com","password":"..."}' htt
 ```
 
 Register accepts loopback only, and a mapped port reaches the container from the bridge IP, so create users from inside the container with `docker exec`.
-The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/data` volume (`rmshelf.db`, blobs, `.jwt_secret`, integration files).
+The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/data` volume (`rmshelf.db`, blobs, `.jwt_secret`, `.secrets_key`, integration files).
 
 | Env | Default | Meaning |
 |---|---|---|
@@ -75,7 +75,7 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
 ## Security
 
 - **Rate limit.** `POST /ui/api/login`, `POST /ui/api/register` and `POST /token/json/2/device/new` share one token bucket per client IP: `RATE_LIMIT_PER_MIN` attempts (default 5) as a burst, refilled at the same rate. Over the limit the server returns `429` with `Retry-After` (seconds) and `{"error": ...}`. The buckets live in memory, and idle ones are dropped after a minute.
-- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text. For a plain WebDAV folder see [WebDAV folders](#webdav-folders). For FTP/FTPS see [FTP / FTPS folders](#ftp--ftps-folders).
+- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is encrypted at rest (see Integration secrets below). For a plain WebDAV folder see [WebDAV folders](#webdav-folders). For FTP/FTPS see [FTP / FTPS folders](#ftp--ftps-folders).
 - **Client IP.** The TCP peer address. Behind a reverse proxy, set `TRUSTED_PROXY=true` so the limit uses the last `X-Forwarded-For` entry (the one your proxy adds). Only set it when a proxy is always in front, or clients can forge the header. Register still refuses any request with forwarded headers.
 - **Headers.** Every response has `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy` that blocks camera, microphone and geolocation. HTML responses add a strict `Content-Security-Policy` (`'self'` only; the inline theme script is allowed by its SHA-256, computed at startup).
 - **HSTS.** `Strict-Transport-Security: max-age=31536000` only with `PUBLIC_TLS=true`. rM Shelf speaks plain HTTP, so TLS comes from your proxy.
@@ -88,6 +88,10 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
   - Admin reset: Admin > Members > the shield button on a user with the 2FA badge, for someone who lost both the phone and the recovery codes.
   - Storage: the base32 secret is stored as-is in `DATADIR/rmshelf.db`. Recovery codes are stored as SHA-256 hashes. Protect `DATADIR` (it also holds `.jwt_secret`).
 - **Blob encryption (experimental scaffold).** `src/encryption.rs` has XChaCha20-Poly1305 `encrypt`/`decrypt` and a key file `DATADIR/.blob_key` (created on first use, mode 0600) when `BLOB_ENCRYPTION=xchacha20`. It is **not** wired into blob reads and writes yet: setting the variable changes nothing today. Do not depend on it.
+- **Integration secrets.** Nextcloud app passwords and WebDAV/FTP passwords are encrypted at rest in `DATADIR/rmshelf.db` with XChaCha20-Poly1305 (stored as `enc:v1:...`, each bound to its integration and field, so a value copied into another row does not decrypt). The key is `DATADIR/.secrets_key` (32 random bytes, hex, mode 0600), created on first start; secrets saved by an older version are encrypted at the next start. They are never sent to the browser (the API only says `secretSet`), never logged or audited, and scrubbed from error messages.
+  - **Back up `.secrets_key` together with `rmshelf.db`.** A database restored without its key keeps everything except the saved secrets: those integrations show the password as not set (with one warning per integration in the log), are never signed in to with a blank password (the tablet gets `409`, a Nextcloud sync run fails with a clear error), and need the password entered again. Keep both in the same protected place: anyone holding both can decrypt the secrets.
+  - **Downgrading** to a version before this one after it has started once: the older version would send the encrypted text as the password and every integration fails to sign in. Enter each integration's password again there, or restore a backup from before the upgrade.
+  - No key rotation yet. To replace the key: stop rM Shelf, delete `.secrets_key`, start it, and enter each integration's password again.
 
 ## S3 storage (Cloudflare R2, MinIO, AWS)
 
@@ -178,7 +182,7 @@ Settings > Integrations > WebDAV lets a tablet browse, download and upload files
 
 1. Add a WebDAV integration with the server URL (the WebDAV files root), user name, password and an optional folder under it. **Test connection** signs in and checks the folder; saving does the same.
 2. Clear-text `http://` is refused, except for localhost and private network addresses, unless **Allow clear-text http** is ticked (the password then crosses the network unencrypted). Redirects are never followed.
-3. Leaving the password blank when editing keeps the saved one only for the same URL and user name. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
+3. Leaving the password blank when editing keeps the saved one only for the same URL and user name. It is encrypted at rest (see Integration secrets under Security), never sent to the browser and scrubbed from errors.
 4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
 ## FTP / FTPS folders
@@ -187,7 +191,7 @@ Settings > Integrations > FTP / FTPS lets a tablet browse, download and upload f
 
 1. Add an FTP / FTPS integration with host, port, security mode, user name, password and an optional folder under the login folder. The mode is **FTPS explicit** (default, port 21), **FTPS implicit** (port 990) or **plain FTP**. **Test connection** signs in, opens the folder and writes and removes a probe file; saving signs in and opens the folder.
 2. Plain FTP is refused unless **Allow plain FTP** is ticked: the password and every file then cross the network unencrypted. Prefer FTPS.
-3. Leaving the password blank when editing keeps the saved one only for the same host, port, user name and TLS state. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
+3. Leaving the password blank when editing keeps the saved one only for the same host, port, user name and TLS state. It is encrypted at rest (see Integration secrets under Security), never sent to the browser and scrubbed from errors.
 4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
 **Security notes**
@@ -196,8 +200,6 @@ Settings > Integrations > FTP / FTPS lets a tablet browse, download and upload f
 - FTP has no atomic "create only if missing". An upload goes to a hidden file, then is renamed to the first free name after a check; a file created by someone else in the instant between check and rename can be replaced.
 
 ## Nextcloud folder sync
-
-> **Experimental.** The Nextcloud app password is stored in plain text (see Security below). Encrypting it at rest with `src/encryption.rs` is needed before this is production-ready.
 
 Settings > Integrations > Nextcloud pairs Nextcloud folders with rM Shelf folders and keeps them in step. The same integration also lets a tablet browse, download and upload files in those Nextcloud folders (it sees the integration as a `localfs` one, so no tablet change is needed).
 
@@ -216,7 +218,7 @@ Settings > Integrations > Nextcloud pairs Nextcloud folders with rM Shelf folder
 - Nextcloud is polled every interval; `notify_push` is not used.
 
 **Security**
-- The **app password is stored in plain text** in `DATADIR/rmshelf.db` and so in every backup of it, the same as the S3 secret. It is never sent to the browser (the API only says `secretSet`), never logged, and scrubbed from error messages. Protect `DATADIR` and its backups, and revoke the app password in Nextcloud if they leak.
+- The **app password is encrypted at rest** with `DATADIR/.secrets_key` (see Integration secrets under Security): back that file up with `rmshelf.db`. It is never sent to the browser (the API only says `secretSet`), never logged, and scrubbed from error messages. Protect `DATADIR` and its backups, and revoke the app password in Nextcloud if they leak.
 - The URL is chosen by an admin and the server calls it, so it can reach internal hosts (SSRF). Only admins can set it. Redirects are **not followed**, so credentials are never forwarded elsewhere.
 - Clear-text `http://` is refused, except for localhost and private network addresses (not link-local, e.g. `169.254.169.254`; judged by the literal host in the URL, never a resolved address), unless the integration sets `allowInsecureHttp`. Leaving the app password blank when editing keeps the saved one only for the same URL and user name.
 - Tablet uploads to Nextcloud never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.

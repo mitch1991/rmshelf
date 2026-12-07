@@ -57,6 +57,7 @@ pub(super) fn app(b: Box<dyn BlobBackend>) -> St {
         port: 0,
         datadir: std::env::temp_dir().join("rmshelf-backend-tests"),
         secret: b"test".to_vec(),
+        secrets_key: rand::random(),
         storage_url: "https://cloud.test".into(),
         host: "cloud.test".into(),
         ice_servers: crate::config::ice_servers(None),

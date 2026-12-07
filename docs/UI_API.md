@@ -367,7 +367,10 @@ id, `""` = all files, which only works as the single mapping; mappings may not o
 once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: ..."}`.
 - Response: `{..., "Nextcloud": {url, user, userId, mappings, allowInsecureHttp, direction,
   intervalMin, debounceMin, paused, keepVersions, secretSet}}`. `appPassword` is never returned;
-  `secretSet` says whether one is stored.
+  `secretSet` says whether one is stored. Every provider's secrets (`appPassword`, `password`) are
+  stored encrypted with `DATADIR/.secrets_key`; one that cannot be decrypted (another key) reads as
+  `secretSet: false`, a blank one on `PUT` then answers `400` as if none were saved, and the tablet's
+  file access answers `409` without contacting the server.
 - A blank or missing `appPassword` on `PUT` keeps the saved one only when `url` and `user` are
   unchanged; otherwise `400 "Enter an app password."`. A missing `provider` on `PUT` keeps the saved one. A different `provider` replaces the integration's whole config: the old `path` or Nextcloud settings and the stored app password are dropped, and its sync state goes with it (the app password must be sent again).
 - `http://` is refused (`400 "Use https:// or allow clear-text http explicitly."`) unless the host
