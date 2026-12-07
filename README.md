@@ -174,7 +174,9 @@ in Settings > Storage (or choose This server's disk) and restart: sign-in and th
 
 Tests: `cargo test`, `scripts/audit-check.sh`, `scripts/totp-check.sh`, `scripts/sync-walk.sh` (against a running server), `BIN=target/debug/rmshelf scripts/conformance.sh`,
 `scripts/s3-test.sh` (S3 backend against a throwaway MinIO container, needs Docker),
-`scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker).
+`scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker),
+`scripts/remote-fs-test.sh` (WebDAV, FTPS and SFTP folders against throwaway rclone containers, needs Docker, openssl and ssh-keygen; ports `DAV_PORT`, `FTP_PORT`, `SFTP_PORT`, `PORT` can be changed).
+The script makes its own CA and host keys at run time and starts rM Shelf with `SSL_CERT_FILE` pointing at that CA, which is how a self-signed FTPS server is trusted in a test: rM Shelf's FTPS reads the system certificate store, which that variable overrides. Containers carry the label `rmshelf-test=remote-fs` and are removed when the script ends.
 
 ## WebDAV folders
 

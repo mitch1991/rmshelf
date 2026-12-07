@@ -84,6 +84,25 @@ jobs:
           image=$(sed -n 's/^IMAGE=${IMAGE:-\(.*\)}$/\1/p' scripts/nextcloud-test.sh)
           docker rmi -f "$image" || true
 
+  remote-fs:
+    name: remote-fs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ui
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # throwaway rclone WebDAV / FTPS / SFTP servers + rmshelf: browse, download, upload without overwrite, host key pinning
+      - run: scripts/remote-fs-test.sh
+      # nothing stays allocated on the runner, also after a failure or a cancel
+      - name: cleanup
+        if: always()
+        run: |
+          docker ps -aq --filter label=rmshelf-test=remote-fs | xargs -r docker rm -f -v
+          image=$(sed -n 's/^IMAGE=${IMAGE:-\(.*\)}$/\1/p' scripts/remote-fs-test.sh)
+          docker rmi -f "$image" || true
+
   scripts:
     name: scripts
     runs-on: ubuntu-latest
