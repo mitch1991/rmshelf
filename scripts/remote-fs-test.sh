@@ -9,7 +9,7 @@
 # Usage: scripts/remote-fs-test.sh   (needs docker, curl, python3, openssl, ssh-keygen, cargo)
 # Ports: DAV_PORT (8091), FTP_PORT (2121, data ports FTP_DATA_FROM..+9 = 30100), SFTP_PORT (2222), PORT (3127).
 # IMAGE: rclone image; the CI job reads the default from here.
-set -Eeuo pipefail +B
+set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 IMAGE=${IMAGE:-rclone/rclone:1.68.2}
 LABEL=rmshelf-test=remote-fs
@@ -22,8 +22,8 @@ B=http://127.0.0.1:$PORT
 USER_NAME=reader
 PW=rfs-pw-$RANDOM$RANDOM
 PID=; T=$(mktemp -d)
-# locally a conversation label is added too, so the container is removed with the conversation
-EXTRA=(); [ -z "${LLMCHAT_CONVERSATION:-}" ] || EXTRA=(--label "llmchat.conversation=$LLMCHAT_CONVERSATION")
+# extra `docker run` arguments, e.g. EXTRA_DOCKER_ARGS='--label owner=me' (unquoted, split on spaces)
+read -r -a EXTRA <<<"${EXTRA_DOCKER_ARGS:-}"
 cleanup() {
   [ -z "$PID" ] || { kill "$PID"; wait "$PID"; } 2>/dev/null || true
   docker ps -aq --filter "label=$LABEL" | xargs -r docker rm -f -v >/dev/null 2>&1 || true
@@ -71,21 +71,36 @@ rc() { # rc NAME [docker args...] -- rclone args...; one container, labelled, ru
   docker run -d --name "rmshelf-rfs-$n" --label "$LABEL" ${EXTRA[@]+"${EXTRA[@]}"} --user "$(id -u):$(id -g)" \
     -e HOME=/tmp "${a[@]}" "$IMAGE" "$@" >/dev/null
 }
-waitport() { for _ in $(seq 60); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return; sleep 0.5; done; fail "nothing listens on $1"; }
+# the published ports accept TCP before rclone runs, so readiness is probed in the protocol
+# ready NAME PROBE...: retries PROBE; a dead container or a timeout prints its log
+ready() {
+  n=$1; shift
+  for _ in $(seq 60); do
+    [ "$(docker inspect -f '{{.State.Running}}' "rmshelf-rfs-$n" 2>/dev/null)" = true ] || break
+    "$@" >/dev/null 2>&1 && return
+    sleep 0.5
+  done
+  docker logs "rmshelf-rfs-$n" 2>&1 | tail -n 20 >&2
+  fail "$n server is not ready"
+}
+probe_dav() { [ "$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_NAME:$PW" "http://127.0.0.1:$DAV_PORT/")" = 200 ]; }
+probe_ftp() { exec 3<>"/dev/tcp/127.0.0.1/$FTP_PORT" && read -r -t 2 l <&3 && [[ $l == 220* ]]; }
+# probe_sftp [FINGERPRINT]: the server shows a host key (this one, if given)
+probe_sftp() { k=$(ssh-keyscan -p "$SFTP_PORT" 127.0.0.1 2>/dev/null | ssh-keygen -lf - 2>/dev/null) && [[ $k == *"${1:-}"* ]]; }
 rc dav -p "127.0.0.1:$DAV_PORT:8080" -v "$T/share/dav:/data" -- \
   serve webdav /data --addr :8080 --user $USER_NAME --pass "$PW"
 rc ftp -p "127.0.0.1:$FTP_PORT:2121" -p "127.0.0.1:$FTP_DATA_FROM-$((FTP_DATA_FROM + 9)):$FTP_DATA_FROM-$((FTP_DATA_FROM + 9))" \
   -v "$T/share/ftp:/data" -v "$T/tls:/tls:ro" -- \
   serve ftp /data --addr :2121 --user $USER_NAME --pass "$PW" --public-ip 127.0.0.1 \
-  --passive-port "$FTP_DATA_FROM-$((FTP_DATA_FROM + 9))" --tls-cert /tls/cert.pem --tls-key /tls/key.pem
-sftp_up() { # sftp_up HOSTKEY: (re)starts the SFTP server with this host key
+  --passive-port "$FTP_DATA_FROM-$((FTP_DATA_FROM + 9))" --cert /tls/cert.pem --key /tls/key.pem
+sftp_up() { # sftp_up HOSTKEY FINGERPRINT: (re)starts the SFTP server with this host key
   docker rm -f -v rmshelf-rfs-sftp >/dev/null 2>&1 || true
   rc sftp -p "127.0.0.1:$SFTP_PORT:2222" -v "$T/share/sftp:/data" -v "$T/keys:/keys:ro" -- \
     serve sftp /data --addr :2222 --user $USER_NAME --pass "$PW" --key "/keys/$1"
-  waitport "$SFTP_PORT"
+  ready sftp probe_sftp "$2"
 }
-sftp_up host1
-waitport "$DAV_PORT"; waitport "$FTP_PORT"
+sftp_up host1 "$FP1"
+ready dav probe_dav; ready ftp probe_ftp
 ok "rclone $IMAGE: WebDAV, FTPS and SFTP servers up"
 
 # --- rmshelf; the CA is trusted for FTPS only through the system-roots variable
@@ -95,8 +110,8 @@ for _ in $(seq 120); do curl -sf -o /dev/null "$B/health" && break; kill -0 $PID
 curl -sf -o /dev/null "$B/health" || fail "rmshelf does not answer"
 U=$B/ui/api
 json='content-type: application/json'
-curl -sf -o /dev/null -H "$json" -d '{"email":"admin@x","password":"pw"}' "$U/register"
-curl -sf -o /dev/null -c "$T/jar" -d '{"email":"admin@x","password":"pw"}' "$U/login"
+curl -sf -o /dev/null -H "$json" -d '{"email":"admin@x","password":"rfs-admin-pw-1"}' "$U/register" || fail "register"
+curl -sf -o /dev/null -c "$T/jar" -d '{"email":"admin@x","password":"rfs-admin-pw-1"}' "$U/login" || fail "login"
 # web METHOD PATH [curl args]: prints the body, the status goes to $T/code
 web() { m=$1; p=$2; shift 2; curl -s -o "$T/body" -w '%{http_code}' -X "$m" -b "$T/jar" -H "$json" "$@" "$U$p" >"$T/code"; cat "$T/body"; }
 code() { cat "$T/code"; }
@@ -105,11 +120,10 @@ CODE=$(curl -sf -b "$T/jar" "$U/newcode" | tr -d '"')
 DTOK=$(curl -sf -d "{\"code\":\"$CODE\",\"deviceDesc\":\"remarkable\",\"deviceID\":\"RM-rfs-test\"}" "$B/token/json/2/device/new")
 TTOK=$(curl -sf -X POST -H "Authorization: Bearer $DTOK" "$B/token/json/2/user/new")
 tab() { m=$1; p=$2; shift 2; curl -s -o "$T/tbody" -w '%{http_code}' -X "$m" -H "Authorization: Bearer $TTOK" "$@" "$B/integrations/v1/$p"; }
-b64() { printf %s "$1" | base64 | tr '+/' '-_'; }
 
-# check NAME FORM_JSON: the shared tablet checks for one saved integration
+# check NAME FORM_JSON SHARE_DIR: the shared tablet checks for one saved integration, whose id is left in IID
 check() {
-  name=$1; form=$2
+  local name=$1 form=$2 id
   web POST /integrations/test -d "$form" >/dev/null
   [ "$(code)" = 200 ] && [ "$(J 'd["ok"]' <"$T/body")" = True ] && ok "$name: test connection" || fail "$name: test connection $(cat "$T/body")"
   web POST /integrations -d "$form" >/dev/null
@@ -134,8 +148,12 @@ check() {
 check WebDAV "{\"name\":\"dav\",\"provider\":\"webdav\",\"url\":\"http://127.0.0.1:$DAV_PORT\",\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" dav
 
 # --- FTP: plain is refused without the opt-in, FTPS goes through against the test CA
-web POST /integrations -d "{\"name\":\"plain\",\"provider\":\"ftp\",\"mode\":\"ftp\",\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\"}" >/dev/null
+web POST /integrations -d "{\"name\":\"plain\",\"provider\":\"ftp\",\"mode\":\"ftp\",\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" >/dev/null
 expect "FTP: plain mode needs the opt-in" "$(code)" 400
+grep -q 'allow plain FTP' "$T/body" && ok "FTP: the refusal names the opt-in" || fail "FTP: refused for another reason $(cat "$T/body")"
+# positive control: the same form with the opt-in is not refused for that reason
+web POST /integrations/test -d "{\"provider\":\"ftp\",\"mode\":\"ftp\",\"allowInsecureFtp\":true,\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" >/dev/null
+grep -q 'allow plain FTP' "$T/body" && fail "FTP: the opt-in is not honoured" || ok "FTP: with the opt-in the form passes that check"
 check FTPS "{\"name\":\"ftps\",\"provider\":\"ftp\",\"mode\":\"ftps-explicit\",\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" ftp
 
 # --- SFTP: the fingerprint is shown first, then pinned; a changed key is refused
@@ -144,14 +162,17 @@ web POST /integrations -d "$(sf '')" >/dev/null
 expect "SFTP: save without a pinned key is 400" "$(code)" 400
 expect "SFTP: the server's fingerprint is shown" "$(J 'd["hostKey"]' <"$T/body")" "$FP1"
 check SFTP "$(sf ",\"hostKey\":\"$FP1\"")" sftp
-sftp_up host2
+sftp_up host2 "$FP2"
 web POST "/integrations/$IID/test" -d '{}' >/dev/null
-[ "$(J 'd["ok"]' <"$T/body")" = False ] && ok "SFTP: test refuses a changed host key" || fail "SFTP: changed key accepted $(cat "$T/body")"
+# the refusal must be about the key, not a dead server: the message carries the new fingerprint
+[ "$(J 'd["ok"]' <"$T/body")" = False ] && grep -qF "$FP2" "$T/body" && ok "SFTP: test refuses a changed host key" || fail "SFTP: changed key not refused as such $(cat "$T/body")"
 expect "SFTP: the tablet gets 502 before sign-in" "$(tab GET "$IID/folders/root")" 502
-web POST /integrations -d "$(sf ",\"hostKey\":\"$FP1\"")" >/dev/null
+web PUT "/integrations/$IID" -d "$(sf ",\"hostKey\":\"$FP1\"")" >/dev/null
 expect "SFTP: save with the old pin is refused" "$(code)" 400
-web POST /integrations -d "$(sf ",\"hostKey\":\"$FP2\"")" >/dev/null
+grep -qF "$FP2" "$T/body" && ok "SFTP: the refusal shows the new fingerprint" || fail "SFTP: refusal without the key $(cat "$T/body")"
+web PUT "/integrations/$IID" -d "$(sf ",\"hostKey\":\"$FP2\"")" >/dev/null
 expect "SFTP: the new fingerprint, sent explicitly, is pinned" "$(code)" 200
+expect "SFTP: the tablet browses again" "$(tab GET "$IID/folders/root")" 200
 
 # --- no secret in the log
 grep -qF "$PW" "$T/server.log" && fail "password in the server log" || ok "no password in the log"
