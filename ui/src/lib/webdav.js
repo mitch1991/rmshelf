@@ -1,4 +1,5 @@
 // WebDAV integration form helpers (IntegrationModal); the server validates again.
+import { clearText } from "./url";
 
 // Saved config (`WebDAV` of an integration) → form state. The password is never sent back.
 export function wdForm(wd) {
@@ -14,7 +15,7 @@ export function wdForm(wd) {
 
 // Form state → request body. A blank password keeps the saved one; `allowInsecureHttp` only
 // counts for an http:// URL, so a stale tick never travels with an https one.
-export function wdBody(name, f, clearText) {
+export function wdBody(name, f) {
   return {
     name: name.trim(),
     provider: "webdav",

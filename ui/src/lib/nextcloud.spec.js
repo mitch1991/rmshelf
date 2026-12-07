@@ -1,13 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { clearText, ncBody, ncForm, folderOptions, syncProblem, mappingProblem, statusLine, ago } from "./nextcloud";
+import { ncBody, ncForm, folderOptions, syncProblem, mappingProblem, statusLine, ago } from "./nextcloud";
 
 describe("nextcloud form", () => {
-  it("flags clear-text http only", () => {
-    expect(clearText(" HTTP://cloud.lan")).toBe(true);
-    expect(clearText("https://cloud.example.com")).toBe(false);
-    expect(clearText(undefined)).toBe(false);
-  });
-
   it("starts with one empty mapping and never a password", () => {
     const f = ncForm({ url: "https://c", user: "a", secretSet: true, mappings: [] });
     expect(f).toMatchObject({ appPassword: "", secretSet: true, mappings: [{ id: "", remotePath: "", rmFolder: "" }] });

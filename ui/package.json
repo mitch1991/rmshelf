@@ -9,7 +9,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run --environment happy-dom src/lib src/components/ui"
+    "test": "vitest run --environment happy-dom src/lib src/components/ui src/pages/Integrations"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",

@@ -1,7 +1,6 @@
 // Nextcloud integration form helpers (IntegrationModal); the server validates again.
 
-// The app password would cross the network unencrypted.
-export const clearText = (url) => /^\s*http:\/\//i.test(url || "");
+import { clearText } from "./url";
 
 // A mapping row; `key` is client-only, a stable React key that is never sent.
 let seq = 0;

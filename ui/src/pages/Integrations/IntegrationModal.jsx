@@ -6,12 +6,43 @@ import s from "./settings.module.scss";
 import apiService from "../../services/api.service";
 import { useSWR } from "../../lib/swr";
 import { SegmentedControl } from "../../components/ui";
+import { clearText, keepsSecret } from "../../lib/url";
 import { wdBody, wdForm } from "../../lib/webdav";
-import { DIRECTIONS, clearText, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
+import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
 const SOON = ["FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
 
-// New (no `integration`) or edit: a directory on this server a Nextcloud account or a WebDAV server (docs/UI_API.md).
+// URL, clear-text warning, user and password: the same for every provider that signs in by URL.
+// `secret` is the form key holding the password.
+function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint }) {
+  const lower = passLabel.toLowerCase();
+  return (
+    <>
+      <Form.Label htmlFor="int-url">Server URL</Form.Label>
+      <Form.Control id="int-url" type="url" placeholder={urlPlaceholder} value={f.url}
+        onChange={(e) => set("url", e.target.value)} />
+      {clearText(f.url) && (
+        <>
+          <div className={`${s.hint} ${s.warn}`} role="alert">
+            <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the {lower} crosses the network
+            unencrypted. It is only accepted for this machine or a private network unless you allow it.
+          </div>
+          <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={f.allowInsecureHttp}
+            onChange={(e) => set("allowInsecureHttp", e.target.checked)} />
+        </>
+      )}
+      <Form.Label htmlFor="int-user">User name</Form.Label>
+      <Form.Control id="int-user" value={f.user} onChange={(e) => set("user", e.target.value)} />
+      <Form.Label htmlFor="int-pass">{passLabel}</Form.Label>
+      <Form.Control id="int-pass" type="password" autoComplete="new-password" value={f[secret]}
+        placeholder={keepsSecret(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
+        aria-describedby={passHint ? "int-pass-hint" : undefined} onChange={(e) => set(secret, e.target.value)} />
+      {passHint && <div id="int-pass-hint" className={s.hint}>{passHint}</div>}
+    </>
+  );
+}
+
+// New (no `integration`) or edit: a directory on this server, a Nextcloud account or a WebDAV server (docs/UI_API.md).
 export default function IntegrationModal({ integration, onSave, onClose }) {
   const [name, setName] = useState(integration?.Name || "");
   const [provider, setProvider] = useState(integration?.Provider || "localfs");
@@ -38,7 +69,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const setWdField = (k, v) => { setWd((f) => ({ ...f, [k]: v })); touched(); };
   const body = () => {
     if (provider === "nextcloud") return ncBody(name, nc);
-    if (provider === "webdav") return wdBody(name, wd, clearText);
+    if (provider === "webdav") return wdBody(name, wd);
     return { name: name.trim(), provider, path: path.trim() };
   };
 
@@ -107,25 +138,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
           </>
         ) : provider === "webdav" ? (
           <>
-            <Form.Label htmlFor="int-url">Server URL</Form.Label>
-            <Form.Control id="int-url" type="url" placeholder="https://dav.example.com/files" value={wd.url}
-              onChange={(e) => setWdField("url", e.target.value)} />
-            {clearText(wd.url) && (
-              <>
-                <div className={`${s.hint} ${s.warn}`} role="alert">
-                  <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the password crosses the network
-                  unencrypted. It is only accepted for this machine or a private network unless you allow it.
-                </div>
-                <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={wd.allowInsecureHttp}
-                  onChange={(e) => setWdField("allowInsecureHttp", e.target.checked)} />
-              </>
-            )}
-            <Form.Label htmlFor="int-user">User name</Form.Label>
-            <Form.Control id="int-user" value={wd.user} onChange={(e) => setWdField("user", e.target.value)} />
-            <Form.Label htmlFor="int-pass">Password</Form.Label>
-            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={wd.password}
-              placeholder={integration && wd.secretSet ? "Saved; leave empty to keep it" : ""}
-              onChange={(e) => setWdField("password", e.target.value)} />
+            <CredentialFields f={wd} set={setWdField} saved={integration?.WebDAV} secret="password" passLabel="Password"
+              urlPlaceholder="https://dav.example.com/files" />
             <Form.Label htmlFor="int-wd-path">Folder</Form.Label>
             <Form.Control id="int-wd-path" placeholder="Leave empty for the URL itself" value={wd.path}
               aria-describedby="int-wd-hint" onChange={(e) => setWdField("path", e.target.value)} />
@@ -133,26 +147,8 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
           </>
         ) : (
           <>
-            <Form.Label htmlFor="int-url">Server URL</Form.Label>
-            <Form.Control id="int-url" type="url" placeholder="https://cloud.example.com" value={nc.url}
-              onChange={(e) => setField("url", e.target.value)} />
-            {clearText(nc.url) && (
-              <>
-                <div className={`${s.hint} ${s.warn}`} role="alert">
-                  <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the app password crosses the network
-                  unencrypted. It is only accepted for this machine or a private network unless you allow it.
-                </div>
-                <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={nc.allowInsecureHttp}
-                  onChange={(e) => setField("allowInsecureHttp", e.target.checked)} />
-              </>
-            )}
-            <Form.Label htmlFor="int-user">User name</Form.Label>
-            <Form.Control id="int-user" value={nc.user} onChange={(e) => setField("user", e.target.value)} />
-            <Form.Label htmlFor="int-pass">App password</Form.Label>
-            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={nc.appPassword}
-              placeholder={integration && nc.secretSet ? "Saved; leave empty to keep it" : ""}
-              aria-describedby="int-pass-hint" onChange={(e) => setField("appPassword", e.target.value)} />
-            <div id="int-pass-hint" className={s.hint}>Create one in Nextcloud under Settings → Security.</div>
+            <CredentialFields f={nc} set={setField} saved={integration?.Nextcloud} secret="appPassword" passLabel="App password"
+              urlPlaceholder="https://cloud.example.com" passHint="Create one in Nextcloud under Settings → Security." />
             <Form.Label as="span" className={s.mapsLabel}>Folders</Form.Label>
             <div className={s.maps}>
               {nc.mappings.map((m, i) => (
