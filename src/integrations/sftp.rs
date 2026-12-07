@@ -24,7 +24,8 @@ const HOST: &str = "Enter the SFTP server's host name, and the port in its own f
 const PIN: &str = "Enter the host key fingerprint as ssh-keygen -l shows it: SHA256:...";
 const WRONG: &str = "The passphrase does not open the private key.";
 const LOCKED: &str = "The private key is protected by a passphrase; enter it.";
-const KEY: &str = "Paste the private key in OpenSSH format (-----BEGIN OPENSSH PRIVATE KEY-----).";
+const KEY: &str =
+    "Paste the private key as the key file reads, e.g. ~/.ssh/id_ed25519 (OpenSSH format).";
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
