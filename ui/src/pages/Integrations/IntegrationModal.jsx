@@ -8,9 +8,10 @@ import { useSWR } from "../../lib/swr";
 import { SegmentedControl } from "../../components/ui";
 import { clearText, keepsSecret } from "../../lib/url";
 import { wdBody, wdForm } from "../../lib/webdav";
+import { FTP_MODES, ftpBody, ftpForm, ftpKeepsSecret, ftpMode } from "../../lib/ftp";
 import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
-const SOON = ["FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
+const SOON = ["Dropbox", "Messaging webhook", "ICS Calendar"];
 
 // URL, clear-text warning, user and password: the same for every provider that signs in by URL.
 // `secret` is the form key holding the password.
@@ -42,13 +43,14 @@ function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, pa
   );
 }
 
-// New (no `integration`) or edit: a directory on this server, a Nextcloud account or a WebDAV server (docs/UI_API.md).
+// New (no `integration`) or edit: a directory on this server, a Nextcloud account, a WebDAV server or an FTP/FTPS server (docs/UI_API.md).
 export default function IntegrationModal({ integration, onSave, onClose }) {
   const [name, setName] = useState(integration?.Name || "");
   const [provider, setProvider] = useState(integration?.Provider || "localfs");
   const [path, setPath] = useState(integration?.Path || "");
   const [nc, setNc] = useState(() => ncForm(integration?.Nextcloud));
   const [wd, setWd] = useState(() => wdForm(integration?.WebDAV));
+  const [ftp, setFtp] = useState(() => ftpForm(integration?.FTP));
   const [root, setRoot] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -67,9 +69,11 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const setField = (k, v) => { setNc((f) => ({ ...f, [k]: v })); touched(); };
   const setMap = (i, k, v) => setField("mappings", nc.mappings.map((m, j) => (j === i ? { ...m, [k]: v } : m)));
   const setWdField = (k, v) => { setWd((f) => ({ ...f, [k]: v })); touched(); };
+  const setFtpField = (k, v) => { setFtp((f) => ({ ...f, [k]: v })); touched(); };
   const body = () => {
     if (provider === "nextcloud") return ncBody(name, nc);
     if (provider === "webdav") return wdBody(name, wd);
+    if (provider === "ftp") return ftpBody(name, ftp);
     return { name: name.trim(), provider, path: path.trim() };
   };
 
@@ -124,6 +128,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
           <option value="localfs">Directory in file system</option>
           <option value="nextcloud">Nextcloud</option>
           <option value="webdav">WebDAV</option>
+          <option value="ftp">FTP / FTPS</option>
           {SOON.map((p) => <option key={p} disabled>{p} (coming soon)</option>)}
         </Form.Select>
 
@@ -144,6 +149,39 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
             <Form.Control id="int-wd-path" placeholder="Leave empty for the URL itself" value={wd.path}
               aria-describedby="int-wd-hint" onChange={(e) => setWdField("path", e.target.value)} />
             <div id="int-wd-hint" className={s.hint}>A folder under the URL. Tablets can browse, download and upload there; uploads never overwrite.</div>
+          </>
+        ) : provider === "ftp" ? (
+          <>
+            <Form.Label htmlFor="int-ftp-mode">Security</Form.Label>
+            <Form.Select id="int-ftp-mode" value={ftp.mode} onChange={(e) => { setFtp((f) => ftpMode(f, e.target.value)); touched(); }}>
+              {FTP_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+            </Form.Select>
+            {ftp.mode === "ftp" && (
+              <>
+                <div className={`${s.hint} ${s.warn}`} role="alert">
+                  <LuAlertTriangle size={14} aria-hidden="true" /> Plain FTP: the password and every file cross the
+                  network unencrypted. Use it only on a network you trust.
+                </div>
+                <Form.Check id="int-ftp-insecure" label="Allow plain FTP to this server" checked={ftp.allowInsecureFtp}
+                  onChange={(e) => setFtpField("allowInsecureFtp", e.target.checked)} />
+              </>
+            )}
+            <Form.Label htmlFor="int-ftp-host">Host</Form.Label>
+            <Form.Control id="int-ftp-host" placeholder="ftp.example.com" value={ftp.host}
+              onChange={(e) => setFtpField("host", e.target.value)} />
+            <Form.Label htmlFor="int-ftp-port">Port</Form.Label>
+            <Form.Control id="int-ftp-port" inputMode="numeric" value={ftp.port}
+              onChange={(e) => setFtpField("port", e.target.value)} />
+            <Form.Label htmlFor="int-user">User name</Form.Label>
+            <Form.Control id="int-user" value={ftp.user} onChange={(e) => setFtpField("user", e.target.value)} />
+            <Form.Label htmlFor="int-pass">Password</Form.Label>
+            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={ftp.password}
+              placeholder={ftpKeepsSecret(integration?.FTP, ftp) ? "Saved; leave empty to keep it" : integration?.FTP?.secretSet ? "Enter the password again" : ""}
+              onChange={(e) => setFtpField("password", e.target.value)} />
+            <Form.Label htmlFor="int-ftp-path">Folder</Form.Label>
+            <Form.Control id="int-ftp-path" placeholder="Leave empty for the login folder" value={ftp.path}
+              aria-describedby="int-ftp-hint" onChange={(e) => setFtpField("path", e.target.value)} />
+            <div id="int-ftp-hint" className={s.hint}>A folder under the login folder. Tablets can browse, download and upload there; uploads never overwrite.</div>
           </>
         ) : (
           <>
@@ -193,7 +231,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
         )}
       </Modal.Body>
       <Modal.Footer className={s.footer}>
-        {(provider === "nextcloud" || provider === "webdav") && (
+        {provider !== "localfs" && (
           <Button variant="outline-secondary" className={s.testBtn} onClick={runTest} disabled={test === "busy" || !root}
             aria-busy={test === "busy"}>{test === "busy" ? "Testing…" : "Test connection"}</Button>
         )}

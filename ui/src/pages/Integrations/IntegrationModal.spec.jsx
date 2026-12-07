@@ -58,3 +58,27 @@ describe("IntegrationModal (WebDAV)", () => {
     expect(document.querySelector('[aria-label="Connection test"]')).toBeNull();
   });
 });
+
+describe("IntegrationModal (FTP)", () => {
+  beforeEach(async () => {
+    await act(async () => type($("int-provider"), "ftp"));
+    await act(async () => { type($("int-ftp-host"), "ftp.lan"); type($("int-user"), "a"); type($("int-pass"), "p"); });
+  });
+
+  it("defaults to explicit FTPS and moves the port with the mode", async () => {
+    expect($("int-ftp-port").value).toBe("21");
+    await act(async () => type($("int-ftp-mode"), "ftps-implicit"));
+    expect($("int-ftp-port").value).toBe("990");
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenCalledWith(undefined, expect.objectContaining({
+      provider: "ftp", host: "ftp.lan", port: 990, mode: "ftps-implicit", password: "p", allowInsecureFtp: false }));
+  });
+
+  it("asks for the plain FTP opt-in only in plain mode", async () => {
+    expect($("int-ftp-insecure")).toBeNull();
+    await act(async () => type($("int-ftp-mode"), "ftp"));
+    await click($("int-ftp-insecure"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenCalledWith(undefined, expect.objectContaining({ mode: "ftp", allowInsecureFtp: true }));
+  });
+});

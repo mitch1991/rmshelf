@@ -24,10 +24,15 @@ const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?
   ics: {label: "Calendar (ICS)", Icon: LuCalendar},
 };
 
-function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}}) {
+function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}, FTP?: {host?: string, port?: number, mode?: string, path?: string}}) {
   if (i.Provider === "localfs") return i.Path || "Whole root";
   if (i.Provider === "nextcloud") return i.Nextcloud?.url || "";
   if (i.Provider === "webdav") return i.WebDAV?.url || "";
+  if (i.Provider === "ftp" && i.FTP) {
+    const {host, port, mode, path} = i.FTP;
+    const h = host?.includes(":") ? `[${host}]` : host;
+    return `${mode === "ftp" ? "ftp" : "ftps"}://${h}:${port}${path ? `/${path}` : ""}`;
+  }
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
 

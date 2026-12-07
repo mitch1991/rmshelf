@@ -1,0 +1,51 @@
+// FTP / FTPS integration form helpers (IntegrationModal); the server validates again.
+
+export const FTP_MODES = [
+  { value: "ftps-explicit", label: "FTPS, explicit (recommended)" },
+  { value: "ftps-implicit", label: "FTPS, implicit" },
+  { value: "ftp", label: "Plain FTP (no encryption)" },
+];
+
+export const defaultPort = (mode) => (mode === "ftps-implicit" ? 990 : 21);
+
+// Saved config (`FTP` of an integration) → form state. The password is never sent back.
+export function ftpForm(ftp) {
+  const mode = ftp?.mode || "ftps-explicit";
+  return {
+    host: ftp?.host || "",
+    port: String(ftp?.port || defaultPort(mode)),
+    mode,
+    user: ftp?.user || "",
+    password: "",
+    path: ftp?.path || "",
+    allowInsecureFtp: !!ftp?.allowInsecureFtp,
+  };
+}
+
+// Picking a mode moves the port along, unless the admin typed a custom one.
+export const ftpMode = (f, mode) => ({
+  ...f,
+  mode,
+  port: Number(f.port) === defaultPort(f.mode) ? String(defaultPort(mode)) : f.port,
+  allowInsecureFtp: mode === "ftp" && f.allowInsecureFtp,
+});
+
+// Form state → request body. A blank password keeps the saved one; the opt-in only counts for plain FTP.
+export function ftpBody(name, f) {
+  return {
+    name: name.trim(),
+    provider: "ftp",
+    host: f.host.trim(),
+    port: Number(f.port) || 0,
+    mode: f.mode,
+    user: f.user.trim(),
+    password: f.password,
+    path: f.path.trim().replace(/^\/+|\/+$/g, ""),
+    allowInsecureFtp: f.mode === "ftp" && f.allowInsecureFtp,
+  };
+}
+
+// The server keeps a saved password only for the same host, port, user and TLS state (docs/UI_API.md).
+export const ftpKeepsSecret = (saved, f) =>
+  !!saved?.secretSet && f.host.trim() === saved.host && (Number(f.port) || 0) === saved.port
+  && f.user.trim() === saved.user && (f.mode === "ftp") === (saved.mode === "ftp");

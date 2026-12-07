@@ -75,7 +75,7 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
 ## Security
 
 - **Rate limit.** `POST /ui/api/login`, `POST /ui/api/register` and `POST /token/json/2/device/new` share one token bucket per client IP: `RATE_LIMIT_PER_MIN` attempts (default 5) as a burst, refilled at the same rate. Over the limit the server returns `429` with `Retry-After` (seconds) and `{"error": ...}`. The buckets live in memory, and idle ones are dropped after a minute.
-- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text. For a plain WebDAV folder see [WebDAV folders](#webdav-folders).
+- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text. For a plain WebDAV folder see [WebDAV folders](#webdav-folders). For FTP/FTPS see [FTP / FTPS folders](#ftp--ftps-folders).
 - **Client IP.** The TCP peer address. Behind a reverse proxy, set `TRUSTED_PROXY=true` so the limit uses the last `X-Forwarded-For` entry (the one your proxy adds). Only set it when a proxy is always in front, or clients can forge the header. Register still refuses any request with forwarded headers.
 - **Headers.** Every response has `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy` that blocks camera, microphone and geolocation. HTML responses add a strict `Content-Security-Policy` (`'self'` only; the inline theme script is allowed by its SHA-256, computed at startup).
 - **HSTS.** `Strict-Transport-Security: max-age=31536000` only with `PUBLIC_TLS=true`. rM Shelf speaks plain HTTP, so TLS comes from your proxy.
@@ -180,6 +180,19 @@ Settings > Integrations > WebDAV lets a tablet browse, download and upload files
 2. Clear-text `http://` is refused, except for localhost and private network addresses, unless **Allow clear-text http** is ticked (the password then crosses the network unencrypted). Redirects are never followed.
 3. Leaving the password blank when editing keeps the saved one only for the same URL and user name. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
 4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
+
+## FTP / FTPS folders
+
+Settings > Integrations > FTP / FTPS lets a tablet browse, download and upload files in one folder on an FTP server (no two-way sync). The tablet sees it as a `localfs` integration.
+
+1. Add an FTP / FTPS integration with host, port, security mode, user name, password and an optional folder under the login folder. The mode is **FTPS explicit** (default, port 21), **FTPS implicit** (port 990) or **plain FTP**. **Test connection** signs in, opens the folder and writes and removes a probe file; saving signs in too.
+2. Plain FTP is refused unless **Allow plain FTP** is ticked: the password and every file then cross the network unencrypted. Prefer FTPS.
+3. Leaving the password blank when editing keeps the saved one only for the same host, port, user name and TLS state. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
+4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
+
+**Security notes**
+- The address a server announces for the data connection (PASV) is ignored; data always goes to the host you configured, so a server cannot point rM Shelf at another machine.
+- FTP has no atomic "create only if missing". An upload goes to a hidden file, then is renamed to the first free name after a check; a file created by someone else in the instant between check and rename can be replaced.
 
 ## Nextcloud folder sync
 
