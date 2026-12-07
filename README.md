@@ -75,7 +75,7 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
 ## Security
 
 - **Rate limit.** `POST /ui/api/login`, `POST /ui/api/register` and `POST /token/json/2/device/new` share one token bucket per client IP: `RATE_LIMIT_PER_MIN` attempts (default 5) as a burst, refilled at the same rate. Over the limit the server returns `429` with `Retry-After` (seconds) and `{"error": ...}`. The buckets live in memory, and idle ones are dropped after a minute.
-- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text.
+- **Integrations (Directory in file system).** A tablet can browse, download and upload files in a server folder. Every integration folder sits inside `INTEGRATIONS_DIR_ROOT`; ids with `..`, absolute paths or symlinks that lead out get `404`. Only an admin can create or edit an integration, and it belongs to the admin's own account. Uploads never overwrite (`name (2).pdf`) and are capped by `INTEGRATIONS_MAX_UPLOAD_MB`. For Nextcloud integrations see [Nextcloud folder sync](#nextcloud-folder-sync); its app password is stored in plain text. For a plain WebDAV folder see [WebDAV folders](#webdav-folders).
 - **Client IP.** The TCP peer address. Behind a reverse proxy, set `TRUSTED_PROXY=true` so the limit uses the last `X-Forwarded-For` entry (the one your proxy adds). Only set it when a proxy is always in front, or clients can forge the header. Register still refuses any request with forwarded headers.
 - **Headers.** Every response has `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin` and a `Permissions-Policy` that blocks camera, microphone and geolocation. HTML responses add a strict `Content-Security-Policy` (`'self'` only; the inline theme script is allowed by its SHA-256, computed at startup).
 - **HSTS.** `Strict-Transport-Security: max-age=31536000` only with `PUBLIC_TLS=true`. rM Shelf speaks plain HTTP, so TLS comes from your proxy.
@@ -171,6 +171,15 @@ in Settings > Storage (or choose This server's disk) and restart: sign-in and th
 Tests: `cargo test`, `scripts/audit-check.sh`, `scripts/totp-check.sh`, `scripts/sync-walk.sh` (against a running server), `BIN=target/debug/rmshelf scripts/conformance.sh`,
 `scripts/s3-test.sh` (S3 backend against a throwaway MinIO container, needs Docker),
 `scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker).
+
+## WebDAV folders
+
+Settings > Integrations > WebDAV lets a tablet browse, download and upload files in one folder on any WebDAV server (no two-way sync, unlike Nextcloud). The tablet sees it as a `localfs` integration.
+
+1. Add a WebDAV integration with the server URL (the WebDAV files root), user name, password and an optional folder under it. **Test connection** signs in and checks the folder; saving does the same.
+2. Clear-text `http://` is refused, except for localhost and private network addresses, unless **Allow clear-text http** is ticked (the password then crosses the network unencrypted). Redirects are never followed.
+3. Leaving the password blank when editing keeps the saved one only for the same URL and user name. It is stored in plain text in `DATADIR/rmshelf.db`, never sent to the browser and scrubbed from errors.
+4. Only PDF and EPUB files are listed. Tablet uploads never overwrite (`name (2).pdf`) and obey `INTEGRATIONS_MAX_UPLOAD_MB`.
 
 ## Nextcloud folder sync
 

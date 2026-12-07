@@ -24,9 +24,10 @@ const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?
   ics: {label: "Calendar (ICS)", Icon: LuCalendar},
 };
 
-function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}}) {
+function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}}) {
   if (i.Provider === "localfs") return i.Path || "Whole root";
   if (i.Provider === "nextcloud") return i.Nextcloud?.url || "";
+  if (i.Provider === "webdav") return i.WebDAV?.url || "";
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
 

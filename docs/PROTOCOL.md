@@ -622,7 +622,8 @@ unchecked, so `..` escapes it. rmshelf:
   Over `INTEGRATIONS_MAX_UPLOAD_MB` (default 200) → `413`, and nothing is kept.
 - Audit event `integration.upload` with the integration name, relative path and size.
 
-**Nextcloud provider.** An integration of provider `nextcloud` (UI_API.md "Integrations") is served
+**Nextcloud and WebDAV providers.** An integration of provider `nextcloud` or `webdav` (UI_API.md
+"Integrations"; a `webdav` one serves its single folder `path` as the root, named `WebDAV`) is served
 by the same tablet routes, ids and shapes; the tablet cannot tell it from `localfs`.
 - `providerType` is `localfs` and `provider` is `localfs` in the list: the tablet only knows that
   type, and this is the compatible choice. Nothing else in the list changes.
