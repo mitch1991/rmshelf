@@ -1,5 +1,5 @@
 use super::*;
-use crate::webdav_fake::{Fake, PASS, USER};
+use crate::webdav_fake::{Fake, PASS, PLAIN, USER};
 
 /// Trimmed from a real Nextcloud 30 answer: encoded href, `&quot;` etag, a 404 propstat with the
 /// props it does not have; then an absolute href, other namespace prefixes and CDATA.
@@ -216,9 +216,13 @@ async fn delete_goes_to_trash_bin() {
         d.trash_purge(&t[0].path).await.unwrap();
     }
     let t = d.trash().await.unwrap();
-    let one = d.propfind(&d.trash, &t[0].path, 0, TRASH_PROPS).await;
+    let one = d
+        .propfind(&d.nc().unwrap().trash, &t[0].path, 0, TRASH_PROPS)
+        .await;
     assert_eq!(one.unwrap()[0].orig.as_deref(), Some(p));
-    let gone = d.propfind(&d.trash, "nope", 0, TRASH_PROPS).await;
+    let gone = d
+        .propfind(&d.nc().unwrap().trash, "nope", 0, TRASH_PROPS)
+        .await;
     assert_eq!(gone, Err(DavError::NotFound));
     d.trash_purge(&t[0].path).await.unwrap();
     assert!(d.trash().await.unwrap().is_empty());
@@ -259,5 +263,35 @@ fn reads_the_user_id() {
         "/principals/users/a%2Fb/",
     ] {
         assert_eq!(principal(&x(bad)), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn plain_dav_is_rooted_at_its_url_without_nextcloud_calls() {
+    let f = Fake::start().await;
+    f.fs.lock().unwrap().put("Books", None);
+    let d = Dav::plain(&format!("{}{PLAIN}/Books", f.url), USER, PASS).unwrap();
+    assert_eq!(d.list("", 0).await.unwrap()[0].path, "");
+    d.put("a.pdf", Put::New, 1, "x".into()).await.unwrap();
+    assert_eq!(f.get("Books/a.pdf").unwrap().data.unwrap(), b"x");
+    // a generic server: no fileid, and `Overwrite: F` (unlike If-None-Match) is what holds
+    assert_eq!(d.list("a.pdf", 0).await.unwrap()[0].fileid, None);
+    d.put("b.pdf", Put::New, 1, "b".into()).await.unwrap();
+    let mv = d.mv("b.pdf", "a.pdf", None).await;
+    assert_eq!(mv, Err(DavError::Precondition));
+    assert!(matches!(d.list("../x", 0).await, Err(DavError::Other(_))));
+    let unsupported = Some(DavError::Unsupported);
+    assert_eq!(d.user_id().await.err(), unsupported);
+    assert_eq!(d.trash().await.err(), unsupported);
+    assert_eq!(d.trash_enabled().await.err(), unsupported);
+    // on a plain Dav these would otherwise DELETE in the files root
+    assert_eq!(d.trash_purge("a.pdf").await.err(), unsupported);
+    assert_eq!(d.delete("a.pdf", None).await.err(), unsupported);
+    assert_eq!(f.get("Books/a.pdf").unwrap().data.unwrap(), b"x");
+    let wrong = Dav::plain(&format!("{}{PLAIN}", f.url), USER, "wrong").unwrap();
+    assert_eq!(wrong.list("", 0).await.err(), Some(DavError::Auth));
+    assert!(Dav::plain("ftp://h/", USER, PASS).is_err());
+    for user in ["", "a:b", "a\nb"] {
+        assert!(Dav::plain(&f.url, user, PASS).is_err(), "{user:?}");
     }
 }

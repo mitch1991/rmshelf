@@ -1,4 +1,4 @@
-//! Minimal WebDAV client for Nextcloud: just the calls the integration needs, with the conditional
+//! Minimal WebDAV client for Nextcloud (and, via `Dav::plain`, any WebDAV server): just the calls the integration needs, with the conditional
 //! headers that keep it from ever overwriting a file (`If-None-Match: *`, `If-Match`, `Overwrite: F`).
 //! `object_store`'s HttpStore cannot send those, nor read `oc:fileid`, so this is hand-rolled on the
 //! reqwest/quick-xml that object_store already brings in.
@@ -16,14 +16,19 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub struct Dav {
     http: reqwest::Client,
-    /// `{server}/remote.php/dav/files/{user}/`
+    /// `{server}/remote.php/dav/files/{user}/`; for `plain`, the URL itself
     files: Url,
+    /// `None` for `plain`: a generic server has neither, so no call can reach them by mistake.
+    nc: Option<NcUrls>,
+    user: String,
+    pass: String,
+}
+
+struct NcUrls {
     /// `{server}/remote.php/dav/`
     dav: Url,
     /// `{server}/remote.php/dav/trashbin/{user}/trash/`
     trash: Url,
-    user: String,
-    pass: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +48,8 @@ pub enum DavError {
     /// Refused to DELETE: the trash bin app is off, so the file would be gone for good.
     NoTrash,
     Status(u16),
+    /// A Nextcloud-only call (user ID, trash bin) on a generic WebDAV server.
+    Unsupported,
     /// Transport or parse failure, already scrubbed.
     Other(String),
 }
@@ -62,6 +69,7 @@ impl std::fmt::Display for DavError {
             DavError::Timeout => "Nextcloud did not answer in time",
             DavError::NoTrash => "the Nextcloud trash bin is disabled; nothing was deleted",
             DavError::Status(s) => return write!(f, "Nextcloud answered {s}"),
+            DavError::Unsupported => "not supported by this WebDAV server",
             DavError::Other(m) => m,
         })
     }
@@ -105,58 +113,64 @@ const TRASH_PROPS: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xml
 
 impl Dav {
     pub fn new(server: &str, user: &str, pass: &str) -> Res<Dav> {
-        let bad =
-            || DavError::Other("The Nextcloud URL must start with http:// or https://".into());
-        let mut base = Url::parse(server.trim()).map_err(|_| bad())?;
-        base.set_query(None);
-        base.set_fragment(None);
-        if !matches!(base.scheme(), "http" | "https") || base.host().is_none() {
-            return Err(bad());
-        }
+        let base = server_url(server, "Nextcloud")?;
         // the path segment is the Nextcloud user ID; `/`, `.` and `..` would point elsewhere
         let ctl = user.chars().any(char::is_control);
         if user.is_empty() || user.contains('/') || matches!(user, "." | "..") || ctl {
             return Err(DavError::Other(format!("invalid user {user:?}")));
         }
-        let root = |kind: &str, tail: &[&str]| {
+        let root = |tail: &[&str]| {
             let mut u = base.clone();
             u.path_segments_mut()
-                .map_err(|_| bad())?
+                .map_err(|_| bad_url("Nextcloud"))?
                 .pop_if_empty()
-                .extend(["remote.php", "dav", kind, user])
+                .extend(["remote.php", "dav"])
                 .extend(tail)
                 .push("");
             Ok::<_, DavError>(u)
         };
-        // one client for every Dav: a tablet request builds a Dav, and must reuse pooled
-        // connections instead of a new TLS setup each time
-        static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let http = match HTTP.get() {
-            Some(c) => c.clone(),
-            None => {
-                let c = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .read_timeout(Duration::from_secs(30))
-                    .build()
-                    .map_err(|e| other(&e.to_string(), pass))?;
-                HTTP.get_or_init(|| c).clone()
-            }
+        let nc = NcUrls {
+            dav: root(&[])?,
+            trash: root(&["trashbin", user, "trash"])?,
         };
-        let mut dav = base.clone();
-        let segs = ["remote.php", "dav", ""];
-        dav.path_segments_mut()
-            .map_err(|_| bad())?
-            .pop_if_empty()
-            .extend(segs);
         Ok(Dav {
-            dav,
-            files: root("files", &[])?,
-            trash: root("trashbin", &["trash"])?,
-            http,
+            files: root(&["files", user])?,
+            nc: Some(nc),
+            http: client(pass)?,
             user: user.into(),
             pass: pass.into(),
         })
+    }
+
+    /// A generic WebDAV server: `url` itself is the files root. Only file calls work; the
+    /// Nextcloud-only ones (`user_id`, trash bin) fail.
+    pub fn plain(url: &str, user: &str, pass: &str) -> Res<Dav> {
+        // Basic auth (RFC 7617) splits user and password at the first `:`
+        if user.is_empty() || user.contains(':') || user.chars().any(char::is_control) {
+            return Err(DavError::Other(format!("invalid user {user:?}")));
+        }
+        let mut files = server_url(url, "WebDAV")?;
+        files
+            .path_segments_mut()
+            .map_err(|_| bad_url("WebDAV"))?
+            .pop_if_empty()
+            .push("");
+        Ok(Dav {
+            files,
+            nc: None,
+            http: client(pass)?,
+            user: user.into(),
+            pass: pass.into(),
+        })
+    }
+
+    /// `false` for a `plain` Dav.
+    pub fn is_nextcloud(&self) -> bool {
+        self.nc.is_some()
+    }
+
+    fn nc(&self) -> Res<&NcUrls> {
+        self.nc.as_ref().ok_or(DavError::Unsupported)
     }
 
     /// `url` would silently drop `.`/`..` (`a/../x` → `a/x`, another file), so they are refused.
@@ -274,7 +288,7 @@ impl Dav {
     pub async fn user_id(&self) -> Res<String> {
         const Q: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
         let hs = [("Depth", "0"), ("Content-Type", "application/xml")];
-        let r = self.send("PROPFIND", self.dav.clone(), &hs, Some(Q.into()));
+        let r = self.send("PROPFIND", self.nc()?.dav.clone(), &hs, Some(Q.into()));
         let xml = self.multistatus(r.await?).await?;
         principal(&xml).ok_or_else(|| bad_answer(&"no current-user-principal"))
     }
@@ -354,13 +368,13 @@ impl Dav {
 
     /// Trash bin entries; `path` is the name inside the trash. `NotFound` when the app is disabled.
     pub async fn trash(&self) -> Res<Vec<Entry>> {
-        let mut v = self.propfind(&self.trash, "", 1, TRASH_PROPS).await?;
+        let mut v = self.propfind(&self.nc()?.trash, "", 1, TRASH_PROPS).await?;
         v.retain(|e| !e.path.is_empty());
         Ok(v)
     }
 
     pub async fn trash_enabled(&self) -> Res<bool> {
-        match self.propfind(&self.trash, "", 0, TRASH_PROPS).await {
+        match self.propfind(&self.nc()?.trash, "", 0, TRASH_PROPS).await {
             Err(DavError::NotFound) => Ok(false),
             r => r.map(|_| true),
         }
@@ -368,10 +382,40 @@ impl Dav {
 
     /// Removes one trash bin entry (by its trash name) for good.
     pub async fn trash_purge(&self, name: &str) -> Res<()> {
-        self.send("DELETE", Self::item(&self.trash, name)?, &[], None)
+        self.send("DELETE", Self::item(&self.nc()?.trash, name)?, &[], None)
             .await
             .map(drop)
     }
+}
+
+fn bad_url(who: &str) -> DavError {
+    DavError::Other(format!("The {who} URL must start with http:// or https://"))
+}
+
+fn server_url(s: &str, who: &str) -> Res<Url> {
+    let mut u = Url::parse(s.trim()).map_err(|_| bad_url(who))?;
+    u.set_query(None);
+    u.set_fragment(None);
+    if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
+        return Err(bad_url(who));
+    }
+    Ok(u)
+}
+
+/// One client for every Dav: a tablet request builds a Dav, and must reuse pooled connections
+/// instead of a new TLS setup each time.
+fn client(pass: &str) -> Res<reqwest::Client> {
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = HTTP.get() {
+        return Ok(c.clone());
+    }
+    let c = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| other(&e.to_string(), pass))?;
+    Ok(HTTP.get_or_init(|| c).clone())
 }
 
 fn written(r: &reqwest::Response) -> Written {
