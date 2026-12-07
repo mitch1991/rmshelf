@@ -30,6 +30,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"
 sha2 = "0.10"
+# rustls on ring, the TLS stack reqwest already uses: no second one
+suppaftp = { version = "13", default-features = false, features = ["tokio-rustls-ring"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "process"] }
 tower-http = { version = "0.6", features = ["trace", "compression-br", "compression-gzip"] }
 tracing = "0.1"
