@@ -330,7 +330,7 @@ Request `{"userid": "<JWT UserID>", "currentPassword": "...", "newPassword": "..
   Polled every 5 s, so it must stay cheap.
 - `POST .../:uuid/approve`, `DELETE .../:uuid` → `404 {"error":"not found"}`.
 
-### Integrations — MUST (providers `localfs`, `nextcloud`, `webdav` and `ftp`)
+### Integrations — MUST (providers `localfs`, `nextcloud`, `webdav`, `ftp` and `sftp`)
 
 Integrations belong to the user who made them (Go `.userprofile` model). Only an admin can
 create or edit one, because a `localfs` integration exposes a server directory; an admin makes
@@ -347,7 +347,7 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
 - Errors (JSON `{"error": msg}`):
   - non-admin POST/PUT → `403 {"error":"Only an admin can add or change a directory integration."}`;
     non-admin `GET /integrations/root` → `403 {"error":"forbidden"}`.
-  - another provider (not `localfs`, `nextcloud`, `webdav`, `ftp`) → `501 {"error":"provider not supported"}`, also on
+  - another provider (not `localfs`, `nextcloud`, `webdav`, `ftp`, `sftp`) → `501 {"error":"provider not supported"}`, also on
     any `PUT` of a saved row whose provider this build does not know (e.g. written by a newer
     version), even one naming a known provider, so its config is never dropped; such a row is
     still listed and can be deleted.
@@ -408,6 +408,18 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   prefilled by mode (21, or 990 for implicit) and `allowInsecureFtp` is only sent ticked for plain FTP,
   which shows a warning that the password and files travel unencrypted. The PASV address the server
   announces is ignored (the data connection goes to the control host). Audit label: never the password.
+- `provider: "sftp"` (backend only so far; full docs with the UI form): `host`, `port` (`0`/absent = 22),
+  `user`, `auth` (`password` default, or `key`), `password`, `privateKey` (OpenSSH format) and `passphrase`
+  (all three write-only), `path` (under the login folder), `hostKey` (`SHA256:...` as `ssh-keygen -l`
+  prints it; other forms → `400`). Response key `SFTP` with `passwordSet`, `privateKeySet`,
+  `passphraseSet`, `secretSet` (for the chosen `auth`) and the read-only `keyEncrypted`. Blank secrets
+  keep the saved ones only for the same host, port and user (a passphrase only with the saved key); a
+  blank `hostKey` keeps the pinned one for the same host and port. Host key: with none pinned, test and
+  save stop after the key exchange, before anything about the account is sent: test answers one failed
+  `Host key` check, save `400 {"error","hostKey"}`; both carry the server's fingerprint in `hostKey`.
+  The admin checks it against the server and sends it back as `hostKey`, which then is pinned. A
+  different key later is refused the same way (the error names both) until the new fingerprint is sent.
+  Save failures after that also answer `400 {"error","hostKey"}`. Tablet file access answers `501` for now.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync
