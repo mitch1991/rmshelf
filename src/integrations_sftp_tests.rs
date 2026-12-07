@@ -216,25 +216,14 @@ async fn sftp_passphrase_stays_with_its_key() {
 async fn sftp_tablet_browse_and_download() {
     let f = Fake::start(key("ed25519").public_key().clone()).await;
     let home = |p: &str| f.dir.join(format!("{}/{p}", &HOME[1..]));
-    for d in ["Books/Deep", "Private"] {
-        std::fs::create_dir_all(home(d)).unwrap();
-    }
-    for (p, b) in [
-        ("Books/a.pdf", "%PDF a"),
-        ("Books/.h.pdf", "x"),
-        ("Books/n.txt", "x"),
-        ("Books/Deep/c.epub", "PK"),
-        ("Private/s.pdf", "secret"),
-    ] {
-        std::fs::write(home(p), b).unwrap();
+    std::fs::create_dir_all(home("Books/Deep")).unwrap();
+    std::fs::create_dir_all(home("Private")).unwrap();
+    for p in "a.pdf .h.pdf n.txt Deep/c.epub ../Private/s.pdf".split(' ') {
+        std::fs::write(home(&format!("Books/{p}")), "%PDF a").unwrap();
     }
     // links out of the folder are refused; one inside it is followed
-    let links = [
-        ("esc", "../Private"),
-        ("esc.pdf", "../Private/s.pdf"),
-        ("in.pdf", "a.pdf"),
-    ];
-    for (l, to) in links {
+    for l in ["esc>../Private", "esc.pdf>../Private/s.pdf", "in.pdf>a.pdf"] {
+        let (l, to) = l.split_once('>').unwrap();
         symlink(to, home(&format!("Books/{l}"))).unwrap();
     }
     let (u, admin) = admin().await;
@@ -265,15 +254,8 @@ async fn sftp_tablet_browse_and_download() {
     );
     assert_eq!(v["subFolders"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["subFolders"][0]["files"][0]["name"], "c");
-    let out = [
-        "/../Private",
-        "/../Private/s.pdf",
-        "/esc",
-        "/esc/s.pdf",
-        "/esc.pdf",
-        "/Gone",
-    ];
-    for p in out {
+    let out = "/../Private /../Private/s.pdf /esc /esc/s.pdf /esc.pdf /Gone /.h.pdf /n.txt";
+    for p in out.split(' ') {
         let r = get(format!("/integrations/v1/{iid}/folders/{}", id(p))).await;
         assert_eq!(r.status, 404, "{p}");
         let r = get(format!("/integrations/v1/{iid}/files/{}", id(p))).await;

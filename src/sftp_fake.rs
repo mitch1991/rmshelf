@@ -311,9 +311,7 @@ impl russh_sftp::server::Handler for Fs {
     }
 
     async fn close(&mut self, id: u32, h: SftpHandle) -> Result<Status, StatusCode> {
-        // the slot stays, so later handles keep their index
-        let o = self.get(&h).ok_or(StatusCode::Failure)?;
-        *o = Open::Dir(None);
+        self.get(&h).ok_or(StatusCode::Failure)?;
         let (error_message, language_tag) = (String::new(), "en".into());
         let status_code = StatusCode::Ok;
         Ok(Status {

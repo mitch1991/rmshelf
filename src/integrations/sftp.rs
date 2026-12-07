@@ -7,7 +7,7 @@ use super::dav_remote::{bad, base, check, host_ok, join, remote_path, run_test, 
 use super::dav_remote::{TestCtx, TEST_BUDGET};
 use super::ftp::limit;
 use super::{keep_secret, mime, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
-use crate::util::{e500, err_json};
+use crate::util::{e500, err_json, sha256_hex};
 use crate::webdav::DavError::{Precondition as Unconfirmed, Tls as KeyMismatch};
 use crate::webdav::{DavError, Res};
 use crate::St;
@@ -24,7 +24,9 @@ use russh_sftp::client::{error::Error as SftpError, SftpSession};
 use russh_sftp::protocol::StatusCode as Fx;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{future::Future, mem::take, sync::Arc, sync::Mutex, time::Duration};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::{future::Future, mem::take, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -400,76 +402,82 @@ async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
     }
 }
 
-/// One signed-in connection; `root` is the configured folder as the server resolves it.
+/// One signed-in connection; `root` is the configured folder as the server resolves it. Dropped on
+/// any path (done, error, timeout, tablet gone), it still ends the session politely (see `close`).
 struct Session {
-    h: Handle<Pin>,
+    h: Option<Handle<Pin>>,
     s: SftpSession,
     root: String,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let (Some(h), Ok(rt)) = (self.h.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(close(h));
+        }
+    }
 }
 
 impl Session {
     /// `c` has a pinned host key (`Sftp::new`) and its private key opened (`Sftp::cfg`).
     async fn open(c: &Cfg) -> Res<Session> {
         let mut h = connect(c, &Seen::default()).await?;
-        let r = async {
-            let s = sign_in(&mut h, c).await?;
-            let root = folder(&s, &c.path).await?;
-            Ok((s, root))
-        };
-        match r.await {
-            Ok((s, root)) => Ok(Session { h, s, root }),
+        let s = match sign_in(&mut h, c).await {
+            Ok(s) => s,
             Err(e) => {
                 close(h).await;
-                Err(e)
+                return Err(e);
             }
-        }
-    }
-
-    async fn close(self) {
-        close(self.h).await;
+        };
+        let (h, root) = (Some(h), String::new());
+        let mut s = Session { h, s, root };
+        s.root = folder(&s.s, &c.path).await?;
+        Ok(s)
     }
 
     /// `rel` as the server resolves it (symlinks too) and what is there. NotFound unless that is
-    /// inside the folder: a link cannot lead out of it.
+    /// inside the folder and, like the listing, names no dot file or folder on either side: a link
+    /// cannot lead out of the folder or to a hidden file.
     async fn real(&self, rel: &str) -> Res<(String, Metadata)> {
-        if rel.split('/').any(|x| x == ".." || x == ".") {
+        let root = self.root.trim_end_matches('/');
+        let dot = |p: &str| p.split('/').any(|x| x.starts_with('.'));
+        if dot(rel) {
             return Err(DavError::NotFound);
         }
-        let p = format!("{}/{rel}", self.root.trim_end_matches('/'));
-        let real: String = io(self.s.canonicalize(p)).await?;
-        let inside = real.strip_prefix(self.root.trim_end_matches('/'));
-        if !matches!(inside, Some(r) if r.is_empty() || r.starts_with('/')) {
+        let real: String = io(self.s.canonicalize(format!("{root}/{rel}"))).await?;
+        let inside = real.strip_prefix(root);
+        if !matches!(inside, Some(r) if (r.is_empty() || r.starts_with('/')) && !dot(r)) {
             return Err(DavError::NotFound);
         }
         let m = io(self.s.metadata(real.as_str())).await?;
         Ok((real, m))
     }
 
+    /// A PDF/EPUB file, by its own name and the one it resolves to (the listing shows no other).
     async fn file(&self, rel: &str) -> Res<(String, Metadata)> {
         match self.real(rel).await? {
-            (p, m) if m.is_regular() => Ok((p, m)),
+            (p, m) if m.is_regular() && mime(base(rel)).and(mime(base(&p))).is_some() => Ok((p, m)),
             _ => Err(DavError::NotFound),
         }
     }
 
-    /// `rel` and `depth` levels below it; only PDF/EPUB files, no dot files. A link counts as what
-    /// it leads to, and only when that is inside the folder.
-    fn node(&self, rel: String, depth: u32) -> BoxFuture<'_, Res<Folder>> {
+    /// Folder `rel` (resolved: `dir`) and `depth` levels below it; only PDF/EPUB files, no dot
+    /// files. Only links cost extra requests: one counts as what it leads to, if that is inside.
+    fn node(&self, rel: String, dir: String, depth: u32) -> BoxFuture<'_, Res<Folder>> {
         Box::pin(async move {
-            let (dir, m) = self.real(&rel).await?;
-            if !m.is_dir() {
-                return Err(DavError::NotFound);
-            }
-            let mut v: Vec<_> = io(self.s.read_dir(dir)).await?.collect();
+            let mut v: Vec<_> = io(self.s.read_dir(dir.as_str())).await?.collect();
             v.retain(|x| !x.file_name().starts_with('.') && !x.file_name().contains('/'));
             v.sort_by_key(|x| x.file_name());
             let mut out = Folder::new(&format!("/{rel}"), base(&rel));
             for x in v {
                 let (name, p) = (x.file_name(), join(&rel, &x.file_name()));
-                let m = match x.file_type().is_symlink() {
-                    false => x.metadata(),
+                let (real, m) = match x.file_type().is_symlink() {
+                    false => (
+                        format!("{}/{name}", dir.trim_end_matches('/')),
+                        x.metadata(),
+                    ),
                     true => match self.real(&p).await {
-                        Ok((_, m)) => m,
+                        Ok(r) => r,
                         Err(DavError::NotFound) => continue,
                         Err(e) => return Err(e),
                     },
@@ -477,7 +485,7 @@ impl Session {
                 if m.is_regular() && mime(&name).is_some() {
                     out.files.push(meta(&p, &m));
                 } else if m.is_dir() && depth > 1 {
-                    match self.node(p, depth - 1).await {
+                    match self.node(p, real, depth - 1).await {
                         Ok(f) => out.folders.push(f),
                         Err(DavError::NotFound) => {}
                         Err(e) => return Err(e),
@@ -500,8 +508,8 @@ fn meta(p: &str, m: &Metadata) -> FileMeta {
     }
 }
 
-/// The download body; it owns the session and ends it at EOF or on an error. Each read gets `IO`,
-/// the whole transfer `limit(size)`.
+/// The download body; it owns the session (ended when the stream is dropped). Each read gets
+/// `IO`, the whole transfer `limit(size)`.
 fn body(s: Session, f: File, size: u64) -> ByteStream {
     let end = tokio::time::Instant::now() + limit(size);
     let st = futures::stream::try_unfold(Some((s, f)), move |state| async move {
@@ -511,18 +519,22 @@ fn body(s: Session, f: File, size: u64) -> ByteStream {
         let mut buf = vec![0; 64 << 10];
         let wait = end.min(tokio::time::Instant::now() + IO);
         let r = tokio::time::timeout_at(wait, f.read(&mut buf)).await;
-        let n = match r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
-            Ok(n) if n > 0 => n,
-            r => {
-                drop(f);
-                s.close().await;
-                return r.map(|_| None);
-            }
+        let n = match r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))? {
+            0 => return Ok(None),
+            n => n,
         };
         buf.truncate(n);
         Ok(Some((Bytes::from(buf), Some((s, f)))))
     });
     st.boxed()
+}
+
+/// Opened private keys by a hash of key and passphrase: the bcrypt rounds run once per key, not
+/// on every tablet request. Cleared whole when it fills up (keys replaced many times).
+fn keys() -> MutexGuard<'static, HashMap<String, Arc<PrivateKey>>> {
+    static K: OnceLock<Mutex<HashMap<String, Arc<PrivateKey>>>> = OnceLock::new();
+    let m = K.get_or_init(Mutex::default);
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Sftp {
@@ -545,8 +557,19 @@ impl Sftp {
     async fn cfg(&self) -> R<Cfg> {
         let mut c = self.c.clone();
         if c.auth == Auth::Key {
-            let k = open_key(c.private_key.clone(), c.passphrase.clone()).await?;
-            c.key = Some(Arc::new(k.0));
+            let id = sha256_hex(format!("{}\0{}", c.private_key, c.passphrase).as_bytes());
+            let hit = keys().get(&id).cloned();
+            let (pk, pp) = (take(&mut c.private_key), take(&mut c.passphrase));
+            let k = match hit {
+                Some(k) => k,
+                None => open_key(pk, pp).await?.0.into(),
+            };
+            let mut m = keys();
+            if m.len() >= 64 {
+                m.clear();
+            }
+            m.insert(id, Arc::clone(&k));
+            c.key = Some(k);
         }
         Ok(c)
     }
@@ -558,21 +581,17 @@ impl Provider for Sftp {
         let c = self.cfg().await?;
         timed(async {
             let s = Session::open(&c).await?;
-            let r = s.node(rel.into(), depth.max(1)).await;
-            s.close().await;
-            r
+            match s.real(rel).await? {
+                (dir, m) if m.is_dir() => s.node(rel.into(), dir, depth.max(1)).await,
+                _ => Err(DavError::NotFound),
+            }
         })
         .await
     }
 
     async fn meta(&self, rel: &str) -> R<FileMeta> {
         let c = self.cfg().await?;
-        let m = timed(async {
-            let s = Session::open(&c).await?;
-            let r = s.file(rel).await;
-            s.close().await;
-            r
-        });
+        let m = timed(async { Session::open(&c).await?.file(rel).await });
         Ok(meta(rel, &m.await?.1))
     }
 
@@ -581,17 +600,11 @@ impl Provider for Sftp {
         let c = self.cfg().await?;
         let (s, f, size) = timed(async {
             let s = Session::open(&c).await?;
-            let r = async {
-                let (p, m) = s.file(rel).await?;
-                Ok((io(s.s.open(p)).await?, m.len()))
-            };
-            match r.await {
-                Ok((f, size)) => Ok((s, f, size)),
-                Err(e) => {
-                    s.close().await;
-                    Err(e)
-                }
-            }
+            let (p, m) = s.file(rel).await?;
+            // checked, then opened by name: only someone changing the server's folder at this
+            // very moment could swap in a link between the two (SFTP v3 cannot open by handle)
+            let f = io(s.s.open(p)).await?;
+            Ok((s, f, m.len()))
         })
         .await?;
         Ok((None, body(s, f, size)))
@@ -599,7 +612,10 @@ impl Provider for Sftp {
 
     /// Not offered yet: the tablet gets 501.
     async fn put_new(&self, _: &str, _: &str, _: &str, _: UploadStream) -> R<(String, u64)> {
-        Err(err_json(501, format!("not supported by {WHO}")))
+        Err(err_json(
+            501,
+            "upload is not supported for SFTP integrations yet",
+        ))
     }
 }
 
