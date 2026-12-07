@@ -1,5 +1,5 @@
 use super::*;
-use crate::webdav_fake::{Fake, PASS, USER};
+use crate::webdav_fake::{Fake, PASS, PLAIN, USER};
 
 /// Trimmed from a real Nextcloud 30 answer: encoded href, `&quot;` etag, a 404 propstat with the
 /// props it does not have; then an absolute href, other namespace prefixes and CDATA.
@@ -260,4 +260,31 @@ fn reads_the_user_id() {
     ] {
         assert_eq!(principal(&x(bad)), None, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn plain_dav_is_rooted_at_its_url_without_nextcloud_calls() {
+    let f = Fake::start().await;
+    f.fs.lock().unwrap().put("Books", None);
+    let d = Dav::plain(&format!("{}{PLAIN}/Books", f.url), USER, PASS).unwrap();
+    assert_eq!(d.list("", 0).await.unwrap()[0].path, "");
+    d.put("a.pdf", Put::New, 1, "x".into()).await.unwrap();
+    assert_eq!(f.get("Books/a.pdf").unwrap().data.unwrap(), b"x");
+    let again = d.put("a.pdf", Put::New, 1, "y".into()).await;
+    assert_eq!(again, Err(DavError::Precondition));
+    assert!(matches!(d.list("../x", 0).await, Err(DavError::Other(_))));
+    for r in [d.user_id().await.err(), d.trash_enabled().await.err()] {
+        assert_eq!(
+            r,
+            Some(DavError::Other("only available on Nextcloud".into()))
+        );
+    }
+    assert!(d.delete("a.pdf", None).await.is_err());
+    assert!(
+        f.get("Books/a.pdf").is_some(),
+        "no DELETE without a trash bin"
+    );
+    let wrong = Dav::plain(&format!("{}{PLAIN}", f.url), USER, "wrong").unwrap();
+    assert_eq!(wrong.list("", 0).await.err(), Some(DavError::Auth));
+    assert!(Dav::plain("ftp://h/", USER, PASS).is_err());
 }

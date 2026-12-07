@@ -15,6 +15,8 @@ pub const USER: &str = "alice";
 pub const PASS: &str = "app-pass-Secr3t";
 const FILES: &str = "/remote.php/dav/files/alice";
 const TRASH: &str = "/remote.php/dav/trashbin/alice/trash";
+/// The same files as a generic WebDAV server serves them (for `Dav::plain`).
+pub const PLAIN: &str = "/dav";
 
 #[derive(Clone)]
 pub struct Node {
@@ -175,9 +177,10 @@ async fn handle(fs: Arc<Mutex<Fs>>, r: Request<Body>) -> Response {
     }
     match rel(&path, TRASH) {
         Some(p) => trash(&mut fs, &parts.method, h, &p),
-        None => match rel(&path, FILES) {
-            Some(p) => files(&mut fs, &parts.method, h, &p, data),
-            None => StatusCode::NOT_FOUND.into_response(),
+        None => match (rel(&path, FILES), rel(&path, PLAIN)) {
+            (Some(p), _) => files(&mut fs, &parts.method, h, FILES, &p, data),
+            (_, Some(p)) => files(&mut fs, &parts.method, h, PLAIN, &p, data),
+            _ => StatusCode::NOT_FOUND.into_response(),
         },
     }
 }
@@ -219,7 +222,7 @@ fn trash(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str) -> Response {
     }
 }
 
-fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Response {
+fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, pre: &str, p: &str, data: Vec<u8>) -> Response {
     let hdr = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let cur = fs.nodes.get(p).cloned();
     if hdr("if-match").is_some_and(|e| cur.as_ref().is_none_or(|c| c.etag != e))
@@ -233,13 +236,13 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
             let Some(n) = cur else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let mut out = entry(&href(FILES, p), &n, "");
+            let mut out = entry(&href(pre, p), &n, "");
             if hdr("depth") == Some("1") && n.data.is_none() {
                 let kids = fs
                     .nodes
                     .iter()
                     .filter(|(k, _)| !k.is_empty() && parent(k) == p);
-                out.extend(kids.map(|(k, c)| entry(&href(FILES, k), c, "")));
+                out.extend(kids.map(|(k, c)| entry(&href(pre, k), c, "")));
             }
             multistatus(out)
         }
@@ -270,7 +273,7 @@ fn files(fs: &mut Fs, m: &Method, h: &HeaderMap, p: &str, data: Vec<u8>) -> Resp
         "MOVE" | "DELETE" if cur.is_none() || p.is_empty() => StatusCode::NOT_FOUND.into_response(),
         "MOVE" => {
             let dest = hdr("destination").and_then(|d| Url::parse(d).ok());
-            let Some(to) = dest.and_then(|d| rel(d.path(), FILES)) else {
+            let Some(to) = dest.and_then(|d| rel(d.path(), pre)) else {
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             if to == p || to.starts_with(&format!("{p}/")) {
