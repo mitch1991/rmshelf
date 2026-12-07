@@ -68,6 +68,8 @@ The image runs as uid `10001`, listens on `3000`, and keeps all state in the `/d
 | `INTEGRATIONS_DIR_ROOT` | `DATADIR/files` | The only folder tablets can browse and upload to (Settings > Integrations). Created on first use |
 | `INTEGRATIONS_MAX_UPLOAD_MB` | `200` | Largest file a tablet can save into an integration folder |
 | `STORAGE_BACKEND` | `local` | `local` (blobs under `DATADIR`) or `s3` (see below) |
+| `SCREENSHARE` | unset | `true` = offer screen share to tablets (OS 3.27+): issues the `screenshare` scope and serves `/screenshare/v1`. Tablets pick it up on their next token refresh |
+| `ICE_SERVERS` | Google STUN | Screen share WebRTC servers, a JSON array such as `[{"urls":["turn:turn.example.com:3478"],"username":"u","credential":"p"}]`. STUN is enough on one network; across the internet you need TURN |
 | `BLOB_ENCRYPTION` | `none` | Experimental scaffold, see Security. Not used for blobs yet |
 
 ## Security

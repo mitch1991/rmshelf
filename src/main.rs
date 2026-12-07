@@ -123,12 +123,13 @@ async fn serve(args: Vec<String>) {
         cfg.storage_url
     );
     let resume = storage::migration::resumable(&db, &cfg.datadir);
+    let rooms = screenshare::Rooms::new(&cfg.secret);
     let st: St = Arc::new(App {
         cfg,
         db,
         blobs: blobs::Blobs::new(blobs, storage),
         hub: Default::default(),
-        rooms: Default::default(),
+        rooms,
         started: std::time::Instant::now(),
     });
     if let Some(job) = resume {
