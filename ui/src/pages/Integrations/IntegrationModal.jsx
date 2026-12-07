@@ -9,7 +9,7 @@ import { SegmentedControl } from "../../components/ui";
 import { clearText, keepsSecret } from "../../lib/url";
 import { wdBody, wdForm } from "../../lib/webdav";
 import { FTP_MODES, ftpBody, ftpForm, ftpKeepsSecret, ftpMode, ftpProblem } from "../../lib/ftp";
-import { SFTP_AUTH, sftpBody, sftpForm, sftpKeepsPassphrase, sftpKeepsSecret, sftpProblem } from "../../lib/sftp";
+import { SFTP_AUTH, sftpBody, sftpForm, sftpKeepsPassphrase, sftpKeepsSecret, sftpProblem, sftpSaved } from "../../lib/sftp";
 import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
 // Providers with a connection test; any other row (unknown to this build) has none.
@@ -19,7 +19,7 @@ const SOON = ["Dropbox", "Messaging webhook", "ICS Calendar"];
 // URL, clear-text warning, user and password: the same for every provider that signs in by URL.
 // `secret` is the form key holding the password; `keeps` says whether a blank one keeps the saved one.
 // Without `urlPlaceholder` the provider has its own address fields and only user and password show.
-function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint, keeps = keepsSecret }) {
+function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint, keeps = keepsSecret, noPass }) {
   const lower = passLabel.toLowerCase();
   return (
     <>
@@ -40,11 +40,13 @@ function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, pa
       </>}
       <Form.Label htmlFor="int-user">User name</Form.Label>
       <Form.Control id="int-user" value={f.user} onChange={(e) => set("user", e.target.value)} />
+      {!noPass && <>
       <Form.Label htmlFor="int-pass">{passLabel}</Form.Label>
       <Form.Control id="int-pass" type="password" autoComplete="new-password" value={f[secret]}
         placeholder={keeps(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
         aria-describedby={passHint ? "int-pass-hint" : undefined} onChange={(e) => set(secret, e.target.value)} />
       {passHint && <div id="int-pass-hint" className={s.hint}>{passHint}</div>}
+      </>}
     </>
   );
 }
@@ -210,13 +212,10 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
             <Form.Label as="span" className={s.mapsLabel}>Sign in with</Form.Label>
             <SegmentedControl aria-label="Authentication" options={SFTP_AUTH} value={sftp.auth}
               onValueChange={(v) => setSftpField("auth", v)} />
-            {sftp.auth === "password" ? (
-              <CredentialFields f={sftp} set={setSftpField} saved={integration?.SFTP} secret="password" passLabel="Password"
-                keeps={sftpKeepsSecret} />
-            ) : (
+            <CredentialFields f={sftp} set={setSftpField} saved={sftpSaved(integration?.SFTP, sftp)} secret="password"
+              passLabel="Password" keeps={() => sftpKeepsSecret(integration?.SFTP, sftp)} noPass={sftp.auth === "key"} />
+            {sftp.auth === "key" && (
               <>
-                <Form.Label htmlFor="int-user">User name</Form.Label>
-                <Form.Control id="int-user" value={sftp.user} onChange={(e) => setSftpField("user", e.target.value)} />
                 <Form.Label htmlFor="int-sftp-key">Private key</Form.Label>
                 <Form.Control id="int-sftp-key" as="textarea" rows={5} spellCheck={false} autoComplete="off"
                   className={s.keyBox} value={sftp.privateKey} onChange={(e) => setSftpField("privateKey", e.target.value)}
@@ -235,17 +234,19 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
               <div className={`${s.hint} ${s.warn}`} role="alert">
                 <LuAlertTriangle size={14} aria-hidden="true" /> The server's host key is <code>{seen}</code>.
                 {sftp.hostKey ? <> It differs from the pinned <code>{sftp.hostKey}</code>: the server was reinstalled, or someone is
-                  in between. Compare it with <code>ssh-keygen -lf</code> on the server.</> : <> Compare it with
-                  <code> ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on the server.</>}
+                  in between. Compare it with <code>ssh-keygen -lf</code> on the server's host key file.</> : <> Compare it with
+                  <code> ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub</code> on the server; the key type it offers may not be ed25519.</>}
               </div>
             )}
             {seen && seen !== sftp.hostKey && sftp.hostKey && (
-              <Button variant="outline-danger" size="sm" onClick={() => { setSftp((f) => ({ ...f, hostKey: seen })); touched(); }}>
-                Accept new key
-              </Button>
+              <div className={s.hint}>
+                <Button variant="outline-danger" size="sm" onClick={() => { setSftp((f) => ({ ...f, hostKey: seen })); touched(); }}>
+                  Accept new key
+                </Button>
+              </div>
             )}
             {seen && (!sftp.hostKey || sftp.hostKey === seen) && (
-              <Form.Check id="int-sftp-hk" label="I've checked this fingerprint" checked={sftp.hostKey === seen}
+              <Form.Check id="int-sftp-hk" label={<>I've checked this fingerprint <code>{seen}</code></>} checked={sftp.hostKey === seen}
                 onChange={(e) => { setSftp((f) => ({ ...f, hostKey: e.target.checked ? seen : "" })); touched(); }} />
             )}
             {!seen && sftp.hostKey && <div className={s.hint}>Pinned host key: <code>{sftp.hostKey}</code></div>}

@@ -430,7 +430,7 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   admin compares it (`ssh-keygen -lf`) and ticks "I've checked this fingerprint", which sends it as `hostKey`.
   Save needs a confirmed key (the form refuses without one; a `400` with `hostKey` shows the fingerprint the
   same way). Editing host or port drops the pin. If the server's key differs from the pinned one the form
-  shows both fingerprints and a separate "Accept new key" button; nothing is accepted without that click.
+  shows both fingerprints (the API gives no key type, so compare with every `ssh_host_*_key.pub`) and a separate "Accept new key" button; nothing is accepted without that click.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { sftpBody, sftpForm, sftpKeepsPassphrase, sftpKeepsSecret, sftpProblem } from "./sftp";
+import { sftpBody, sftpForm, sftpKeepsPassphrase, sftpKeepsSecret, sftpProblem, sftpSaved } from "./sftp";
 
 const saved = { host: "h", port: 22, user: "a", auth: "key", secretSet: true, passphraseSet: true, hostKey: "SHA256:x", keyEncrypted: true };
 
@@ -32,5 +32,15 @@ describe("sftp form", () => {
     expect(sftpKeepsSecret(saved, { ...f, user: "b" })).toBe(false);
     expect(sftpKeepsSecret(saved, { ...f, auth: "password" })).toBe(false);
     expect(sftpKeepsPassphrase(saved, { ...f, port: "2222" })).toBe(false);
+    expect(sftpKeepsPassphrase(saved, { ...f, privateKey: "NEW" })).toBe(false);
+    expect(sftpKeepsPassphrase(saved, { ...f, auth: "password" })).toBe(false);
+    expect(sftpKeepsPassphrase({ ...saved, auth: "password" }, f)).toBe(false);
+  });
+
+  it("asks for a password again only when one was saved", () => {
+    const s = { ...saved, privateKeySet: true, passwordSet: false };
+    expect(sftpSaved(s, { auth: "password" }).secretSet).toBe(false);
+    expect(sftpSaved(s, { auth: "key" }).secretSet).toBe(true);
+    expect(sftpSaved(undefined, { auth: "key" })).toBeUndefined();
   });
 });

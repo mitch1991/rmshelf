@@ -53,4 +53,9 @@ const sameServer = (saved, f) =>
   f.host.trim() === saved.host && (Number(f.port) || 22) === (saved.port || 22) && f.user.trim() === saved.user;
 
 export const sftpKeepsSecret = (saved, f) => !!saved?.secretSet && saved.auth === f.auth && sameServer(saved, f);
-export const sftpKeepsPassphrase = (saved, f) => !!saved?.passphraseSet && sameServer(saved, f);
+
+// `secretSet` covers the saved auth only; the placeholder asks for a password again only if one was saved.
+export const sftpSaved = (saved, f) => saved && { ...saved, secretSet: f.auth === "key" ? saved.privateKeySet : saved.passwordSet };
+// The saved passphrase belongs to the saved key: not with a pasted new key or another auth.
+export const sftpKeepsPassphrase = (saved, f) =>
+  !!saved?.passphraseSet && saved.auth === "key" && f.auth === "key" && !f.privateKey && sameServer(saved, f);

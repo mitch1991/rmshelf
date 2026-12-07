@@ -273,7 +273,7 @@ function removeUser(){
 async function jsonOrThrow(r) {
   if (r.status === 401) return handleError(r);
   const d = await r.json().catch(() => null);
-  if (!r.ok) throw Object.assign(new Error(d?.error || `Something went wrong (${r.status}). Try again.`), { detail: d?.detail });
+  if (!r.ok) throw Object.assign(new Error(d?.error || `Something went wrong (${r.status}). Try again.`), { detail: d?.detail, hostKey: d?.hostKey });
   return d;
 }
 function handleError(r) {

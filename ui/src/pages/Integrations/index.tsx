@@ -5,6 +5,7 @@ import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
 import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTerminal, LuTrash2, LuWebhook} from "react-icons/lu";
 import { effPort } from "../../lib/ftp";
+import { bracketHost } from "../../lib/url";
 import IntegrationModal from "./IntegrationModal";
 import SyncPanel from "./SyncPanel";
 import apiService from "../../services/api.service";
@@ -32,14 +33,13 @@ function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: stri
   if (i.Provider === "webdav") return i.WebDAV?.url || "";
   if (i.Provider === "ftp" && i.FTP) {
     const {host = "", port, mode, path} = i.FTP;
-    const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const h = bracketHost(host);
     const scheme = mode === "ftp" ? "ftp" : mode === "ftps-implicit" ? "ftps" : "ftpes"; // ftpes = explicit TLS
     return `${scheme}://${h}:${effPort(port, mode)}${path ? `/${path}` : ""}`;
   }
   if (i.Provider === "sftp" && i.SFTP) {
     const {host = "", port, user = "", path} = i.SFTP;
-    const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    return `sftp://${user}@${h}:${port || 22}${path ? `/${path}` : ""}`;
+    return `sftp://${user ? `${user}@` : ""}${bracketHost(host)}:${port || 22}${path ? `/${path}` : ""}`;
   }
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
