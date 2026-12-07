@@ -27,6 +27,7 @@ use std::io::ErrorKind::{AlreadyExists, NotFound};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
+mod dav_remote;
 mod localfs;
 mod ncsync_api;
 pub mod nextcloud;

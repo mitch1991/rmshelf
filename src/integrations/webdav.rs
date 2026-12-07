@@ -1,17 +1,18 @@
 //! Provider `webdav`: tablet file access to one folder (`path`) on a generic WebDAV server. The
 //! `Dav` is rooted at that folder, so every path the tablet sends stays inside it; the listing and
 //! upload logic is the one Nextcloud uses (`nextcloud::Remote`).
-use super::nextcloud::{probe, remote_path, server_url, upstream, Remote};
+use super::dav_remote::{self, bad, probe, remote_path, run_test, server_url, upstream};
+use super::dav_remote::{budget_text, TestCtx, TEST_BUDGET};
+// TODO(A2d): `Remote` moves into `dav_remote`; the generic provider should not import nextcloud.
+use super::nextcloud::Remote;
 use super::{keep_secret, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
 use crate::util::*;
 use crate::webdav::{Dav, DavError};
 use crate::St;
 use async_trait::async_trait;
-use axum::response::Response;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
 
 /// Stored in `integrations.config`. `password` never leaves the server (see `ui`).
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -31,10 +32,6 @@ pub fn ui(c: &Cfg) -> Value {
     v["secretSet"] = json!(!c.password.is_empty());
     v.as_object_mut().map(|o| o.remove("password"));
     v
-}
-
-fn bad(m: impl std::fmt::Display) -> Response {
-    err_json(400, m)
 }
 
 /// Form input → config, without any request. A blank `password` keeps `old`'s only for the same
@@ -67,7 +64,10 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     match r.unwrap_or(Err(DavError::Timeout)) {
         Ok(v) if v.iter().any(|e| e.path.is_empty() && e.dir) => Ok(c),
         Ok(_) => Err(bad("WebDAV sign-in failed: the folder is a file.")),
-        Err(e) => Err(bad(format!("WebDAV sign-in failed: {}", hint(&e, false)))),
+        Err(e) => Err(bad(format!(
+            "WebDAV sign-in failed: {}",
+            hint(&e, "Sign in")
+        ))),
     }
 }
 
@@ -81,18 +81,15 @@ fn folder(c: &Cfg) -> crate::webdav::Res<Dav> {
     Dav::plain(u.as_str(), &c.user, &c.password)
 }
 
-const TEST_BUDGET: Duration = Duration::from_secs(10);
-
 /// Connection test for the admin form, shaped like Nextcloud's: sign in (the URL answers WebDAV
 /// for this user), then the folder exists and takes a write (a probe is created and deleted).
 pub async fn test(c: &Cfg) -> Value {
-    let mut out = vec![];
-    let done = tokio::time::timeout(TEST_BUDGET, checks(c, &mut out)).await;
-    if done.is_err() {
-        out.push(check(c, "WebDAV", Err(DavError::Timeout)));
-    }
-    let ok = out.iter().all(|x| x["ok"] == true);
-    json!({ "ok": ok, "checks": out })
+    let who = TestCtx {
+        who: "WebDAV",
+        secret: &c.password,
+        hint,
+    };
+    run_test(who, c, |c, out| Box::pin(checks(c, out))).await
 }
 
 async fn checks(c: &Cfg, out: &mut Vec<Value>) {
@@ -113,16 +110,12 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
 }
 
 fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
-    let (ok, msg) = match r {
-        Ok(m) => (true, m),
-        Err(e) => (false, hint(&e, name.starts_with("Folder "))),
-    };
-    let msg = crate::storage::scrub(&msg, &[&c.password]);
-    json!({ "name": name, "ok": ok, "message": msg })
+    dav_remote::check(&c.password, hint, name, r)
 }
 
 /// Fixed texts; transport details (hosts, IPs, ports) only go to the log.
-fn hint(e: &DavError, folder: bool) -> String {
+fn hint(e: &DavError, name: &str) -> String {
+    let folder = name.starts_with("Folder ");
     match e {
         DavError::Auth => "Wrong user name or password.",
         DavError::NotFound if folder => "Folder not found on the WebDAV server.",
@@ -132,7 +125,7 @@ fn hint(e: &DavError, folder: bool) -> String {
         }
         DavError::Forbidden => "The WebDAV server denied access.",
         DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
-        DavError::Timeout => "The WebDAV server did not answer within 10 seconds.",
+        DavError::Timeout => return budget_text("The WebDAV server"),
         DavError::Redirect(s) => {
             return format!("The WebDAV server redirects ({s}); use the final URL.")
         }
