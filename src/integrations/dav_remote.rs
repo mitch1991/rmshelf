@@ -3,15 +3,17 @@
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{TmpFile, UploadStream, R};
 use crate::util::*;
-use crate::webdav::{Dav, DavError, Entry, Put};
+use crate::webdav::{Dav, DavError, Entry, Put, Res};
 use crate::St;
 use axum::response::Response;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use reqwest::Url;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The "did not answer" text of the connection test, from `TEST_BUDGET`.
 pub(super) fn budget_text(who: &str) -> String {
@@ -157,6 +159,75 @@ pub(super) async fn probe(
     Ok("Exists and is writable.".into())
 }
 
+/// The slowest transfer rate allowed on top of `BUDGET` (see `limit`), in bytes per second.
+const MIN_RATE: u64 = 16 << 10;
+
+/// Longest a transfer of `size` bytes may take in all: a server that trickles data cannot hold
+/// the request and its connections open for as long as it likes.
+pub(super) fn limit(size: u64) -> Duration {
+    BUDGET + Duration::from_secs(size / MIN_RATE)
+}
+
+pub(super) fn other(e: impl std::fmt::Display) -> DavError {
+    DavError::Other(e.to_string())
+}
+
+/// `f` within `BUDGET`, its error as the tablet's response (`map_err`, which names the server).
+pub(super) async fn timed<T>(
+    who: &str,
+    map_err: impl FnOnce(DavError) -> Response,
+    f: impl Future<Output = Res<T>>,
+) -> R<T> {
+    match tokio::time::timeout(BUDGET, f).await {
+        Ok(r) => r.map_err(map_err),
+        Err(_) => Err(err_json(504, format!("{who} did not answer in time"))),
+    }
+}
+
+/// The spooled upload body of a remote provider: spooled before connecting (a session could idle
+/// out while the tablet sends), then stored by `store` in its own task that owns the spool file.
+/// A tablet that disconnects drops this future, and what `store` left half-written on the server
+/// must still be removed. Returns the stored path and the size.
+pub(super) async fn spool_store<F, Fut>(
+    tmp_dir: &std::path::Path,
+    prefix: &str,
+    body: UploadStream,
+    (dir, stem, ext): (&str, &str, &str),
+    store: F,
+) -> R<(String, u64)>
+where
+    F: FnOnce(TmpFile, u64, (String, String, String)) -> Fut + Send + 'static,
+    Fut: Future<Output = R<String>> + Send,
+{
+    tokio::fs::create_dir_all(tmp_dir).await.map_err(e500)?;
+    let tmp = TmpFile(tmp_dir.join(format!("{prefix}-upload-{}.tmp", uuid())));
+    let size = spool(&tmp.0, body, false).await?;
+    let names = (dir.to_string(), stem.to_string(), ext.to_string());
+    let task = tokio::spawn(async move { store(tmp, size, names).await });
+    let name = task.await.map_err(e500)??;
+    Ok((format!("/{}", join(dir, &name)), size))
+}
+
+/// The spool file `tmp` into `w`, each write given `wait`; a failed write is `map_err`. `w` is not
+/// closed: how a transfer ends differs per protocol.
+pub(super) async fn copy_spooled(
+    tmp: &std::path::Path,
+    w: &mut (impl AsyncWrite + Unpin),
+    wait: Duration,
+    map_err: fn(std::io::Error) -> DavError,
+) -> Res<()> {
+    let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut buf).await.map_err(other)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let r = tokio::time::timeout(wait, w.write_all(&buf[..n])).await;
+        r.map_err(|_| DavError::Timeout)?.map_err(map_err)?;
+    }
+}
+
 /// A WebDAV error → a fixed-text response for the tablet, naming the server `who`; the details
 /// only go to the log.
 pub(super) fn upstream(who: &str, e: DavError) -> Response {
@@ -190,7 +261,7 @@ pub(super) fn join(dir: &str, n: &str) -> String {
     }
 }
 
-/// A whole tablet request (a deep browse is many PROPFINDs) gets this long.
+/// A whole tablet request (a deep browse is many listings, a download's start) gets this long.
 const BUDGET: Duration = Duration::from_secs(30);
 
 /// Temp files a crash left behind (`TmpFile` never dropped) are older than any live upload.
