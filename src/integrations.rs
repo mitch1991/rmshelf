@@ -3,7 +3,8 @@
 //! through `Provider`; the tablet JSON shapes are built here so every provider answers alike.
 //! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`);
 //! provider `nextcloud` (integrations/nextcloud.rs) reaches the mapped folders of a Nextcloud account;
-//! provider `webdav` (integrations/webdav.rs) one folder on any WebDAV server.
+//! provider `webdav` (integrations/webdav.rs) one folder on any WebDAV server; provider `ftp`
+//! (integrations/ftp.rs) one folder on an FTPS (or, opted in, plain FTP) server.
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
 use crate::{audit, St};
@@ -28,6 +29,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 mod dav_remote;
+mod ftp;
 mod localfs;
 mod ncsync_api;
 pub mod nextcloud;
@@ -41,6 +43,7 @@ type R<T = Response> = Result<T, Response>;
 const LOCALFS: &str = "localfs";
 const NEXTCLOUD: &str = "nextcloud";
 const WEBDAV: &str = "webdav";
+const FTP: &str = "ftp";
 const ROOT_ID: &str = "root";
 const MAX_DEPTH: u32 = 5;
 const BAD_PATH: &str = "Pick a folder inside the root. Do not use .. or start with /.";
@@ -241,6 +244,7 @@ enum Kind {
     LocalFs,
     Nextcloud,
     WebDav,
+    Ftp,
 }
 
 fn kind(name: &str) -> R<Kind> {
@@ -253,6 +257,7 @@ impl Kind {
             LOCALFS => Some(Kind::LocalFs),
             NEXTCLOUD => Some(Kind::Nextcloud),
             WEBDAV => Some(Kind::WebDav),
+            FTP => Some(Kind::Ftp),
             _ => None,
         }
     }
@@ -263,6 +268,7 @@ impl Kind {
             Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
+            Kind::Ftp => return Err(err_json(501, "provider not supported")),
         })
     }
 
@@ -283,6 +289,10 @@ impl Kind {
             }
             Kind::WebDav => {
                 let c = webdav::validate(v, saved_cfg(old).as_ref()).await?;
+                serde_json::to_value(c).map_err(e500)
+            }
+            Kind::Ftp => {
+                let c = ftp::validate(v, saved_cfg(old).as_ref()).await?;
                 serde_json::to_value(c).map_err(e500)
             }
         }
@@ -308,6 +318,7 @@ impl Kind {
                 });
                 v["WebDAV"] = webdav::ui(&c);
             }
+            Kind::Ftp => v["FTP"] = ftp::ui(&typed(i)),
         }
     }
 
@@ -322,6 +333,14 @@ impl Kind {
             Kind::WebDav => {
                 let u = i.cfg["url"].as_str()?;
                 Some(format!("{:?} webdav {u:?} path {:?}", i.name, i.path))
+            }
+            Kind::Ftp => {
+                let c = &i.cfg;
+                let (h, m) = (c["host"].as_str()?, c["mode"].as_str()?);
+                Some(format!(
+                    "{:?} ftp {h:?} port {} {m} path {:?}",
+                    i.name, c["port"], i.path
+                ))
             }
         }
     }
@@ -341,13 +360,17 @@ impl Kind {
                 let c = webdav::parse(v, saved_cfg(old).as_ref())?;
                 Ok(webdav::test(&c).await)
             }
+            Kind::Ftp => {
+                let c = ftp::parse(v, saved_cfg(old).as_ref())?;
+                Ok(ftp::test(&c).await)
+            }
         }
     }
 
     /// Ids of the sync state that survives an edit of `old` (this provider) to `cfg`.
     fn kept_state(self, old: &Integ, cfg: &Value) -> Vec<String> {
         match self {
-            Kind::LocalFs | Kind::WebDav => vec![],
+            Kind::LocalFs | Kind::WebDav | Kind::Ftp => vec![],
             Kind::Nextcloud => {
                 let o: Option<nextcloud::Cfg> = saved_cfg(Some(old));
                 match (o, serde_json::from_value(cfg.clone()).ok()) {
@@ -364,6 +387,7 @@ impl Kind {
             Kind::LocalFs => "LocalFS root",
             Kind::Nextcloud => "Nextcloud",
             Kind::WebDav => "WebDAV",
+            Kind::Ftp => "FTP",
         }
     }
 }
@@ -384,6 +408,11 @@ fn saved_cfg<T: DeserializeOwned>(old: Option<&Integ>) -> Option<T> {
     let c = serde_json::from_value(o.cfg.clone());
     c.map_err(|e| tracing::warn!("integration {}: unreadable saved config: {e}", o.id))
         .ok()
+}
+
+/// The integration's typed config; an unreadable one is logged and read as the default.
+fn typed<T: DeserializeOwned + Default>(i: &Integ) -> T {
+    saved_cfg(Some(i)).unwrap_or_default()
 }
 
 /// A blank secret in an edit keeps the saved one, but only when `ident` (server and account) is
@@ -661,6 +690,8 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
+        // FTP has no tablet file access yet: an entry would fail on every browse
+        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Ftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,
