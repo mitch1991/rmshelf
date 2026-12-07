@@ -220,12 +220,111 @@ pub trait Provider: Send + Sync {
 /// The user's integration and its provider.
 fn provider(st: &St, uid: &str, int: &str) -> R<(Integ, Box<dyn Provider>)> {
     let i = one(st, uid, int)?;
-    let p: Box<dyn Provider> = match i.provider.as_str() {
-        LOCALFS => Box::new(LocalFs::new(st, &i.path)?),
-        NEXTCLOUD => Box::new(Nextcloud::new(st, &i.cfg)?),
-        _ => return Err(err_json(501, "provider not supported")),
-    };
+    let p = kind(&i.provider)?.open(st, &i)?;
     Ok((i, p))
+}
+
+// ---------- provider kinds ----------
+
+/// Every provider this build knows, and the one place that dispatches on it: a new provider is a
+/// module plus one arm in each method here. Any other name answers 501.
+#[derive(Clone, Copy)]
+enum Kind {
+    LocalFs,
+    Nextcloud,
+}
+
+fn kind(name: &str) -> R<Kind> {
+    Kind::of(name).ok_or_else(|| err_json(501, "provider not supported"))
+}
+
+impl Kind {
+    fn of(name: &str) -> Option<Kind> {
+        match name {
+            LOCALFS => Some(Kind::LocalFs),
+            NEXTCLOUD => Some(Kind::Nextcloud),
+            _ => None,
+        }
+    }
+
+    /// File access for the tablet.
+    fn open(self, st: &St, i: &Integ) -> R<Box<dyn Provider>> {
+        Ok(match self {
+            Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
+            Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
+        })
+    }
+
+    /// Form input `v` → stored config. `old` is the saved integration only when it has this
+    /// provider, so a blank secret can keep the saved one (see `keep_secret`).
+    async fn config(
+        self,
+        st: &St,
+        v: &Value,
+        path: Option<String>,
+        old: Option<&Integ>,
+    ) -> R<Value> {
+        match self {
+            Kind::LocalFs => dir_config(st, &path.unwrap_or_default()),
+            Kind::Nextcloud => {
+                let old = old.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
+                let c = nextcloud::validate(v, old.as_ref()).await?;
+                serde_json::to_value(c).map_err(e500)
+            }
+        }
+    }
+
+    /// Adds the provider's settings to the UI object; secrets never, only whether one is set.
+    fn ui(self, i: &Integ, v: &mut Value) {
+        match self {
+            Kind::LocalFs => {}
+            Kind::Nextcloud => {
+                let c = serde_json::from_value(i.cfg.clone());
+                let c = c.unwrap_or_else(|e| {
+                    tracing::warn!("integration {}: unreadable nextcloud config: {e}", i.id);
+                    Default::default()
+                });
+                v["Nextcloud"] = nextcloud::ui(&c);
+            }
+        }
+    }
+
+    /// Audit detail: secret-free.
+    fn label(self, i: &Integ) -> Option<String> {
+        match self {
+            Kind::LocalFs => None,
+            Kind::Nextcloud => {
+                let u = i.cfg["url"].as_str()?;
+                Some(format!("{:?} nextcloud {u:?}", i.name))
+            }
+        }
+    }
+
+    /// Connection test of form input `v`; `old` as for `config`.
+    async fn test(self, v: &Value, old: Option<&Integ>) -> R<Value> {
+        match self {
+            Kind::LocalFs => Err(err_json(
+                400,
+                "Connection test is only available for Nextcloud.",
+            )),
+            Kind::Nextcloud => {
+                let old = old.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
+                let c = nextcloud::parse(v, old.as_ref())?;
+                Ok(nextcloud::test(&c).await)
+            }
+        }
+    }
+}
+
+/// A blank secret in an edit keeps the saved one. Pass `saved` only when the server and account
+/// are unchanged, so editing the address cannot send the saved secret to another host.
+pub fn keep_secret(new: String, saved: Option<&str>, missing: &str) -> R<String> {
+    if !new.is_empty() {
+        return Ok(new);
+    }
+    saved
+        .map(String::from)
+        .ok_or_else(|| err_json(400, missing))
 }
 
 // ---------- storage ----------
@@ -243,22 +342,15 @@ impl Integ {
     fn ui(&self) -> Value {
         let mut v =
             json!({"ID": self.id, "Name": self.name, "Provider": self.provider, "Path": self.path});
-        if self.provider == NEXTCLOUD {
-            let c = serde_json::from_value(self.cfg.clone());
-            let c = c.unwrap_or_else(|e| {
-                tracing::warn!("integration {}: unreadable nextcloud config: {e}", self.id);
-                Default::default()
-            });
-            v["Nextcloud"] = nextcloud::ui(&c);
+        if let Some(k) = Kind::of(&self.provider) {
+            k.ui(self, &mut v);
         }
         v
     }
-    /// Audit detail: secret-free.
+    /// Audit detail: secret-free. Also for a row of an unknown provider, so it can be deleted.
     fn label(&self) -> String {
-        match self.cfg["url"].as_str() {
-            Some(u) if self.provider == NEXTCLOUD => format!("{:?} nextcloud {u:?}", self.name),
-            _ => format!("{:?} path {:?}", self.name, self.path),
-        }
+        let l = Kind::of(&self.provider).and_then(|k| k.label(self));
+        l.unwrap_or_else(|| format!("{:?} path {:?}", self.name, self.path))
     }
 }
 
@@ -323,9 +415,7 @@ async fn validate(
     // an edit that leaves the provider out keeps it (and its config), never resets to localfs
     let provider = i.provider.or(prev.map(|o| o.provider.clone()));
     let provider = provider.unwrap_or_else(|| LOCALFS.into());
-    if provider != LOCALFS && provider != NEXTCLOUD {
-        return Err(err_json(501, "provider not supported"));
-    }
+    let k = kind(&provider)?;
     if !w.is_admin {
         return Err(err_json(
             403,
@@ -339,13 +429,13 @@ async fn validate(
     if name.is_empty() {
         return Err(err_json(400, "Name is required."));
     }
-    if provider == NEXTCLOUD {
-        let old = prev.filter(|o| o.provider == NEXTCLOUD);
-        let old = old.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
-        let c = nextcloud::validate(&v, old.as_ref()).await?;
-        return Ok((name, provider, serde_json::to_value(c).map_err(e500)?));
-    }
-    let rel = i.path.unwrap_or_default();
+    let old = prev.filter(|o| o.provider == provider);
+    let cfg = k.config(st, &v, i.path, old).await?;
+    Ok((name, provider, cfg))
+}
+
+/// `localfs` config: the folder under the root, created when missing.
+fn dir_config(st: &St, rel: &str) -> R<Value> {
     let root = root(st).map_err(e500)?;
     let bad = || err_json(400, BAD_PATH);
     let full = resolve(&root, rel.trim()).ok_or_else(bad)?;
@@ -353,8 +443,7 @@ async fn validate(
     if !full.is_dir() {
         return Err(bad());
     }
-    let path = clean(rel.trim());
-    Ok((name, provider, json!({ "path": path })))
+    Ok(json!({ "path": clean(rel.trim()) }))
 }
 
 fn ip(peer: SocketAddr, h: &HeaderMap) -> String {
@@ -491,14 +580,10 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
     // the provider as `validate` reads it: the body's, else the saved one's, else localfs
     let i = Input::deserialize(&v).map_err(|e| err_json(400, e))?;
     let saved = old.flatten().map(|o| o.provider.clone());
-    if i.provider.or(saved).as_deref().unwrap_or(LOCALFS) != NEXTCLOUD {
-        let only = "Connection test is only available for Nextcloud.";
-        return Err(err_json(400, only));
-    }
-    let prev = old.flatten().filter(|o| o.provider == NEXTCLOUD);
-    let prev = prev.and_then(|o| serde_json::from_value(o.cfg.clone()).ok());
-    let c = nextcloud::parse(&v, prev.as_ref())?;
-    Ok(Json(nextcloud::test(&c).await).into_response())
+    let provider = i.provider.or(saved).unwrap_or_else(|| LOCALFS.into());
+    let prev = old.flatten().filter(|o| o.provider == provider);
+    let r = kind(&provider)?.test(&v, prev).await?;
+    Ok(Json(r).into_response())
 }
 
 // ---------- tablet ----------

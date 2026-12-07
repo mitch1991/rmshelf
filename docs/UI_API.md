@@ -347,7 +347,9 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
 - Errors (JSON `{"error": msg}`):
   - non-admin POST/PUT → `403 {"error":"Only an admin can add or change a directory integration."}`;
     non-admin `GET /integrations/root` → `403 {"error":"forbidden"}`.
-  - another provider (not `localfs`, `nextcloud`) → `501 {"error":"provider not supported"}`.
+  - another provider (not `localfs`, `nextcloud`) → `501 {"error":"provider not supported"}`, also on
+    `PUT` of a saved row whose provider this build does not know; such a row is still listed
+    and can be deleted.
   - empty name → `400 {"error":"Name is required."}`.
   - bad path (absolute, `..`, outside the root after symlinks) → `400 {"error":"Pick a folder inside the root. Do not use .. or start with /."}`.
 - `path` empty = the root itself. A missing folder is created (only under the checked part).
@@ -375,7 +377,7 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   `keepVersions` 0-1000, `paused`): new integrations default to `both`/15/10/0; omitted keys on `PUT`
   keep their value; invalid → `400`.
 - `POST /integrations/test` (form as is) and `POST /integrations/:id/test` (a blank password is the
-  saved one only when `url` and `user` equal the stored ones, as for `PUT`; else `400 "Enter an app password."`) — admin only (`403`), other providers `400`, unknown id `404`. 10 s budget, `200`
+  saved one only when `url` and `user` equal the stored ones, as for `PUT`; else `400 "Enter an app password."`) — admin only (`403`), `localfs` → `400 "Connection test is only available for Nextcloud."`, a provider this build does not know (also a saved row's) `501`, unknown id `404`. 10 s budget, `200`
   `{"ok", "checks":[{"name","ok","message"}]}` with checks `Sign in`, `Trash bin`, one per mapping,
   and `Clean up`. Messages never contain the app password.
 - Audit label: name and URL, never the password.

@@ -3,7 +3,7 @@
 //! `remotePath` as a top-level folder; ids encode the real Nextcloud path, nothing outside the
 //! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
-use super::{Provider, TmpFile, UploadStream, R};
+use super::{keep_secret, Provider, TmpFile, UploadStream, R};
 use crate::ncsync::Settings;
 use crate::util::*;
 use crate::webdav::{Dav, DavError, Entry, Put};
@@ -126,12 +126,9 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     if c.user.is_empty() || c.user.chars().any(char::is_control) {
         return Err(bad("Enter the Nextcloud user name."));
     }
-    if c.app_password.is_empty() {
-        c.app_password = old
-            .filter(|o| o.url == c.url && o.user == c.user)
-            .map(|o| o.app_password.clone())
-            .ok_or_else(|| bad("Enter an app password."))?;
-    }
+    let saved = old.filter(|o| o.url == c.url && o.user == c.user);
+    let saved = saved.map(|o| o.app_password.as_str());
+    c.app_password = keep_secret(c.app_password, saved, "Enter an app password.")?;
     if c.mappings.is_empty() {
         return Err(bad("Add at least one folder mapping."));
     }

@@ -568,4 +568,17 @@ async fn unknown_provider_is_501() {
         )
         .await;
     err(&r, 501);
+
+    // the web side still lists it, refuses to test or edit it, and can delete it
+    let r = t.u.req("GET", "/ui/api/integrations", &t.admin, "").await;
+    assert_eq!(r.json()[0]["Provider"], "other");
+    let path = format!("/ui/api/integrations/{iid}");
+    let r =
+        t.u.req("POST", &format!("{path}/test"), &t.admin, "{}")
+            .await;
+    err(&r, 501);
+    let r = t.u.req("PUT", &path, &t.admin, r#"{"name":"M"}"#).await;
+    err(&r, 501);
+    let r = t.u.req("DELETE", &path, &t.admin, "").await;
+    assert_eq!(r.status, 202, "{}", r.body);
 }
