@@ -34,6 +34,7 @@ mod localfs;
 mod ncsync_api;
 pub mod nextcloud;
 mod webdav;
+use ftp::Ftp;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
 use webdav::WebDav;
@@ -123,7 +124,8 @@ fn enc(rel: &str) -> String {
 }
 
 /// Tablet id → clean `a/b` path relative to the integration folder (`root` = `""`). `..`, a second
-/// root, `\` and NUL are refused here, so no provider ever sees a path that could leave its folder.
+/// root, `\` and control characters (CR/LF would inject FTP commands) are refused here, so no
+/// provider ever sees a path that could leave its folder.
 fn dec(id: &str) -> Option<String> {
     if id == ROOT_ID {
         return Some(String::new());
@@ -131,7 +133,7 @@ fn dec(id: &str) -> Option<String> {
     let s = String::from_utf8(URL_SAFE.decode(id).ok()?).ok()?;
     let s = s.strip_prefix('/').unwrap_or(&s);
     let bad = |c: Component| !matches!(c, Component::Normal(_) | Component::CurDir);
-    if s.contains(['\\', '\0']) || Path::new(s).components().any(bad) {
+    if s.contains('\\') || s.contains(char::is_control) || Path::new(s).components().any(bad) {
         return None;
     }
     Some(clean(s))
@@ -268,7 +270,7 @@ impl Kind {
             Kind::LocalFs => Box::new(LocalFs::new(st, &i.path)?),
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
-            Kind::Ftp => return Err(err_json(501, "provider not supported")),
+            Kind::Ftp => Box::new(Ftp::new(st, &i.cfg)?),
         })
     }
 
@@ -302,22 +304,8 @@ impl Kind {
     fn ui(self, i: &Integ, v: &mut Value) {
         match self {
             Kind::LocalFs => {}
-            Kind::Nextcloud => {
-                let c = serde_json::from_value(i.cfg.clone());
-                let c = c.unwrap_or_else(|e| {
-                    tracing::warn!("integration {}: unreadable nextcloud config: {e}", i.id);
-                    Default::default()
-                });
-                v["Nextcloud"] = nextcloud::ui(&c);
-            }
-            Kind::WebDav => {
-                let c = serde_json::from_value(i.cfg.clone());
-                let c = c.unwrap_or_else(|e| {
-                    tracing::warn!("integration {}: unreadable webdav config: {e}", i.id);
-                    Default::default()
-                });
-                v["WebDAV"] = webdav::ui(&c);
-            }
+            Kind::Nextcloud => v["Nextcloud"] = nextcloud::ui(&typed(i)),
+            Kind::WebDav => v["WebDAV"] = webdav::ui(&typed(i)),
             Kind::Ftp => v["FTP"] = ftp::ui(&typed(i)),
         }
     }
@@ -690,8 +678,6 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
-        // FTP has no tablet file access yet: an entry would fail on every browse
-        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Ftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,
