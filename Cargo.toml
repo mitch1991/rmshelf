@@ -24,6 +24,7 @@ qrcodegen = "1.8"
 quick-xml = "0.38"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+rustls-native-certs = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,8 +32,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"
 sha2 = "0.10"
 # rustls on ring, the TLS stack reqwest already uses: no second one
-suppaftp = { version = "13", default-features = false, features = ["tokio-rustls-ring"] }
+suppaftp = { version = "13", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower-http = { version = "0.6", features = ["trace", "compression-br", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
