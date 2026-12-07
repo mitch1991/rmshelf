@@ -230,7 +230,7 @@ fn write_denied(e: DavError) -> DavError {
 
 /// Longest a transfer of `size` bytes may take in all: a server that trickles data cannot hold
 /// the request and both connections open for as long as it likes.
-fn limit(size: u64) -> Duration {
+pub(super) fn limit(size: u64) -> Duration {
     BUDGET + Duration::from_secs(size / MIN_RATE)
 }
 

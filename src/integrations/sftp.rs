@@ -1,23 +1,31 @@
 //! Provider `sftp`: one folder (`path`, under the login folder) on an SFTP server, signing in with
 //! a password or a private key. The host key is pinned (`hostKey`, `SHA256:...`): until the admin
 //! sends the one the server shows, and whenever it differs, the connection ends after the key
-//! exchange, before anything about the account is sent. Tablet file access answers 501 for now.
-use super::dav_remote::host_ok;
-use super::dav_remote::{bad, check, remote_path, run_test, TestCtx, TEST_BUDGET};
-use super::{keep_secret, R};
-use crate::util::e500;
+//! exchange, before anything about the account is sent. Each tablet request opens its own
+//! connection, and every path it names is resolved by the server and must stay in the folder.
+use super::dav_remote::{bad, base, check, host_ok, join, remote_path, run_test, upstream};
+use super::dav_remote::{TestCtx, TEST_BUDGET};
+use super::ftp::limit;
+use super::{keep_secret, mime, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
+use crate::util::{e500, err_json};
 use crate::webdav::DavError::{Precondition as Unconfirmed, Tls as KeyMismatch};
 use crate::webdav::{DavError, Res};
+use crate::St;
+use async_trait::async_trait;
+use axum::body::Bytes;
 use axum::{http::StatusCode, response::IntoResponse, Json};
+use futures::{future::BoxFuture, StreamExt};
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::{Fingerprint, HashAlg, Kdf};
 use russh::keys::PublicKeyOrCertificate as K;
 use russh::keys::{decode_secret_key, Error as KeyError, PrivateKey, PrivateKeyWithHashAlg};
+use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::client::{error::Error as SftpError, SftpSession};
 use russh_sftp::protocol::StatusCode as Fx;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{future::Future, mem::take, sync::Arc, sync::Mutex, time::Duration};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 /// Every connect and request; below `TEST_BUDGET`, so a stalled step is reported as itself.
@@ -30,6 +38,9 @@ const PIN: &str = "Enter the host key fingerprint as ssh-keygen -l shows it: SHA
 const WRONG: &str = "The passphrase does not open the private key.";
 const LOCKED: &str = "The private key is protected by a passphrase; enter it.";
 const KEY: &str = "Paste the private key as the key file reads (OpenSSH format).";
+/// A whole browse, or the start of a download (a deep browse is many listings).
+const BUDGET: Duration = Duration::from_secs(30);
+const WHO: &str = "SFTP server";
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -371,6 +382,225 @@ async fn close(h: Handle<Pin>) {
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
     r.unwrap_or_else(|e| tracing::debug!("sftp: disconnect: {e:?}"));
+}
+
+/// Like `upstream`, but a changed host key is named as such.
+fn up(e: DavError) -> axum::response::Response {
+    match e {
+        KeyMismatch => err_json(502, "SFTP server host key changed; confirm the new one"),
+        e => upstream(WHO, e),
+    }
+}
+
+/// `f` within `BUDGET`, its error as the tablet's response.
+async fn timed<T>(f: impl Future<Output = Res<T>>) -> R<T> {
+    match tokio::time::timeout(BUDGET, f).await {
+        Ok(r) => r.map_err(up),
+        Err(_) => Err(err_json(504, format!("{WHO} did not answer in time"))),
+    }
+}
+
+/// One signed-in connection; `root` is the configured folder as the server resolves it.
+struct Session {
+    h: Handle<Pin>,
+    s: SftpSession,
+    root: String,
+}
+
+impl Session {
+    /// `c` has a pinned host key (`Sftp::new`) and its private key opened (`Sftp::cfg`).
+    async fn open(c: &Cfg) -> Res<Session> {
+        let mut h = connect(c, &Seen::default()).await?;
+        let r = async {
+            let s = sign_in(&mut h, c).await?;
+            let root = folder(&s, &c.path).await?;
+            Ok((s, root))
+        };
+        match r.await {
+            Ok((s, root)) => Ok(Session { h, s, root }),
+            Err(e) => {
+                close(h).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn close(self) {
+        close(self.h).await;
+    }
+
+    /// `rel` as the server resolves it (symlinks too) and what is there. NotFound unless that is
+    /// inside the folder: a link cannot lead out of it.
+    async fn real(&self, rel: &str) -> Res<(String, Metadata)> {
+        if rel.split('/').any(|x| x == ".." || x == ".") {
+            return Err(DavError::NotFound);
+        }
+        let p = format!("{}/{rel}", self.root.trim_end_matches('/'));
+        let real: String = io(self.s.canonicalize(p)).await?;
+        let inside = real.strip_prefix(self.root.trim_end_matches('/'));
+        if !matches!(inside, Some(r) if r.is_empty() || r.starts_with('/')) {
+            return Err(DavError::NotFound);
+        }
+        let m = io(self.s.metadata(real.as_str())).await?;
+        Ok((real, m))
+    }
+
+    async fn file(&self, rel: &str) -> Res<(String, Metadata)> {
+        match self.real(rel).await? {
+            (p, m) if m.is_regular() => Ok((p, m)),
+            _ => Err(DavError::NotFound),
+        }
+    }
+
+    /// `rel` and `depth` levels below it; only PDF/EPUB files, no dot files. A link counts as what
+    /// it leads to, and only when that is inside the folder.
+    fn node(&self, rel: String, depth: u32) -> BoxFuture<'_, Res<Folder>> {
+        Box::pin(async move {
+            let (dir, m) = self.real(&rel).await?;
+            if !m.is_dir() {
+                return Err(DavError::NotFound);
+            }
+            let mut v: Vec<_> = io(self.s.read_dir(dir)).await?.collect();
+            v.retain(|x| !x.file_name().starts_with('.') && !x.file_name().contains('/'));
+            v.sort_by_key(|x| x.file_name());
+            let mut out = Folder::new(&format!("/{rel}"), base(&rel));
+            for x in v {
+                let (name, p) = (x.file_name(), join(&rel, &x.file_name()));
+                let m = match x.file_type().is_symlink() {
+                    false => x.metadata(),
+                    true => match self.real(&p).await {
+                        Ok((_, m)) => m,
+                        Err(DavError::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    },
+                };
+                if m.is_regular() && mime(&name).is_some() {
+                    out.files.push(meta(&p, &m));
+                } else if m.is_dir() && depth > 1 {
+                    match self.node(p, depth - 1).await {
+                        Ok(f) => out.folders.push(f),
+                        Err(DavError::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                } else if m.is_dir() {
+                    out.folders.push(Folder::new(&format!("/{p}"), &name));
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn meta(p: &str, m: &Metadata) -> FileMeta {
+    FileMeta {
+        rel: format!("/{p}"),
+        name: base(p).into(),
+        size: m.len(),
+        modified: m.mtime.map_or(0, i64::from),
+    }
+}
+
+/// The download body; it owns the session and ends it at EOF or on an error. Each read gets `IO`,
+/// the whole transfer `limit(size)`.
+fn body(s: Session, f: File, size: u64) -> ByteStream {
+    let end = tokio::time::Instant::now() + limit(size);
+    let st = futures::stream::try_unfold(Some((s, f)), move |state| async move {
+        let Some((s, mut f)) = state else {
+            return Ok(None);
+        };
+        let mut buf = vec![0; 64 << 10];
+        let wait = end.min(tokio::time::Instant::now() + IO);
+        let r = tokio::time::timeout_at(wait, f.read(&mut buf)).await;
+        let n = match r.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
+            Ok(n) if n > 0 => n,
+            r => {
+                drop(f);
+                s.close().await;
+                return r.map(|_| None);
+            }
+        };
+        buf.truncate(n);
+        Ok(Some((Bytes::from(buf), Some((s, f)))))
+    });
+    st.boxed()
+}
+
+pub struct Sftp {
+    c: Cfg,
+}
+
+impl Sftp {
+    /// The stored row passes `check_cfg` again and must have a pinned host key: without one, any
+    /// server would be accepted.
+    pub fn new(_: &St, cfg: &Value) -> R<Self> {
+        let c: Cfg = serde_json::from_value(cfg.clone()).map_err(e500)?;
+        check_cfg(&c)?;
+        if c.host_key.is_empty() {
+            return Err(bad(PIN));
+        }
+        Ok(Sftp { c })
+    }
+
+    /// The config with its private key opened (stored as text only).
+    async fn cfg(&self) -> R<Cfg> {
+        let mut c = self.c.clone();
+        if c.auth == Auth::Key {
+            let k = open_key(c.private_key.clone(), c.passphrase.clone()).await?;
+            c.key = Some(Arc::new(k.0));
+        }
+        Ok(c)
+    }
+}
+
+#[async_trait]
+impl Provider for Sftp {
+    async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
+        let c = self.cfg().await?;
+        timed(async {
+            let s = Session::open(&c).await?;
+            let r = s.node(rel.into(), depth.max(1)).await;
+            s.close().await;
+            r
+        })
+        .await
+    }
+
+    async fn meta(&self, rel: &str) -> R<FileMeta> {
+        let c = self.cfg().await?;
+        let m = timed(async {
+            let s = Session::open(&c).await?;
+            let r = s.file(rel).await;
+            s.close().await;
+            r
+        });
+        Ok(meta(rel, &m.await?.1))
+    }
+
+    /// The length is left unknown (chunked): the file may change between stat and read.
+    async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)> {
+        let c = self.cfg().await?;
+        let (s, f, size) = timed(async {
+            let s = Session::open(&c).await?;
+            let r = async {
+                let (p, m) = s.file(rel).await?;
+                Ok((io(s.s.open(p)).await?, m.len()))
+            };
+            match r.await {
+                Ok((f, size)) => Ok((s, f, size)),
+                Err(e) => {
+                    s.close().await;
+                    Err(e)
+                }
+            }
+        })
+        .await?;
+        Ok((None, body(s, f, size)))
+    }
+
+    /// Not offered yet: the tablet gets 501.
+    async fn put_new(&self, _: &str, _: &str, _: &str, _: UploadStream) -> R<(String, u64)> {
+        Err(err_json(501, format!("not supported by {WHO}")))
+    }
 }
 
 #[cfg(test)]

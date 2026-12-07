@@ -39,6 +39,7 @@ mod webdav;
 use ftp::Ftp;
 use localfs::LocalFs;
 use nextcloud::Nextcloud;
+use sftp::Sftp;
 use webdav::WebDav;
 
 type R<T = Response> = Result<T, Response>;
@@ -281,7 +282,7 @@ impl Kind {
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
             Kind::Ftp => Box::new(Ftp::new(st, &i.cfg)?),
-            Kind::Sftp => return Err(err_json(501, "provider not supported")),
+            Kind::Sftp => Box::new(Sftp::new(st, &i.cfg)?),
         })
     }
 
@@ -830,8 +831,6 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
-        // SFTP has no tablet file access yet
-        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Sftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,
