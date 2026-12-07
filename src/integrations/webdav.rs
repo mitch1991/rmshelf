@@ -1,10 +1,8 @@
 //! Provider `webdav`: tablet file access to one folder (`path`) on a generic WebDAV server. The
 //! `Dav` is rooted at that folder, so every path the tablet sends stays inside it; the listing and
-//! upload logic is the one Nextcloud uses (`nextcloud::Remote`).
+//! upload logic is the one Nextcloud uses (`dav_remote::Remote`).
 use super::dav_remote::{self, bad, probe, remote_path, run_test, server_url, upstream};
-use super::dav_remote::{budget_text, TestCtx, TEST_BUDGET};
-// TODO(A2d): `Remote` moves into `dav_remote`; the generic provider should not import nextcloud.
-use super::nextcloud::Remote;
+use super::dav_remote::{budget_text, Remote, TestCtx, TEST_BUDGET};
 use super::{keep_secret, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
 use crate::util::*;
 use crate::webdav::{Dav, DavError};
