@@ -1,0 +1,60 @@
+import React, { act } from "react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { createRoot } from "react-dom/client";
+
+vi.mock("../../lib/swr", () => ({ useSWR: () => ({ data: null }) }));
+vi.mock("../../services/api.service", () => ({
+  default: {
+    integrationroot: vi.fn(() => Promise.resolve({ root: "/data/files" })),
+    testintegration: vi.fn(() => Promise.resolve({ ok: true, checks: [{ name: "Sign in", ok: true, message: "ok" }] })),
+    createintegration: vi.fn(() => Promise.resolve({})),
+  },
+}));
+
+import apiService from "../../services/api.service";
+import IntegrationModal from "./IntegrationModal";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// React tracks the input value itself, so a plain `.value =` would not fire onChange.
+function type(el, value) {
+  const proto = el.tagName === "SELECT" ? HTMLSelectElement : HTMLInputElement;
+  Object.getOwnPropertyDescriptor(proto.prototype, "value").set.call(el, value);
+  el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+}
+const $ = (id) => document.getElementById(id);
+const flush = () => act(async () => { await Promise.resolve(); });
+
+let onSave;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  document.body.innerHTML = "<div id=r></div>";
+  onSave = vi.fn();
+  await act(async () => createRoot($("r")).render(<IntegrationModal onSave={onSave} onClose={() => {}} />));
+  await flush();
+  await act(async () => type($("int-provider"), "webdav"));
+  await act(async () => { type($("int-name"), " Dav "); type($("int-url"), "http://d.lan"); type($("int-user"), "a"); type($("int-pass"), "p"); type($("int-wd-path"), "/Books/"); });
+});
+
+const click = (el) => act(async () => { el.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+const button = (text) => [...document.querySelectorAll("button")].find((b) => b.textContent.includes(text));
+
+describe("IntegrationModal (WebDAV)", () => {
+  it("tests and saves the WebDAV request body", async () => {
+    await click($("int-insecure"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenCalledWith(undefined, { name: "Dav", provider: "webdav", url: "http://d.lan",
+      user: "a", password: "p", path: "Books", allowInsecureHttp: true });
+    expect(document.querySelector('[aria-label="Connection test"]').textContent).toContain("Sign in");
+    await act(async () => { document.querySelector("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(apiService.createintegration).toHaveBeenCalledWith(expect.objectContaining({ provider: "webdav", password: "p" }));
+  });
+
+  it("drops a stale test result on any edit", async () => {
+    await click(button("Test connection"));
+    expect(document.querySelector('[aria-label="Connection test"]')).not.toBeNull();
+    await act(async () => type($("int-user"), "b"));
+    expect(document.querySelector('[aria-label="Connection test"]')).toBeNull();
+  });
+});

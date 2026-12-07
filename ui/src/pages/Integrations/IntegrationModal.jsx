@@ -6,16 +6,49 @@ import s from "./settings.module.scss";
 import apiService from "../../services/api.service";
 import { useSWR } from "../../lib/swr";
 import { SegmentedControl } from "../../components/ui";
-import { DIRECTIONS, clearText, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
+import { clearText, keepsSecret } from "../../lib/url";
+import { wdBody, wdForm } from "../../lib/webdav";
+import { DIRECTIONS, folderOptions, mappingProblem, ncBody, ncForm, newRow, syncProblem } from "../../lib/nextcloud";
 
-const SOON = ["WebDAV", "FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
+const SOON = ["FTP", "Dropbox", "Messaging webhook", "ICS Calendar"];
 
-// New (no `integration`) or edit: a directory on this server or a Nextcloud account (docs/UI_API.md).
+// URL, clear-text warning, user and password: the same for every provider that signs in by URL.
+// `secret` is the form key holding the password.
+function CredentialFields({ f, set, saved, secret, passLabel, urlPlaceholder, passHint }) {
+  const lower = passLabel.toLowerCase();
+  return (
+    <>
+      <Form.Label htmlFor="int-url">Server URL</Form.Label>
+      <Form.Control id="int-url" type="url" placeholder={urlPlaceholder} value={f.url}
+        onChange={(e) => set("url", e.target.value)} />
+      {clearText(f.url) && (
+        <>
+          <div className={`${s.hint} ${s.warn}`} role="alert">
+            <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the {lower} crosses the network
+            unencrypted. It is only accepted for this machine or a private network unless you allow it.
+          </div>
+          <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={f.allowInsecureHttp}
+            onChange={(e) => set("allowInsecureHttp", e.target.checked)} />
+        </>
+      )}
+      <Form.Label htmlFor="int-user">User name</Form.Label>
+      <Form.Control id="int-user" value={f.user} onChange={(e) => set("user", e.target.value)} />
+      <Form.Label htmlFor="int-pass">{passLabel}</Form.Label>
+      <Form.Control id="int-pass" type="password" autoComplete="new-password" value={f[secret]}
+        placeholder={keepsSecret(saved, f) ? "Saved; leave empty to keep it" : saved?.secretSet ? `Enter the ${lower} again` : ""}
+        aria-describedby={passHint ? "int-pass-hint" : undefined} onChange={(e) => set(secret, e.target.value)} />
+      {passHint && <div id="int-pass-hint" className={s.hint}>{passHint}</div>}
+    </>
+  );
+}
+
+// New (no `integration`) or edit: a directory on this server, a Nextcloud account or a WebDAV server (docs/UI_API.md).
 export default function IntegrationModal({ integration, onSave, onClose }) {
   const [name, setName] = useState(integration?.Name || "");
   const [provider, setProvider] = useState(integration?.Provider || "localfs");
   const [path, setPath] = useState(integration?.Path || "");
   const [nc, setNc] = useState(() => ncForm(integration?.Nextcloud));
+  const [wd, setWd] = useState(() => wdForm(integration?.WebDAV));
   const [root, setRoot] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -33,7 +66,12 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
   const touched = () => { if (!error?.info) setError(null); setTest(null); run.current++; };
   const setField = (k, v) => { setNc((f) => ({ ...f, [k]: v })); touched(); };
   const setMap = (i, k, v) => setField("mappings", nc.mappings.map((m, j) => (j === i ? { ...m, [k]: v } : m)));
-  const body = () => (provider === "nextcloud" ? ncBody(name, nc) : { name: name.trim(), provider, path: path.trim() });
+  const setWdField = (k, v) => { setWd((f) => ({ ...f, [k]: v })); touched(); };
+  const body = () => {
+    if (provider === "nextcloud") return ncBody(name, nc);
+    if (provider === "webdav") return wdBody(name, wd);
+    return { name: name.trim(), provider, path: path.trim() };
+  };
 
   async function handleSubmit(event) {
     event.preventDefault();
@@ -85,6 +123,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
           onChange={(e) => { setProvider(e.target.value); touched(); }}>
           <option value="localfs">Directory in file system</option>
           <option value="nextcloud">Nextcloud</option>
+          <option value="webdav">WebDAV</option>
           {SOON.map((p) => <option key={p} disabled>{p} (coming soon)</option>)}
         </Form.Select>
 
@@ -97,28 +136,19 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
               {root ? <>Folders live under <code>{root}</code>. A new folder is created for you.</> : " "}
             </div>
           </>
+        ) : provider === "webdav" ? (
+          <>
+            <CredentialFields f={wd} set={setWdField} saved={integration?.WebDAV} secret="password" passLabel="Password"
+              urlPlaceholder="https://dav.example.com/files" />
+            <Form.Label htmlFor="int-wd-path">Folder</Form.Label>
+            <Form.Control id="int-wd-path" placeholder="Leave empty for the URL itself" value={wd.path}
+              aria-describedby="int-wd-hint" onChange={(e) => setWdField("path", e.target.value)} />
+            <div id="int-wd-hint" className={s.hint}>A folder under the URL. Tablets can browse, download and upload there; uploads never overwrite.</div>
+          </>
         ) : (
           <>
-            <Form.Label htmlFor="int-url">Server URL</Form.Label>
-            <Form.Control id="int-url" type="url" placeholder="https://cloud.example.com" value={nc.url}
-              onChange={(e) => setField("url", e.target.value)} />
-            {clearText(nc.url) && (
-              <>
-                <div className={`${s.hint} ${s.warn}`} role="alert">
-                  <LuAlertTriangle size={14} aria-hidden="true" /> Clear-text http: the app password crosses the network
-                  unencrypted. It is only accepted for this machine or a private network unless you allow it.
-                </div>
-                <Form.Check id="int-insecure" label="Allow clear-text http to this server" checked={nc.allowInsecureHttp}
-                  onChange={(e) => setField("allowInsecureHttp", e.target.checked)} />
-              </>
-            )}
-            <Form.Label htmlFor="int-user">User name</Form.Label>
-            <Form.Control id="int-user" value={nc.user} onChange={(e) => setField("user", e.target.value)} />
-            <Form.Label htmlFor="int-pass">App password</Form.Label>
-            <Form.Control id="int-pass" type="password" autoComplete="new-password" value={nc.appPassword}
-              placeholder={integration && nc.secretSet ? "Saved; leave empty to keep it" : ""}
-              aria-describedby="int-pass-hint" onChange={(e) => setField("appPassword", e.target.value)} />
-            <div id="int-pass-hint" className={s.hint}>Create one in Nextcloud under Settings → Security.</div>
+            <CredentialFields f={nc} set={setField} saved={integration?.Nextcloud} secret="appPassword" passLabel="App password"
+              urlPlaceholder="https://cloud.example.com" passHint="Create one in Nextcloud under Settings → Security." />
             <Form.Label as="span" className={s.mapsLabel}>Folders</Form.Label>
             <div className={s.maps}>
               {nc.mappings.map((m, i) => (
@@ -149,21 +179,21 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
               ))}
             </div>
             <div className={s.hint}>An edit on the tablet is sent once it stayed unchanged for the edit delay. 0 versions keeps all.</div>
-            {test && test !== "busy" && (
-              <ul className={s.checks} aria-label="Connection test">
-                {test.checks.map((c) => (
-                  <li key={c.name} className={c.ok ? s.ok : s.fail}>
-                    {c.ok ? <LuCheck size={16} aria-label="passed" /> : <LuX size={16} aria-label="failed" />}
-                    <span><strong>{c.name}</strong> {c.message}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
           </>
+        )}
+        {test && test !== "busy" && (
+          <ul className={s.checks} aria-label="Connection test">
+            {test.checks.map((c) => (
+              <li key={c.name} className={c.ok ? s.ok : s.fail}>
+                {c.ok ? <LuCheck size={16} aria-label="passed" /> : <LuX size={16} aria-label="failed" />}
+                <span><strong>{c.name}</strong> {c.message}</span>
+              </li>
+            ))}
+          </ul>
         )}
       </Modal.Body>
       <Modal.Footer className={s.footer}>
-        {provider === "nextcloud" && (
+        {(provider === "nextcloud" || provider === "webdav") && (
           <Button variant="outline-secondary" className={s.testBtn} onClick={runTest} disabled={test === "busy" || !root}
             aria-busy={test === "busy"}>{test === "busy" ? "Testing…" : "Test connection"}</Button>
         )}
