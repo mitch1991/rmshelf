@@ -433,6 +433,12 @@ async fn web_viewer_signals_with_tablet() {
     assert_eq!(st(&u, "GET", "room", "", "").await, 401);
     assert_eq!(st(&u, "DELETE", &room, &web, "").await, 204);
     assert_eq!(st(&u, "GET", "room", &web, "").await, 404);
+    // the viewer's stop sticks: the tablet's keepalive does not bring the room back
+    let ka = format!("/screenshare/v1/rooms/{id}/keepalive");
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 404);
+    assert_eq!(st(&u, "GET", "room", &web, "").await, 404);
+    u.st.rooms.expire(Duration::from_secs(60));
+    assert_eq!(code(&u, &a, "POST", &ka, "").await, 404);
 }
 
 /// The status of a web viewer request to /ui/api/screenshare/`p`.
@@ -449,6 +455,12 @@ async fn web_offer_times_out_and_is_rate_limited() {
     assert_eq!(code(&u, &a, "POST", "/screenshare/v1/rooms", "").await, 201);
     let r = u.req("GET", "/ui/api/screenshare/offer", &web, "").await;
     assert_eq!(r.json()["error"], "timeout waiting for offer");
+    // one open wait per browser; the finished one above no longer counts
+    let o = "/ui/api/screenshare/offer";
+    let (r1, r2) = tokio::join!(u.req("GET", o, &web, ""), u.req("GET", o, &web, ""));
+    let mut got = [r1.status, r2.status];
+    got.sort();
+    assert_eq!(got, [409, 504]);
     // per user: 10 a minute (a room-less user answers fast)
     u.register("web-rl@x", "pw").await;
     let rl = u.session("web-rl@x", "pw").await;

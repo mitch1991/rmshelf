@@ -657,7 +657,7 @@ also relayed to the user's devices over the notifications websocket (5.3).
 | `POST /screenshare/v1/rooms/join-active` | `200` `{"roomId","clients","iceServers"}` (the caller's newest room), or `404 {"error":"no active room"}` |
 | `GET /screenshare/v1/rooms/:id` | `200` `{"roomId","createdAt","clients"}`, or `404 {"error":"room not found"}` |
 | `DELETE /screenshare/v1/rooms/:id` | `204`, also when the room is already gone |
-| `POST /screenshare/v1/rooms/:id/keepalive` | `200`. An unknown id minted for the caller is re-created (rooms are lost on restart, the tablet keeps its id); any other unknown id → `404` |
+| `POST /screenshare/v1/rooms/:id/keepalive` | `200`. An unknown id minted for the caller is re-created (rooms are lost on restart, the tablet keeps its id); a room the web viewer stopped (for 10 min) or any other unknown id → `404` |
 | `POST /screenshare/v1/rooms/:id/messages/broadcast` | Body: any JSON, stored as the payload. Drops the room's older messages (a new negotiation). `200`, `400` not JSON, `404` |
 | `POST /screenshare/v1/rooms/:id/messages/direct` | Body `{"payload":…,"targetClientId":"…"}` (target required). Appended. `200`, `400`, `404` |
 

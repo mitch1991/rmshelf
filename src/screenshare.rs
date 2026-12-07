@@ -15,9 +15,9 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -27,6 +27,8 @@ const PER_USER: usize = 4;
 const MAX_MSGS: usize = 256;
 /// Bounds a room's memory: 4 rooms × 1 MiB per user.
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
+/// A room the viewer stopped stays refused to keepalive this long; the tablet gives up long before.
+const STOPPED: Duration = Duration::from_secs(10 * 60);
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
 /// After the offer, the reply goes once no message came for this long (the ICE candidates)…
@@ -73,24 +75,58 @@ impl Room {
 }
 
 /// Every lookup takes the caller's uid: a room is only visible to the user who owns it. The key
-/// binds room ids to their owner (`owned_id`).
-#[derive(Default)]
-pub struct Rooms(Mutex<HashMap<String, Room>>, Vec<u8>);
+/// binds room ids to their owner (`owned_id`). Lock order: `rooms`, then `stopped`.
+pub struct Rooms {
+    rooms: Mutex<HashMap<String, Room>>,
+    /// Room ids the viewer stopped, with when: keepalive must not bring them back.
+    stopped: Mutex<HashMap<String, Instant>>,
+    key: Vec<u8>,
+    /// Each offer request makes the tablet start a negotiation and holds a request open up to
+    /// `offer_wait`, so a user gets a few per minute…
+    offers: Limiter<String>,
+    /// …and a browser one at a time (the viewer client ids waiting).
+    waiting: Mutex<HashSet<String>>,
+}
+
+impl Default for Rooms {
+    fn default() -> Rooms {
+        Rooms::new(&[])
+    }
+}
+
+/// The viewer's open offer wait; dropping it lets the browser ask again.
+pub struct OfferWait<'a>(&'a Rooms, String);
+
+impl Drop for OfferWait<'_> {
+    fn drop(&mut self) {
+        relock(&self.0.waiting).remove(&self.1);
+    }
+}
+
+fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl Rooms {
     pub fn new(key: &[u8]) -> Rooms {
-        Rooms(Default::default(), key.to_vec())
+        Rooms {
+            rooms: Default::default(),
+            stopped: Default::default(),
+            key: key.to_vec(),
+            offers: Limiter::new(10, Instant::now()),
+            waiting: Default::default(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Room>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        relock(&self.rooms)
     }
 
     /// The last 7 bytes of a room id are a MAC of the first 9 (a v4 UUID's random part, version and
     /// variant) and the owner. Keepalive re-creates only rooms whose id is the caller's, which holds
     /// after a restart too, when the server has forgotten every room.
     fn mac(&self, uid: &str, head: &[u8]) -> Hmac<Sha256> {
-        let mut m = Hmac::<Sha256>::new_from_slice(&self.1).expect("hmac takes any key");
+        let mut m = Hmac::<Sha256>::new_from_slice(&self.key).expect("hmac takes any key");
         for part in [b"screenshare-room".as_slice(), uid.as_bytes(), &[0], head] {
             m.update(part);
         }
@@ -147,13 +183,14 @@ impl Rooms {
     }
 
     /// Rooms live in memory but the tablet keeps its room id across a server restart, so an unknown
-    /// id minted for the caller is re-created: `Some(true)`. None when the room is someone else's or
-    /// the id was not minted for the caller.
+    /// id minted for the caller is re-created: `Some(true)`. None when the room is someone else's,
+    /// the id was not minted for the caller or the viewer stopped it (`stop`).
     pub fn keepalive(&self, uid: &str, dev: &str, id: &str) -> Option<bool> {
         let mut m = self.lock();
         match m.get_mut(id) {
             Some(r) if r.owner == uid => r.last = Instant::now(),
             Some(_) => return None,
+            None if relock(&self.stopped).contains_key(id) => return None,
             None if self.is_owned(uid, id) => {
                 tracing::info!("screenshare: room {id} restored on keepalive");
                 self.insert(&mut m, id, uid, dev);
@@ -186,6 +223,29 @@ impl Rooms {
             m.remove(id);
             tracing::info!("screenshare: room {id} deleted");
         }
+    }
+
+    /// The viewer's "stop": unlike the tablet's own delete, the tablet keeps sending keepalives,
+    /// which must not re-create the room.
+    pub fn stop(&self, uid: &str, id: &str) {
+        let mut m = self.lock();
+        if m.get(id).is_some_and(|r| r.owner == uid) {
+            m.remove(id);
+            relock(&self.stopped).insert(id.into(), Instant::now());
+            tracing::info!("screenshare: room {id} stopped by the viewer");
+        }
+    }
+
+    /// Err(Some(seconds)) over the user's rate, Err(None) while browser `cid` already waits.
+    pub fn offer_wait(&self, uid: &str, cid: &str) -> Result<OfferWait<'_>, Option<u64>> {
+        if !relock(&self.waiting).insert(cid.into()) {
+            return Err(None);
+        }
+        let w = OfferWait(self, cid.into());
+        self.offers
+            .check(uid.into(), Instant::now())
+            .map_err(Some)?;
+        Ok(w)
     }
 
     /// The message's `seq`, or Err as the HTTP status: 404 no such room, 429 room full. A broadcast
@@ -268,13 +328,15 @@ impl Rooms {
     }
 
     pub fn expire(&self, idle: Duration) {
-        self.lock().retain(|id, r| {
+        let mut m = self.lock();
+        m.retain(|id, r| {
             let keep = r.last.elapsed() <= idle;
             if !keep {
                 tracing::info!("screenshare: room {id} expired");
             }
             keep
         });
+        relock(&self.stopped).retain(|_, at| at.elapsed() <= STOPPED);
     }
 }
 
@@ -494,26 +556,25 @@ async fn ui_room(State(st): State<St>, Web(u): Web, Path(id): Path<String>) -> R
     info(&st, &u.uid, &id)
 }
 
-/// The viewer's "stop": the named room only.
+/// The viewer's "stop": the named room only, for good (the tablet's keepalive then gets 404). The
+/// tablet's protocol has no close message, so it learns on its next keepalive.
 async fn ui_delete(State(st): State<St>, Web(u): Web, Path(id): Path<String>) -> Response {
-    st.rooms.delete(&u.uid, &id);
+    st.rooms.stop(&u.uid, &id);
     empty(204)
 }
 
-/// Each offer request makes the tablet start a negotiation and holds a request open up to
-/// `OFFER_WAIT`, so a user gets a few per minute.
-static OFFERS: LazyLock<Limiter<String>> = LazyLock::new(|| Limiter::new(10, Instant::now()));
-
 /// Asks the tablet for a fresh offer and waits for it and its ICE candidates.
 async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
-    if let Err(secs) = OFFERS.check(u.uid.clone(), Instant::now()) {
-        return crate::ratelimit::too_many(secs);
-    }
+    let cid = web_client_id(&u);
+    let _wait = match st.rooms.offer_wait(&u.uid, &cid) {
+        Ok(w) => w,
+        Err(Some(secs)) => return crate::ratelimit::too_many(secs),
+        Err(None) => return err_json(409, "an offer request is already open"),
+    };
     let Some(room) = st.rooms.active(&u.uid) else {
         return no_session();
     };
     let id = room["roomId"].as_str().unwrap_or_default().to_string();
-    let cid = web_client_id(&u);
     let ask = json!({"type": "request-offer", "clientId": cid});
     let msg = Msg {
         kind: "broadcast",
