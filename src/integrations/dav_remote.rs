@@ -204,8 +204,9 @@ fn file(e: &Entry) -> FileMeta {
     }
 }
 
-/// Tablet file access over WebDAV, shared with provider `webdav`. Paths are relative to the
-/// `Dav`'s files root and not checked here; `who` names the server in error texts.
+/// Tablet file access over WebDAV, used by the `nextcloud` and `webdav` providers.
+/// Paths are relative to the `Dav`'s files root and not checked here; `who` names the server in
+/// error texts.
 pub(super) struct Remote {
     dav: Dav,
     who: &'static str,
