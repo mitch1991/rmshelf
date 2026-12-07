@@ -8,6 +8,8 @@ mod db;
 mod embed;
 #[allow(dead_code)] // scaffold, not wired into blob I/O yet
 mod encryption;
+#[cfg(test)]
+mod ftp_fake;
 mod headers;
 mod integrations;
 #[cfg(test)]
