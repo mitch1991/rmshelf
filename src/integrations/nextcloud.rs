@@ -248,7 +248,7 @@ pub(super) async fn probe(
     if !v.iter().any(|e| e.path == dir && e.dir) {
         return Err(DavError::NotFound);
     }
-    let p = format!("{dir}/.rmshelf-probe-{}", uuid());
+    let p = join(dir, &format!(".rmshelf-probe-{}", uuid()));
     let w = dav.put(&p, Put::New, 0, Vec::new().into()).await?;
     // a proxy may rewrite the etag; the name is a fresh UUID, so no one else's file can match
     let mut r = dav.remove(&p, w.etag.as_deref()).await;

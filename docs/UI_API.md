@@ -330,7 +330,7 @@ Request `{"userid": "<JWT UserID>", "currentPassword": "...", "newPassword": "..
   Polled every 5 s, so it must stay cheap.
 - `POST .../:uuid/approve`, `DELETE .../:uuid` → `404 {"error":"not found"}`.
 
-### Integrations — MUST (providers `localfs` and `nextcloud`)
+### Integrations — MUST (providers `localfs`, `nextcloud` and `webdav`)
 
 Integrations belong to the user who made them (Go `.userprofile` model). Only an admin can
 create or edit one, because a `localfs` integration exposes a server directory; an admin makes
@@ -347,7 +347,7 @@ it for their own account and pairs their own tablet. Tablet side: PROTOCOL.md 10
 - Errors (JSON `{"error": msg}`):
   - non-admin POST/PUT → `403 {"error":"Only an admin can add or change a directory integration."}`;
     non-admin `GET /integrations/root` → `403 {"error":"forbidden"}`.
-  - another provider (not `localfs`, `nextcloud`) → `501 {"error":"provider not supported"}`, also on
+  - another provider (not `localfs`, `nextcloud`, `webdav`) → `501 {"error":"provider not supported"}`, also on
     any `PUT` of a saved row whose provider this build does not know (e.g. written by a newer
     version), even one naming a known provider, so its config is never dropped; such a row is
     still listed and can be deleted.
@@ -382,6 +382,9 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   `{"ok", "checks":[{"name","ok","message"}]}` with checks `Sign in`, `Trash bin`, one per mapping,
   and `Clean up`. Messages never contain the app password.
 - Audit label: name and URL, never the password.
+- `provider: "webdav"`: `url`, `user`, `password` (write-only, kept like `appPassword`), `path`
+  (folder under `url`, `""` = `url`), `allowInsecureHttp`; response key `WebDAV` with `secretSet`.
+  Save lists the folder (`400 "WebDAV sign-in failed: ..."`); test checks `Sign in`, `Folder /<path>`.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync

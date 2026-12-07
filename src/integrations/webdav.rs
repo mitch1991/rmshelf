@@ -20,7 +20,8 @@ pub struct Cfg {
     pub url: String,
     pub user: String,
     pub password: String,
-    /// `a/b` under `url`; `""` = `url` itself.
+    /// `a/b` under `url`; `""` = `url` itself. `Path` as `Input` takes it, so it is never dropped.
+    #[serde(alias = "Path")]
     pub path: String,
     pub allow_insecure_http: bool,
 }
@@ -64,9 +65,9 @@ pub async fn validate(v: &Value, old: Option<&Cfg>) -> R<Cfg> {
     let list = async { folder(&c)?.list("", 0).await };
     let r = tokio::time::timeout(TEST_BUDGET, list).await;
     match r.unwrap_or(Err(DavError::Timeout)) {
-        Ok(v) if v.first().is_some_and(|e| e.dir) => Ok(c),
+        Ok(v) if v.iter().any(|e| e.path.is_empty() && e.dir) => Ok(c),
         Ok(_) => Err(bad("WebDAV sign-in failed: the folder is a file.")),
-        Err(e) => Err(bad(format!("WebDAV sign-in failed: {}", hint(&e, true)))),
+        Err(e) => Err(bad(format!("WebDAV sign-in failed: {}", hint(&e, false)))),
     }
 }
 
@@ -95,24 +96,20 @@ pub async fn test(c: &Cfg) -> Value {
 }
 
 async fn checks(c: &Cfg, out: &mut Vec<Value>) {
-    let login = Dav::plain(&c.url, &c.user, &c.password);
-    let r = match login {
-        Ok(d) => d
-            .list("", 0)
-            .await
-            .map(|_| format!("Signed in as {}.", c.user)),
-        Err(e) => Err(e),
+    // the folder, as save and the tablet use it: an account may see only that, not the URL root
+    let dav = match folder(c) {
+        Ok(d) => d,
+        Err(e) => return out.push(check(c, "Sign in", Err(e))),
     };
-    let signed_in = r.is_ok();
-    out.push(check(c, "Sign in", r));
-    if signed_in {
-        let name = format!("Folder /{}", c.path);
-        let r = match folder(c) {
-            Ok(d) => probe(&d, "", &mut vec![]).await,
-            Err(e) => Err(e),
-        };
-        out.push(check(c, &name, r));
+    match dav.list("", 0).await {
+        // signed in; the folder check says what is wrong with it
+        Ok(_) | Err(DavError::NotFound | DavError::Forbidden) => {
+            out.push(check(c, "Sign in", Ok(format!("Signed in as {}.", c.user))))
+        }
+        Err(e) => return out.push(check(c, "Sign in", Err(e))),
     }
+    let r = probe(&dav, "", &mut vec![]).await;
+    out.push(check(c, &format!("Folder /{}", c.path), r));
 }
 
 fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
@@ -153,7 +150,9 @@ pub struct WebDav(Remote);
 impl WebDav {
     pub fn new(st: &St, cfg: &Value) -> R<Self> {
         let c: Cfg = serde_json::from_value(cfg.clone()).map_err(e500)?;
-        // a stored config went through `parse`; a hand-edited row must not widen the folder
+        // a stored config went through `parse`; a hand-edited row must not widen the folder or
+        // send the password in clear text
+        server_url(&c.url, c.allow_insecure_http, "WebDAV")?;
         if !c.path.is_empty() {
             remote_path(&c.path, "WebDAV")?;
         }
