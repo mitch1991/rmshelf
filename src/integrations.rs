@@ -4,7 +4,8 @@
 //! Provider `localfs` confines every path to one root (`INTEGRATIONS_DIR_ROOT`, default `DATADIR/files`);
 //! provider `nextcloud` (integrations/nextcloud.rs) reaches the mapped folders of a Nextcloud account;
 //! provider `webdav` (integrations/webdav.rs) one folder on any WebDAV server; provider `ftp`
-//! (integrations/ftp.rs) one folder on an FTPS (or, opted in, plain FTP) server.
+//! (integrations/ftp.rs) one folder on an FTPS (or, opted in, plain FTP) server; provider `sftp`
+//! (integrations/sftp.rs) one folder on an SFTP server, its host key pinned.
 use crate::auth::{DevUser, WebUser};
 use crate::util::*;
 use crate::{audit, encryption, St};
@@ -33,6 +34,7 @@ mod ftp;
 mod localfs;
 mod ncsync_api;
 pub mod nextcloud;
+mod sftp;
 mod webdav;
 use ftp::Ftp;
 use localfs::LocalFs;
@@ -45,6 +47,7 @@ const LOCALFS: &str = "localfs";
 pub const NEXTCLOUD: &str = "nextcloud";
 const WEBDAV: &str = "webdav";
 const FTP: &str = "ftp";
+const SFTP: &str = "sftp";
 const ROOT_ID: &str = "root";
 const MAX_DEPTH: u32 = 5;
 const BAD_PATH: &str = "Pick a folder inside the root. Do not use .. or start with /.";
@@ -252,6 +255,7 @@ enum Kind {
     Nextcloud,
     WebDav,
     Ftp,
+    Sftp,
 }
 
 fn kind(name: &str) -> R<Kind> {
@@ -265,6 +269,7 @@ impl Kind {
             NEXTCLOUD => Some(Kind::Nextcloud),
             WEBDAV => Some(Kind::WebDav),
             FTP => Some(Kind::Ftp),
+            SFTP => Some(Kind::Sftp),
             _ => None,
         }
     }
@@ -276,6 +281,7 @@ impl Kind {
             Kind::Nextcloud => Box::new(Nextcloud::new(st, &i.cfg)?),
             Kind::WebDav => Box::new(WebDav::new(st, &i.cfg)?),
             Kind::Ftp => Box::new(Ftp::new(st, &i.cfg)?),
+            Kind::Sftp => return Err(err_json(501, "provider not supported")),
         })
     }
 
@@ -302,6 +308,10 @@ impl Kind {
                 let c = ftp::validate(v, saved_cfg(old).as_ref()).await?;
                 serde_json::to_value(c).map_err(e500)
             }
+            Kind::Sftp => {
+                let c = sftp::validate(v, saved_cfg(old).as_ref()).await?;
+                serde_json::to_value(c).map_err(e500)
+            }
         }
     }
 
@@ -312,6 +322,7 @@ impl Kind {
             Kind::Nextcloud => v["Nextcloud"] = nextcloud::ui(&typed(i)),
             Kind::WebDav => v["WebDAV"] = webdav::ui(&typed(i)),
             Kind::Ftp => v["FTP"] = ftp::ui(&typed(i)),
+            Kind::Sftp => v["SFTP"] = sftp::ui(&typed(i)),
         }
     }
 
@@ -333,6 +344,13 @@ impl Kind {
                 Some(format!(
                     "{:?} ftp {h:?} port {} {m} path {:?}",
                     i.name, c["port"], i.path
+                ))
+            }
+            Kind::Sftp => {
+                let (c, n, p) = (&i.cfg, &i.name, &i.path);
+                Some(format!(
+                    "{n:?} sftp {} port {} {} path {p:?}",
+                    c["host"], c["port"], c["auth"]
                 ))
             }
         }
@@ -357,13 +375,17 @@ impl Kind {
                 let c = ftp::parse(v, saved_cfg(old).as_ref())?;
                 Ok(ftp::test(&c).await)
             }
+            Kind::Sftp => {
+                let c = sftp::parse(v, saved_cfg(old).as_ref()).await?;
+                Ok(sftp::test(&c).await)
+            }
         }
     }
 
     /// Ids of the sync state that survives an edit of `old` (this provider) to `cfg`.
     fn kept_state(self, old: &Integ, cfg: &Value) -> Vec<String> {
         match self {
-            Kind::LocalFs | Kind::WebDav | Kind::Ftp => vec![],
+            Kind::LocalFs | Kind::WebDav | Kind::Ftp | Kind::Sftp => vec![],
             Kind::Nextcloud => {
                 let o: Option<nextcloud::Cfg> = saved_cfg(Some(old));
                 match (o, serde_json::from_value(cfg.clone()).ok()) {
@@ -381,6 +403,17 @@ impl Kind {
             Kind::LocalFs => &[],
             Kind::Nextcloud => &["appPassword"],
             Kind::WebDav | Kind::Ftp => &["password"],
+            Kind::Sftp => &["password", "privateKey", "passphrase"],
+        }
+    }
+
+    /// The secrets a saved `cfg` cannot work without: blank there means it was lost.
+    fn required_secrets(self, cfg: &Value) -> &'static [&'static str] {
+        match self {
+            Kind::LocalFs | Kind::Nextcloud | Kind::WebDav | Kind::Ftp => self.secrets(),
+            Kind::Sftp if cfg["auth"] != "key" => &["password"],
+            Kind::Sftp if cfg["keyEncrypted"] == true => &["privateKey", "passphrase"],
+            Kind::Sftp => &["privateKey"],
         }
     }
 
@@ -391,6 +424,7 @@ impl Kind {
             Kind::Nextcloud => "Nextcloud",
             Kind::WebDav => "WebDAV",
             Kind::Ftp => "FTP",
+            Kind::Sftp => "SFTP",
         }
     }
 }
@@ -496,13 +530,13 @@ fn warn_once(k: String) -> bool {
 }
 
 /// `true` when a stored secret was there but could not be decrypted (`open_secrets` blanked it).
-/// Every provider with secrets requires them, so a blank one is never a valid saved config.
+/// A required one (`required_secrets`) is never blank in a valid saved config.
 fn secret_lost(provider: &str, cfg: &Value) -> bool {
-    let f = secret_fields(provider);
+    let f = Kind::of(provider).map_or(&[][..], |k| k.required_secrets(cfg));
     f.iter().any(|f| cfg[*f].as_str().is_none_or(str::is_empty))
 }
 
-pub const LOST: &str = "The saved password cannot be decrypted (DATADIR/.secrets_key changed); enter it again in the integration's settings.";
+pub const LOST: &str = "A saved password or key cannot be decrypted (DATADIR/.secrets_key changed); enter it again in the integration's settings.";
 
 /// Seals the secrets of rows a version before sealing saved as plain text. Run once at startup;
 /// a row already marked, or whose config is not JSON (read as empty anyway), is left alone.
@@ -796,6 +830,8 @@ async fn test(w: &WebUser, old: Option<Option<&Integ>>, b: &[u8]) -> R {
 async fn dev_list(State(st): State<St>, d: DevUser) -> R {
     let v: Vec<Value> = all(&st, &d.uid)?
         .iter()
+        // SFTP has no tablet file access yet
+        .filter(|i| !matches!(Kind::of(&i.provider), Some(Kind::Sftp)))
         .map(|i| {
             // tablets only know localfs; every provider answers the same endpoints and shapes
             json!({"added": i.created, "id": i.id, "issues": "", "name": i.name,

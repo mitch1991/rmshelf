@@ -1,7 +1,7 @@
 //! Provider `ftp`: tablet file access to one folder (`path`, under the login folder) on an FTP
 //! server. FTPS (explicit `AUTH TLS`, or implicit) by default; plain FTP sends the password in
 //! clear text, so it needs `allowInsecureFtp`. Each tablet request opens its own connection.
-use super::dav_remote::{bad, base, budget_text, join, remote_path, run_test, upstream};
+use super::dav_remote::{bad, base, budget_text, host_ok, join, remote_path, run_test, upstream};
 use super::dav_remote::{TestCtx, TEST_BUDGET};
 use super::{candidates, keep_secret, mime, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{Provider, TmpFile, UploadStream, R};
@@ -72,9 +72,7 @@ pub fn ui(c: &Cfg) -> Value {
 /// before use, so a hand-edited one cannot widen the folder or send the password in clear text.
 /// CR/LF would inject FTP commands. `:` only in an IPv6 address: the port has its own field.
 fn check(c: &Cfg) -> R<()> {
-    let v6 = c.host.parse::<std::net::Ipv6Addr>().is_ok();
-    let host_ok = |ch: char| ch.is_ascii_alphanumeric() || ".-_".contains(ch) || (v6 && ch == ':');
-    if c.host.is_empty() || !c.host.chars().all(host_ok) || c.port == 0 {
+    if !host_ok(&c.host) || c.port == 0 {
         return Err(bad(HOST));
     }
     if c.mode == Mode::Ftp && !c.allow_insecure_ftp {
