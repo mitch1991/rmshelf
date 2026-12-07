@@ -7,6 +7,7 @@ use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -38,14 +39,14 @@ fn limited(method: &str, path: &str) -> bool {
     }
 }
 
-type Buckets = (HashMap<IpAddr, (f64, Instant)>, Instant);
+type Buckets<K> = (HashMap<K, (f64, Instant)>, Instant);
 
-pub struct Limiter {
+pub struct Limiter<K = IpAddr> {
     per_min: f64,
-    buckets: Mutex<Buckets>,
+    buckets: Mutex<Buckets<K>>,
 }
 
-impl Limiter {
+impl<K: Hash + Eq> Limiter<K> {
     pub fn new(per_min: u32, now: Instant) -> Self {
         Limiter {
             per_min: per_min as f64,
@@ -54,7 +55,7 @@ impl Limiter {
     }
 
     /// Ok, or Err(seconds until the next token).
-    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+    pub fn check(&self, key: K, now: Instant) -> Result<(), u64> {
         let cap = self.per_min;
         let per_sec = cap / 60.0;
         let mut g = self.buckets.lock().unwrap();
@@ -64,7 +65,7 @@ impl Limiter {
             map.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(60));
             *swept = now;
         }
-        let (tokens, last) = map.entry(ip).or_insert((cap, now));
+        let (tokens, last) = map.entry(key).or_insert((cap, now));
         *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * per_sec).min(cap);
         *last = now;
         if *tokens >= 1.0 {
@@ -112,14 +113,19 @@ fn client_ip(req: &Request) -> Option<IpAddr> {
     peer
 }
 
+/// 429 with `Retry-After`.
+pub fn too_many(secs: u64) -> Response {
+    let mut r = err_json(429, "Too many attempts, try again later");
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    r
+}
+
 pub async fn layer(req: Request, next: Next) -> Response {
     if let Some(l) = LIMITER.as_ref() {
         if limited(req.method().as_str(), req.uri().path()) {
             if let Some(Err(secs)) = client_ip(&req).map(|ip| l.check(ip, Instant::now())) {
-                let mut r = err_json(429, "Too many attempts, try again later");
-                r.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-                return r;
+                return too_many(secs);
             }
         }
     }

@@ -185,6 +185,9 @@ impl FromRequestParts<St> for DevUser {
 pub struct WebUser {
     pub uid: String,
     pub is_admin: bool,
+    /// The session's random `BrowserID` claim. Not a secret, but not public either: hash it before
+    /// it leaves the server.
+    pub browser_id: String,
 }
 
 pub const COOKIE: &str = "rmshelf";
@@ -212,6 +215,7 @@ impl FromRequestParts<St> for WebUser {
             Ok(Some(u)) => Ok(WebUser {
                 uid: u.id,
                 is_admin: u.is_admin,
+                browser_id: c.BrowserID,
             }),
             Ok(None) => Err(err_json(401, "unauthorized")),
             Err(e) => Err(e500(e)),

@@ -8,7 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use rusqlite::OptionalExtension;
@@ -52,10 +52,7 @@ pub fn routes() -> Router<St> {
             "/ui/api/passcode/resets/{id}",
             delete(|_u: WebUser| async { err_json(404, "not found") }),
         )
-        .route(
-            "/ui/api/screenshare/{*rest}",
-            any(|_u: WebUser| async { err_json(404, "no active session") }),
-        )
+        .merge(crate::screenshare::ui_routes())
         .layer(crate::headers::compression())
 }
 
