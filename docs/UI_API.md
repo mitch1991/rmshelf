@@ -413,10 +413,14 @@ The browser's client id is `web-` plus a hash of its session id, never the cooki
   clears older messages), then waits for the tablet's offer to this browser and its ICE candidates
   (300 ms quiet, at most 3 s), all within 30 s. → `200 {roomId, messages: [{type, seq, clientId,
   targetClientId?, payload}], iceServers}`, `504 {"error":"timeout waiting for offer"}`, or `404`
-  when the room is gone. 10 a minute per user (`429` + `Retry-After`).
+  when the room is gone. 10 a minute per user (`429` + `Retry-After`), one open at a time per
+  browser: a newer request (a reload) ends the older one with `409 {"error":"replaced by a newer offer
+  request"}`.
 - `POST /screenshare/room/:id/answer` `{targetClientId, payload}` → `202`, relayed to that device
   only. `payload` must be an object and `targetClientId` the room's tablet (`400`); 64 KiB (`413`).
-- `DELETE /screenshare/room/:id` → `204`.
+- `DELETE /screenshare/room/:id` → `204`. The stop sticks: for 10 min the tablet's keepalive on
+  that id gets `404` instead of re-creating the room, also when the server had already forgotten it.
+  No message is sent to the tablet (10.2 has none). The record is in memory: a server restart forgets it.
 
 ### Users (admin) — STUB
 
