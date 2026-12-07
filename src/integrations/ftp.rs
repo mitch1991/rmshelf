@@ -234,7 +234,7 @@ pub(super) fn limit(size: u64) -> Duration {
     BUDGET + Duration::from_secs(size / MIN_RATE)
 }
 
-fn other(e: impl std::fmt::Display) -> DavError {
+pub(super) fn other(e: impl std::fmt::Display) -> DavError {
     DavError::Other(e.to_string())
 }
 

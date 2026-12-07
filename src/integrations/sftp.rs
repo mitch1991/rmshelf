@@ -5,9 +5,10 @@
 //! connection, and every path it names is resolved by the server and must stay in the folder.
 use super::dav_remote::{bad, base, check, host_ok, join, remote_path, run_test, upstream};
 use super::dav_remote::{TestCtx, TEST_BUDGET};
-use super::ftp::limit;
-use super::{keep_secret, mime, ByteStream, FileMeta, Folder, Provider, UploadStream, R};
-use crate::util::{e500, err_json, sha256_hex};
+use super::ftp::{limit, other};
+use super::{candidates, keep_secret, mime, spool, too_many_names, ByteStream, FileMeta, Folder};
+use super::{Provider, TmpFile, UploadStream, R};
+use crate::util::{e500, err_json, sha256_hex, uuid};
 use crate::webdav::DavError::{Precondition as Unconfirmed, Tls as KeyMismatch};
 use crate::webdav::{DavError, Res};
 use crate::St;
@@ -21,13 +22,13 @@ use russh::keys::PublicKeyOrCertificate as K;
 use russh::keys::{decode_secret_key, Error as KeyError, PrivateKey, PrivateKeyWithHashAlg};
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::client::{error::Error as SftpError, SftpSession};
-use russh_sftp::protocol::StatusCode as Fx;
+use russh_sftp::protocol::{OpenFlags, StatusCode as Fx};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::{future::Future, mem::take, time::Duration};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Every connect and request; below `TEST_BUDGET`, so a stalled step is reported as itself.
@@ -497,6 +498,107 @@ impl Session {
             Ok(out)
         })
     }
+
+    /// Creates the first free candidate name in `dir` and writes `tmp` to it; `None` when every
+    /// name is taken. `made` names the path before the open is sent (`.1`: the open answered), so
+    /// the caller can clean up after any failure, a timeout included (see `unmake`).
+    async fn place(
+        &self,
+        tmp: &std::path::Path,
+        (dir, stem, ext): (&str, &str, &str),
+        made: &mut Option<(String, bool)>,
+    ) -> Res<Option<String>> {
+        // the caller sends `safe_name` stems; checked here too, so no caller can leave the folder
+        let odd = |x: &str| x.is_empty() || x.starts_with('.') || x.contains(['/', '\0']);
+        if odd(stem) || odd(ext) {
+            return Err(DavError::NotFound);
+        }
+        let (dir, m) = self.real(dir).await?;
+        if !m.is_dir() {
+            return Err(DavError::NotFound);
+        }
+        // CREATE|EXCL: the server creates the file only where nothing is, a link included, in
+        // one step, so nothing is ever overwritten and no other writer can slip in between
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        for name in candidates(stem, ext) {
+            let p = format!("{}/{name}", dir.trim_end_matches('/'));
+            // SFTP v3 has no "exists" status: a name counts as taken only if something is there
+            let taken = || io(self.s.symlink_metadata(p.as_str()));
+            match taken().await {
+                Ok(_) => continue,
+                Err(DavError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            *made = Some((p.clone(), false));
+            let mut f = match io(self.s.open_with_flags(p.as_str(), flags)).await {
+                Ok(f) => f,
+                // the server may have created it: the caller checks
+                Err(DavError::Timeout) => return Err(DavError::Timeout),
+                Err(e) => {
+                    *made = None;
+                    match taken().await {
+                        Ok(_) => continue,
+                        Err(l) => {
+                            tracing::debug!("{WHO}: lstat {p}: {l:?}");
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            *made = Some((p, true));
+            if let Err(e) = copy(tmp, &mut f).await {
+                // closed before the caller removes it: some servers cannot delete an open file
+                let r = io(async { f.shutdown().await.map_err(wrote) }).await;
+                r.unwrap_or_else(|c| tracing::debug!("{WHO}: close: {c:?}"));
+                return Err(e);
+            }
+            return Ok(Some(name));
+        }
+        Ok(None)
+    }
+}
+
+/// `tmp` into `f`, which is closed at the end. russh_sftp sends writes without waiting for each
+/// answer, so a slow link is not held to one chunk per round trip.
+async fn copy(tmp: &std::path::Path, f: &mut File) -> Res<()> {
+    let mut src = tokio::fs::File::open(tmp).await.map_err(other)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut buf).await.map_err(other)?;
+        if n == 0 {
+            break;
+        }
+        io(async { f.write_all(&buf[..n]).await.map_err(wrote) }).await?;
+    }
+    io(async { f.shutdown().await.map_err(wrote) }).await
+}
+
+/// A failed write: russh_sftp keeps only the message of the server's error status, so that counts
+/// as refused (permissions, quota, disk full); a lost connection or timeout stays what it is.
+fn wrote(e: std::io::Error) -> DavError {
+    match e.into_inner().map(|x| x.downcast::<SftpError>()) {
+        Some(Ok(e)) => (*e).into(),
+        _ => DavError::Forbidden,
+    }
+}
+
+/// Removes what a failed upload left at `p`: the file it created, or (`ours` false: the open got
+/// no answer) an empty file there, where nothing was just before the open.
+async fn unmake(s: &Session, p: &str, ours: bool) {
+    if !ours
+        && !matches!(io(s.s.symlink_metadata(p)).await, Ok(m) if m.is_regular() && m.is_empty())
+    {
+        return;
+    }
+    // a write handle dropped by a timeout is closed in the background: a second try for servers
+    // that cannot delete an open file
+    for wait in [0, 500] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        match io(s.s.remove_file(p)).await {
+            Ok(()) => return,
+            Err(e) => tracing::warn!("{WHO}: removing {p}: {e:?}"),
+        }
+    }
 }
 
 fn meta(p: &str, m: &Metadata) -> FileMeta {
@@ -537,20 +639,35 @@ fn keys() -> MutexGuard<'static, HashMap<String, Arc<PrivateKey>>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The server side of an upload: the folder must be inside the configured one (else 404). A file
+/// this upload created is removed again after any failure, a timeout included.
+async fn store(c: &Cfg, tmp: &TmpFile, size: u64, names: (&str, &str, &str)) -> R<String> {
+    let s = Session::open(c).await.map_err(up)?;
+    let mut made = None;
+    let r = tokio::time::timeout(limit(size), s.place(&tmp.0, names, &mut made)).await;
+    let r = r.unwrap_or(Err(DavError::Timeout));
+    if let (Err(_), Some((p, ours))) = (&r, &made) {
+        unmake(&s, p, *ours).await;
+    }
+    r.map_err(up)?.ok_or_else(too_many_names)
+}
+
 pub struct Sftp {
     c: Cfg,
+    tmp: std::path::PathBuf,
 }
 
 impl Sftp {
     /// The stored row passes `check_cfg` again and must have a pinned host key: without one, any
     /// server would be accepted.
-    pub fn new(_: &St, cfg: &Value) -> R<Self> {
+    pub fn new(st: &St, cfg: &Value) -> R<Self> {
         let c: Cfg = serde_json::from_value(cfg.clone()).map_err(e500)?;
         check_cfg(&c)?;
         if c.host_key.is_empty() {
             return Err(bad(PIN));
         }
-        Ok(Sftp { c })
+        let tmp = st.cfg.datadir.join("tmp");
+        Ok(Sftp { c, tmp })
     }
 
     /// The config with its private key opened (stored as text only).
@@ -610,12 +727,24 @@ impl Provider for Sftp {
         Ok((None, body(s, f, size)))
     }
 
-    /// Not offered yet: the tablet gets 501.
-    async fn put_new(&self, _: &str, _: &str, _: &str, _: UploadStream) -> R<(String, u64)> {
-        Err(err_json(
-            501,
-            "upload is not supported for SFTP integrations yet",
-        ))
+    async fn put_new(
+        &self,
+        dir: &str,
+        stem: &str,
+        ext: &str,
+        body: UploadStream,
+    ) -> R<(String, u64)> {
+        let c = self.cfg().await?;
+        // spooled before connecting: the session could idle out while the tablet sends
+        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
+        let tmp = TmpFile(self.tmp.join(format!("sftp-upload-{}.tmp", uuid())));
+        let size = spool(&tmp.0, body, false).await?;
+        // its own task, which owns the spool file: a tablet that disconnects drops this future,
+        // and a half-written file on the server must still be removed
+        let (d, n, e) = (dir.to_string(), stem.to_string(), ext.to_string());
+        let task = tokio::spawn(async move { store(&c, &tmp, size, (&d, &n, &e)).await });
+        let name = task.await.map_err(e500)??;
+        Ok((format!("/{}", join(dir, &name)), size))
     }
 }
 

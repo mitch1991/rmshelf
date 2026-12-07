@@ -419,8 +419,10 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   `Host key` check, save `400 {"error","hostKey"}`; both carry the server's fingerprint in `hostKey`.
   The admin checks it against the server and sends it back as `hostKey`, which then is pinned. A
   different key later is refused the same way (the error names both) until the new fingerprint is sent.
-  Save failures after that also answer `400 {"error","hostKey"}`. Tablet: browse and download (a changed host key → `502` before sign-in);
-  paths resolved by the server must stay in the folder, PDF/EPUB only, no dot files, else `404`. Upload: `501` for now.
+  Save failures after that also answer `400 {"error","hostKey"}`. Tablet: browse, download and upload (a changed host key → `502` before sign-in);
+  paths resolved by the server must stay in the folder, PDF/EPUB only, no dot files, else `404`. Upload
+  never overwrites: the file is created only where nothing (a link included) has the name, else `a (2).pdf`
+  and so on; `INTEGRATIONS_MAX_UPLOAD_MB` applies, and a file left half-written by a failed upload is removed.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync

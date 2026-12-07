@@ -7,6 +7,7 @@ use base64::Engine;
 use russh::keys::decode_secret_key;
 use serde_json::{json, Value};
 use std::os::unix::fs::symlink;
+use std::sync::atomic::Ordering::SeqCst;
 
 const NEW: &str = "/ui/api/integrations";
 
@@ -213,7 +214,7 @@ async fn sftp_passphrase_stays_with_its_key() {
 }
 
 #[tokio::test]
-async fn sftp_tablet_browse_and_download() {
+async fn sftp_tablet_browse_download_upload() {
     let f = Fake::start(key("ed25519").public_key().clone()).await;
     let home = |p: &str| f.dir.join(format!("{}/{p}", &HOME[1..]));
     std::fs::create_dir_all(home("Books/Deep")).unwrap();
@@ -221,8 +222,9 @@ async fn sftp_tablet_browse_and_download() {
     for p in "a.pdf .h.pdf n.txt Deep/c.epub ../Private/s.pdf".split(' ') {
         std::fs::write(home(&format!("Books/{p}")), "%PDF a").unwrap();
     }
-    // links out of the folder are refused; one inside it is followed
-    for l in ["esc>../Private", "esc.pdf>../Private/s.pdf", "in.pdf>a.pdf"] {
+    // links out of the folder (one dangling) are refused; one inside it is followed
+    let links = "esc>../Private esc.pdf>../Private/s.pdf b.pdf>../Private/new.pdf in.pdf>a.pdf";
+    for l in links.split(' ') {
         let (l, to) = l.split_once('>').unwrap();
         symlink(to, home(&format!("Books/{l}"))).unwrap();
     }
@@ -267,9 +269,44 @@ async fn sftp_tablet_browse_and_download() {
         assert_eq!(got, (200, "%PDF a", ""), "{p}");
     }
 
-    // uploads are not offered yet; a changed host key is refused before any sign-in attempt
-    let up = format!("/integrations/v1/{iid}/files/root?name=a&fileType=pdf");
-    assert_eq!(dev("POST", up, "1", "x").await.status, 501);
+    // uploads never overwrite and never write through a link: a taken name is skipped
+    let up =
+        |dir: &str, n: &str| format!("/integrations/v1/{iid}/files/{dir}?name={n}&fileType=pdf");
+    let r = dev("POST", up("root", "a"), "3", "new").await;
+    assert_eq!(r.json(), json!({"id": id("/a (2).pdf")}));
+    let r = dev("POST", up(&id("/Deep"), "a"), "3", "two").await;
+    assert_eq!(r.json(), json!({"id": id("/Deep/a.pdf")}));
+    let r = dev("POST", up("root", "b"), "3", "bbb").await;
+    assert_eq!(r.json(), json!({"id": id("/b (2).pdf")}));
+    assert_eq!(
+        std::fs::read_to_string(home("Books/a.pdf")).unwrap(),
+        "%PDF a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home("Books/a (2).pdf")).unwrap(),
+        "new"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home("Books/Deep/a.pdf")).unwrap(),
+        "two"
+    );
+    for p in ["/a.pdf", "/../Private", "/esc", "/Gone"] {
+        let r = dev("POST", up(&id(p), "a"), "1", "x").await;
+        assert_eq!(r.status, 404, "{p}");
+    }
+    let private = std::fs::read_dir(home("Private")).unwrap().count();
+    assert_eq!(private, 1, "written outside the folder");
+
+    // a failed write leaves no half-written file and no spooled upload behind
+    f.fail_writes.store(true, SeqCst);
+    let r = dev("POST", up("root", "a"), "1", "x").await;
+    let want = json!({"error": "SFTP server refused access"});
+    assert_eq!((r.status, r.json()), (502, want));
+    assert!(!home("Books/a (3).pdf").exists());
+    let tmp = std::fs::read_dir(u.st.cfg.datadir.join("tmp")).unwrap();
+    assert_eq!(tmp.count(), 0, "spooled upload left behind");
+
+    // a changed host key is refused before any sign-in attempt
     *f.host.lock().unwrap() = key("ed25519");
     let n = f.auths();
     let r = get(format!("/integrations/v1/{iid}/folders/root")).await;
