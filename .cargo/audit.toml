@@ -1,0 +1,8 @@
+# Advisories we accept, each with the reason.
+[advisories]
+ignore = [
+    # Unmaintained, not exploitable: chrono (pulled in by object_store) and humantime have no
+    # patched release to move to. Revisit when object_store drops them.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
+]

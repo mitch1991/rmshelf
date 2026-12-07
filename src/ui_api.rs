@@ -929,17 +929,21 @@ async fn import_rmdoc(
     let bad = |e: &dyn std::fmt::Display| err_json(400, format!("not a valid .rmdoc: {e}"));
     let mut z =
         zip::ZipArchive::new(std::fs::File::open(path).map_err(e500)?).map_err(|e| bad(&e))?;
-    let meta_name = z
+    let names = z
         .file_names()
+        .map(|n| n.map(|n| n.to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad(&e))?;
+    let meta_name = names
+        .into_iter()
         .find(|n| n.ends_with(".metadata"))
-        .map(str::to_string)
         .ok_or_else(|| bad(&"no .metadata file"))?;
     let id = meta_name.trim_end_matches(".metadata").to_string();
     let (mut files, mut name) = (vec![], id.clone());
     for i in 0..z.len() {
         let (n, mut buf) = {
             let mut f = z.by_index(i).map_err(|e| bad(&e))?;
-            let n = f.name().to_string();
+            let n = f.name().map_err(|e| bad(&e))?.to_string();
             if n.ends_with('/') {
                 continue;
             }

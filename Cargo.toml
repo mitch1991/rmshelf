@@ -19,13 +19,13 @@ httpdate = "1"
 jsonwebtoken = "9"
 lopdf = { version = "0.48", default-features = false }
 percent-encoding = "2"
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 qrcodegen = "1.8"
-quick-xml = "0.38"
+quick-xml = "0.41"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
 rustls-native-certs = "0.8"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # SFTP integrations (src/integrations/sftp.rs): ring for the transport (no aws-lc-rs/OpenSSL), RustCrypto
 # for keys; RSA/ECDSA/Ed25519 and passphrase-protected keys. russh 0.66 needs the ssh-key 0.7 release
 # candidates: CI builds with --locked so a cargo update can't move them silently.
@@ -45,7 +45,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = "z"

@@ -6,7 +6,7 @@ use crate::St;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::response::Response;
-use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use rusqlite::{params, OptionalExtension};
 use std::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind};
