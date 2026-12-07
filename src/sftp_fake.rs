@@ -1,17 +1,17 @@
 //! In-process SSH/SFTP server for tests, on loopback. `USER` signs in with `PASS` or the client key
 //! given to `start`; the SFTP side serves a temp folder (`dir`) as `/`, with the folder `HOME/Books`
-//! and the file `HOME/a.pdf` in it at the start, read-only. The host key can be swapped (`host`)
-//! and every sign-in attempt is counted (`auths`). Keys come from `ssh-keygen` at run time, so none
-//! is checked in. Test-only module.
+//! and the file `HOME/a.pdf` in it at the start. The host key can be swapped (`host`), every
+//! sign-in attempt is counted (`auths`) and writes can be made to fail (`fail_writes`). Keys come
+//! from `ssh-keygen` at run time, so none is checked in. Test-only module.
 use russh::keys::ssh_key::{HashAlg, PublicKey};
 use russh::keys::{decode_secret_key, PrivateKey};
 use russh::server::{self, Auth, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name};
+use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags};
 use russh_sftp::protocol::{SftpHandle, Status, StatusCode};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +58,7 @@ pub struct Fake {
     pub sig: Arc<Mutex<String>>,
     /// The server's `/`; removed with the fake.
     pub dir: PathBuf,
+    pub fail_writes: Arc<AtomicBool>,
 }
 
 impl Drop for Fake {
@@ -79,8 +80,9 @@ impl Fake {
             auths: Arc::default(),
             sig: Arc::default(),
             dir: dir.clone(),
+            fail_writes: Arc::default(),
         };
-        let (auths, sig) = (f.auths.clone(), f.sig.clone());
+        let (auths, sig, fail) = (f.auths.clone(), f.sig.clone(), f.fail_writes.clone());
         tokio::spawn(async move {
             while let Ok((tcp, _)) = l.accept().await {
                 let cfg = server::Config {
@@ -95,6 +97,7 @@ impl Fake {
                     sig: sig.clone(),
                     ch: None,
                     root: dir.clone(),
+                    fail: fail.clone(),
                 };
                 tokio::spawn(async move {
                     if let Ok(s) = server::run_stream(Arc::new(cfg), tcp, h).await {
@@ -122,6 +125,7 @@ struct Ssh {
     sig: Arc<Mutex<String>>,
     ch: Option<Channel<Msg>>,
     root: PathBuf,
+    fail: Arc<AtomicBool>,
 }
 
 impl server::Handler for Ssh {
@@ -190,7 +194,7 @@ impl server::Handler for Ssh {
         match self.ch.take() {
             Some(ch) if name == "sftp" => {
                 s.channel_success(id)?;
-                let fs = Fs(self.root.clone(), vec![]);
+                let fs = Fs(self.root.clone(), vec![], self.fail.clone());
                 russh_sftp::server::run(ch.into_stream(), fs).await;
             }
             _ => s.channel_failure(id)?,
@@ -207,14 +211,25 @@ enum Open {
 
 /// The server's file system, one per session: paths are absolute (`/home/alice/x`) or relative to
 /// `HOME`, and map into `.0`. No confinement of its own: what the client asks for, it gets. `.1`
-/// holds what is open; the handle is the index.
-struct Fs(PathBuf, Vec<Open>);
+/// holds what is open; the handle is the index. `.2` makes every write fail.
+struct Fs(PathBuf, Vec<Open>, Arc<AtomicBool>);
 
 fn code(e: std::io::Error) -> StatusCode {
     match e.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
         std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
         _ => StatusCode::Failure,
+    }
+}
+
+fn ok(id: u32) -> Status {
+    let (error_message, language_tag) = (String::new(), "en".into());
+    let status_code = StatusCode::Ok;
+    Status {
+        id,
+        status_code,
+        error_message,
+        language_tag,
     }
 }
 
@@ -235,6 +250,13 @@ impl Fs {
     fn get(&mut self, h: &SftpHandle) -> Option<&mut Open> {
         let i: usize = String::from_utf8_lossy(h.as_bytes()).parse().ok()?;
         self.1.get_mut(i)
+    }
+
+    fn file(&mut self, h: &SftpHandle) -> Result<&std::fs::File, StatusCode> {
+        match self.get(h) {
+            Some(Open::File(f)) => Ok(f),
+            _ => Err(StatusCode::Failure),
+        }
     }
 }
 
@@ -257,6 +279,12 @@ impl russh_sftp::server::Handler for Fs {
 
     async fn stat(&mut self, id: u32, p: String) -> Result<Attrs, StatusCode> {
         let m = std::fs::metadata(self.map(&p)).map_err(code)?;
+        let attrs = FileAttributes::from(&m);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn lstat(&mut self, id: u32, p: String) -> Result<Attrs, StatusCode> {
+        let m = std::fs::symlink_metadata(self.map(&p)).map_err(code)?;
         let attrs = FileAttributes::from(&m);
         Ok(Attrs { id, attrs })
     }
@@ -284,10 +312,21 @@ impl russh_sftp::server::Handler for Fs {
         &mut self,
         id: u32,
         p: String,
-        _: russh_sftp::protocol::OpenFlags,
+        fl: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, StatusCode> {
-        let f = std::fs::File::open(self.map(&p)).map_err(code)?;
+        let mut o = std::fs::OpenOptions::new();
+        o.read(fl.contains(OpenFlags::READ));
+        o.write(fl.contains(OpenFlags::WRITE));
+        o.truncate(fl.contains(OpenFlags::TRUNCATE));
+        match (
+            fl.contains(OpenFlags::CREATE),
+            fl.contains(OpenFlags::EXCLUDE),
+        ) {
+            (true, true) => o.create_new(true),
+            (c, _) => o.create(c),
+        };
+        let f = o.open(self.map(&p)).map_err(code)?;
         Ok(self.add(id, Open::File(f)))
     }
 
@@ -299,10 +338,7 @@ impl russh_sftp::server::Handler for Fs {
         len: u32,
     ) -> Result<Data, StatusCode> {
         let mut data = vec![0; len as usize];
-        let Some(Open::File(f)) = self.get(&h) else {
-            return Err(StatusCode::Failure);
-        };
-        let n = f.read_at(&mut data, at).map_err(code)?;
+        let n = self.file(&h)?.read_at(&mut data, at).map_err(code)?;
         if n == 0 {
             return Err(StatusCode::Eof);
         }
@@ -310,15 +346,27 @@ impl russh_sftp::server::Handler for Fs {
         Ok(Data { id, data })
     }
 
+    async fn write(
+        &mut self,
+        id: u32,
+        h: SftpHandle,
+        at: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        if self.2.load(SeqCst) {
+            return Err(StatusCode::Failure);
+        }
+        self.file(&h)?.write_all_at(&data, at).map_err(code)?;
+        Ok(ok(id))
+    }
+
     async fn close(&mut self, id: u32, h: SftpHandle) -> Result<Status, StatusCode> {
         self.get(&h).ok_or(StatusCode::Failure)?;
-        let (error_message, language_tag) = (String::new(), "en".into());
-        let status_code = StatusCode::Ok;
-        Ok(Status {
-            id,
-            status_code,
-            error_message,
-            language_tag,
-        })
+        Ok(ok(id))
+    }
+
+    async fn remove(&mut self, id: u32, p: String) -> Result<Status, StatusCode> {
+        std::fs::remove_file(self.map(&p)).map_err(code)?;
+        Ok(ok(id))
     }
 }
