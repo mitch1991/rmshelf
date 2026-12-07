@@ -220,7 +220,7 @@ export default function IntegrationModal({ integration, onSave, onClose }) {
                 <Form.Label htmlFor="int-sftp-key">Private key</Form.Label>
                 <Form.Control id="int-sftp-key" as="textarea" rows={5} spellCheck={false} autoComplete="off"
                   className={s.keyBox} value={sftp.privateKey} onChange={(e) => setSftpField("privateKey", e.target.value)}
-                  placeholder={sftpKeepsSecret(integration?.SFTP, sftp) ? "Saved; leave empty to keep it" : "-----BEGIN OPENSSH PRIVATE KEY-----"} />
+                  placeholder={sftpKeepsSecret(integration?.SFTP, sftp) ? "Saved; leave empty to keep it" : "Paste the OpenSSH private key"} />
                 <Form.Label htmlFor="int-sftp-pp">Passphrase (if the key has one)</Form.Label>
                 <Form.Control id="int-sftp-pp" type="password" autoComplete="new-password" value={sftp.passphrase}
                   placeholder={sftpKeepsPassphrase(integration?.SFTP, sftp) ? "Saved; leave empty to keep it" : ""}
