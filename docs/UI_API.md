@@ -73,10 +73,10 @@ missing. Preferred body: `application/json` with `{"error": "message"}`. A `400`
 | GET | `/integrations` | yes | MUST |
 | POST/PUT/DELETE | `/integrations[/:id]` | yes (POST/PUT admin) | MUST |
 | GET | `/integrations/root` | admin | rmshelf |
-| GET | `/screenshare/room` | yes | STUB |
-| GET | `/screenshare/offer`, `/screenshare/room/:id` | yes | STUB |
-| POST | `/screenshare/room/:id/answer` | yes | STUB |
-| DELETE | `/screenshare/room/:id` | yes | STUB |
+| GET | `/screenshare/room` | yes | MUST |
+| GET | `/screenshare/offer`, `/screenshare/room/:id` | yes | MUST |
+| POST | `/screenshare/room/:id/answer` | yes | MUST |
+| DELETE | `/screenshare/room/:id` | yes | MUST |
 | GET | `/users` | admin | STUB |
 | POST/PUT | `/users` | admin | STUB |
 | GET/DELETE | `/users/:id` | admin | STUB |
@@ -398,11 +398,29 @@ integration at a time; after a failed run the wait doubles per failure, up to 6 
 - `GET …/sync/history?before=&limit=` (limit 1-200, default 50) → `{items, next}`, newest first; pass `next` as `before` for the following page.
 - Audit: a run that moves or trashes something logs `integration.sync` (counts only, scheduled or manual), pause and resume `integration.sync.paused` / `integration.sync.resumed`, a dismissed conflict `integration.sync.conflict_dismissed` (ids only). The sync log is pruned with the audit log.
 
-### Screenshare — STUB
+### Screenshare
 
-- `GET /screenshare/room` → `404 {"error":"no active session"}`. The page polls it every
-  2 s and joins only on 2xx, so a 404 keeps it on "Waiting".
-- All other screenshare paths → `404 {"error":"no active session"}`.
+The web viewer's side of the tablet's rooms (PROTOCOL 10.2). Only while `SCREENSHARE=true`: off,
+every path is `404 {"error":"not found"}`. A user only sees their own rooms (anyone else's is a
+`404`). In a room the browser is `web-` plus a hash of its session id: stable for the login, never
+the cookie.
+
+- `GET /screenshare/room` → `{roomId, clients, iceServers}` of the user's newest room, or
+  `404 {"error":"no active session"}`. The page polls it every 2 s and joins on 2xx.
+- `GET /screenshare/room/:id` → `{roomId, createdAt, clients}`, or `404`.
+- `GET /screenshare/offer` → asks the tablet for an offer: a broadcast
+  `{"type":"request-offer","clientId":<browser id>}` (it clears the room's older messages) goes to
+  the user's devices over the notifications websocket. Then waits up to 30 s for a message whose
+  payload is an offer (bare or wrapped as `{"type":"webtrc","payload":…}`), and after it until no
+  message came for 300 ms (at most 3 s), so the ICE candidates come along. → `200 {roomId,
+  messages: [{type, seq, clientId, targetClientId?, payload}], iceServers}` with the messages after
+  the request, `504 {"error":"timeout waiting for offer"}`, `404 {"error":"no active session"}`.
+  10 a minute per user (`429` + `Retry-After`).
+- `POST /screenshare/room/:id/answer` `{targetClientId, payload}` → `202`; `payload` is a JSON
+  object (else `400`), `targetClientId` is required; at most 64 KiB (`413`). The message is kept in
+  the room and relayed to device `targetClientId` only, with `sourceDeviceID` set to the browser id.
+- `DELETE /screenshare/room/:id` → `204`; deletes all the user's rooms, whatever `:id`.
+- Logs carry room ids and message types, never payloads (IPs, ICE credentials).
 
 ### Users (admin) — STUB
 

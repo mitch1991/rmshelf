@@ -1,12 +1,14 @@
 //! Per-IP token bucket on the credential endpoints (login, register, device pairing) and the
 //! storage settings writes (their test connection reaches out to any endpoint), storage moves included.
-//! RATE_LIMIT_PER_MIN (default 5, 0 = off) is both the refill rate and the burst.
+//! RATE_LIMIT_PER_MIN (default 5, 0 = off) is both the refill rate and the burst. `Limiter` also
+//! takes other keys than an IP (the screen share offer wait is limited per user).
 use crate::util::err_json;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -38,14 +40,14 @@ fn limited(method: &str, path: &str) -> bool {
     }
 }
 
-type Buckets = (HashMap<IpAddr, (f64, Instant)>, Instant);
+type Buckets<K> = (HashMap<K, (f64, Instant)>, Instant);
 
-pub struct Limiter {
+pub struct Limiter<K = IpAddr> {
     per_min: f64,
-    buckets: Mutex<Buckets>,
+    buckets: Mutex<Buckets<K>>,
 }
 
-impl Limiter {
+impl<K: Hash + Eq> Limiter<K> {
     pub fn new(per_min: u32, now: Instant) -> Self {
         Limiter {
             per_min: per_min as f64,
@@ -54,7 +56,7 @@ impl Limiter {
     }
 
     /// Ok, or Err(seconds until the next token).
-    pub fn check(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+    pub fn check(&self, key: K, now: Instant) -> Result<(), u64> {
         let cap = self.per_min;
         let per_sec = cap / 60.0;
         let mut g = self.buckets.lock().unwrap();
@@ -64,7 +66,7 @@ impl Limiter {
             map.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(60));
             *swept = now;
         }
-        let (tokens, last) = map.entry(ip).or_insert((cap, now));
+        let (tokens, last) = map.entry(key).or_insert((cap, now));
         *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * per_sec).min(cap);
         *last = now;
         if *tokens >= 1.0 {

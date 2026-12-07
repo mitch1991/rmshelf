@@ -1,12 +1,13 @@
 //! Screen share signaling over REST (PROTOCOL 10.2, tablet OS 3.27+). Rooms live in memory; the
 //! frames go peer to peer over WebRTC, the server only keeps the offer, answer and ICE messages.
-use crate::auth::DevUser;
-use crate::util::{empty, err_json, now_rfc3339};
+use crate::auth::{DevUser, WebUser};
+use crate::ratelimit::Limiter;
+use crate::util::{empty, err_json, now_rfc3339, sha256_hex};
 use crate::{notifications, St};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,8 +17,9 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// A room without keepalive or messages for this long is dropped.
 pub const IDLE: Duration = Duration::from_secs(60);
@@ -27,6 +29,14 @@ const MAX_MSGS: usize = 256;
 const MAX_ROOM_BYTES: usize = 1024 * 1024;
 /// An SDP offer is a few KiB.
 const MAX_BODY: usize = 64 * 1024;
+/// While waiting for an offer, re-check this often: `notify_waiters` misses a waiter between two checks.
+const POLL: Duration = Duration::from_millis(250);
+/// After the offer, the reply goes once no message came for this long (the ICE candidates)…
+const QUIET: Duration = Duration::from_millis(300);
+/// …or at the latest this long after the offer.
+const SETTLE_MAX: Duration = Duration::from_secs(3);
+/// How long the web viewer's `offer` request waits for the tablet.
+const OFFER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Orders rooms and messages; never goes back, so a message cursor survives a broadcast clearing the room.
 fn seq() -> u64 {
@@ -56,6 +66,7 @@ struct Room {
     dev: String,
     msgs: Vec<Msg>,
     bytes: usize,
+    wake: Arc<Notify>,
 }
 
 impl Room {
@@ -126,6 +137,7 @@ impl Rooms {
             dev: dev.into(),
             msgs: vec![],
             bytes: 0,
+            wake: Arc::default(),
         };
         let info = r.info(id);
         m.insert(id.into(), r);
@@ -180,9 +192,21 @@ impl Rooms {
         }
     }
 
-    /// Err is the HTTP status: 404 no such room, 429 room full. A broadcast starts a new
-    /// negotiation, so it drops the older messages (a reconnecting viewer must not get a stale offer).
-    pub fn push(&self, uid: &str, id: &str, mut msg: Msg) -> Result<(), u16> {
+    /// The user's rooms all go: the web viewer closes the session, whichever room it is in.
+    pub fn delete_all(&self, uid: &str) {
+        self.lock().retain(|id, r| {
+            let keep = r.owner != uid;
+            if !keep {
+                tracing::info!("screenshare: room {id} deleted");
+            }
+            keep
+        });
+    }
+
+    /// The message's `seq`, or Err as the HTTP status: 404 no such room, 429 room full. A broadcast
+    /// starts a new negotiation, so it drops the older messages (a reconnecting viewer must not get a
+    /// stale offer).
+    pub fn push(&self, uid: &str, id: &str, mut msg: Msg) -> Result<u64, u16> {
         let size = msg.payload.to_string().len();
         let mut m = self.lock();
         let r = m.get_mut(id).filter(|r| r.owner == uid).ok_or(404u16)?;
@@ -193,19 +217,51 @@ impl Rooms {
         if r.msgs.len() >= MAX_MSGS || r.bytes + size > MAX_ROOM_BYTES {
             return Err(429);
         }
-        msg.seq = seq();
+        let n = seq();
+        msg.seq = n;
         r.bytes += size;
         r.msgs.push(msg);
         r.last = Instant::now();
-        Ok(())
+        r.wake.notify_waiters();
+        Ok(n)
     }
 
     /// The messages with `seq > after` (0 = all).
-    #[cfg_attr(not(test), allow(dead_code))] // the web viewer's offer endpoint is its caller
     pub fn messages(&self, uid: &str, id: &str, after: u64) -> Option<Vec<Msg>> {
         let m = self.lock();
         let r = m.get(id).filter(|r| r.owner == uid)?;
         Some(r.msgs.iter().filter(|x| x.seq > after).cloned().collect())
+    }
+
+    /// The messages with `seq > after` once they hold the tablet's offer and its ICE candidates
+    /// stopped coming (`QUIET`, at most `SETTLE_MAX`), so the viewer gets them in one reply. None on
+    /// timeout or when the room is not the caller's. Dropping the future (the browser went away)
+    /// ends the wait.
+    pub async fn wait_for_offer(
+        &self,
+        uid: &str,
+        id: &str,
+        after: u64,
+        timeout: Duration,
+    ) -> Option<Vec<Msg>> {
+        let wake = self.lock().get(id).filter(|r| r.owner == uid)?.wake.clone();
+        let deadline = Instant::now() + timeout;
+        let mut msgs = self.messages(uid, id, after)?;
+        while !msgs.iter().any(is_offer) {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let _ = tokio::time::timeout(left.min(POLL), wake.notified()).await;
+            msgs = self.messages(uid, id, after)?;
+        }
+        let settle = Instant::now() + SETTLE_MAX;
+        let last = |m: &[Msg]| m.last().map(|x| x.seq);
+        loop {
+            let _ = tokio::time::timeout(QUIET, wake.notified()).await;
+            let now = self.messages(uid, id, after)?;
+            if last(&now) == last(&msgs) || Instant::now() >= settle {
+                return Some(now);
+            }
+            msgs = now;
+        }
     }
 
     pub fn expire(&self, idle: Duration) {
@@ -217,6 +273,10 @@ impl Rooms {
             keep
         });
     }
+}
+
+fn is_offer(m: &Msg) -> bool {
+    kind(&m.payload) == "offer"
 }
 
 /// The payload may come wrapped as `{"type":"webtrc","payload":{"type":"offer",…}}` (sic).
@@ -273,21 +333,30 @@ async fn create(State(st): State<St>, Dev(u): Dev) -> Response {
     (StatusCode::CREATED, Json(b)).into_response()
 }
 
-async fn join_active(State(st): State<St>, Dev(u): Dev) -> Response {
-    match st.rooms.active(&u.uid) {
+/// The user's newest room for the tablet and the web viewer, or 404 `missing`.
+fn active(st: &St, uid: &str, missing: &str) -> Response {
+    match st.rooms.active(uid) {
         Some(r) => Json(
             json!({"roomId": r["roomId"], "clients": r["clients"], "iceServers": st.cfg.ice_servers}),
         )
         .into_response(),
-        None => err_json(404, "no active room"),
+        None => err_json(404, missing),
+    }
+}
+
+async fn join_active(State(st): State<St>, Dev(u): Dev) -> Response {
+    active(&st, &u.uid, "no active room")
+}
+
+fn info(st: &St, uid: &str, id: &str) -> Response {
+    match st.rooms.info(uid, id) {
+        Some(r) => Json(r).into_response(),
+        None => no_room(),
     }
 }
 
 async fn room(State(st): State<St>, Dev(u): Dev, Path(id): Path<String>) -> Response {
-    match st.rooms.info(&u.uid, &id) {
-        Some(r) => Json(r).into_response(),
-        None => no_room(),
-    }
+    info(&st, &u.uid, &id)
 }
 
 /// 204 also for a room that is already gone: the tablet only wants it closed.
@@ -357,10 +426,148 @@ async fn message(
         payload,
     };
     match st.rooms.push(&u.uid, &id, msg) {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!("screenshare: {kind_} {k} in room {id}");
             notifications::screenshare_message(&st, &u.uid, &u.device_id, to.as_deref(), &relay);
             empty(200)
+        }
+        Err(429) => err_json(429, "too many messages"),
+        Err(_) => no_room(),
+    }
+}
+
+/// The web viewer's side (docs/UI_API.md "Screenshare"), under the session cookie.
+pub fn ui_routes() -> Router<St> {
+    Router::new()
+        .route("/ui/api/screenshare/room", get(ui_active))
+        .route(
+            "/ui/api/screenshare/room/{id}",
+            get(ui_room).delete(ui_delete),
+        )
+        .route("/ui/api/screenshare/offer", get(ui_offer))
+        .route("/ui/api/screenshare/room/{id}/answer", post(ui_answer))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+}
+
+/// `WebUser` while `SCREENSHARE=true`, like `Dev`.
+struct Web(WebUser);
+
+impl FromRequestParts<St> for Web {
+    type Rejection = Response;
+    async fn from_request_parts(p: &mut Parts, st: &St) -> Result<Self, Response> {
+        if !st.cfg.screenshare {
+            return Err(err_json(404, "not found"));
+        }
+        WebUser::from_request_parts(p, st).await.map(Web)
+    }
+}
+
+/// The browser's client id in the room: stable for the session, and the claim it comes from stays
+/// on the server (the tablet sees this id).
+fn web_client_id(u: &WebUser) -> String {
+    let h = sha256_hex(format!("screenshare-client\0{}", u.browser_id).as_bytes());
+    format!("web-{}", &h[..16])
+}
+
+fn no_session() -> Response {
+    err_json(404, "no active session")
+}
+
+async fn ui_active(State(st): State<St>, Web(u): Web) -> Response {
+    active(&st, &u.uid, "no active session")
+}
+
+async fn ui_room(State(st): State<St>, Web(u): Web, Path(id): Path<String>) -> Response {
+    info(&st, &u.uid, &id)
+}
+
+/// The viewer's "stop": every room of the user goes, whichever `{id}` it names.
+async fn ui_delete(State(st): State<St>, Web(u): Web, Path(_id): Path<String>) -> Response {
+    st.rooms.delete_all(&u.uid);
+    empty(204)
+}
+
+/// Each offer request makes the tablet start a negotiation and holds a request open up to
+/// `OFFER_WAIT`, so a user gets a few per minute.
+static OFFERS: LazyLock<Limiter<String>> = LazyLock::new(|| Limiter::new(10, Instant::now()));
+
+/// Asks the tablet for a fresh offer and waits for it and its ICE candidates.
+async fn ui_offer(State(st): State<St>, Web(u): Web) -> Response {
+    if let Err(secs) = OFFERS.check(u.uid.clone(), Instant::now()) {
+        let mut r = err_json(429, "Too many attempts, try again later");
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        return r;
+    }
+    let Some(room) = st.rooms.active(&u.uid) else {
+        return no_session();
+    };
+    let id = room["roomId"].as_str().unwrap_or_default().to_string();
+    let cid = web_client_id(&u);
+    let ask = json!({"type": "request-offer", "clientId": cid});
+    let msg = Msg {
+        kind: "broadcast",
+        seq: 0,
+        client_id: cid.clone(),
+        target_client_id: String::new(),
+        payload: ask.clone(),
+    };
+    let after = match st.rooms.push(&u.uid, &id, msg) {
+        Ok(n) => n,
+        Err(429) => return err_json(429, "too many messages"),
+        Err(_) => return no_session(),
+    };
+    tracing::info!("screenshare: broadcast request-offer in room {id}");
+    notifications::screenshare_message(&st, &u.uid, &cid, None, &ask);
+    match st
+        .rooms
+        .wait_for_offer(&u.uid, &id, after, OFFER_WAIT)
+        .await
+    {
+        Some(messages) => {
+            Json(json!({"roomId": id, "messages": messages, "iceServers": st.cfg.ice_servers}))
+                .into_response()
+        }
+        None => err_json(504, "timeout waiting for offer"),
+    }
+}
+
+async fn ui_answer(
+    State(st): State<St>,
+    Web(u): Web,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Ok(d) = serde_json::from_slice::<Direct>(&body) else {
+        return err_json(400, "invalid body");
+    };
+    if !d.payload.is_object() {
+        return err_json(400, "payload must be an object");
+    }
+    // an empty target would match the sockets of a token without a device id
+    if d.target_client_id.is_empty() {
+        return err_json(400, "targetClientId required");
+    }
+    let cid = web_client_id(&u);
+    let (to, payload) = (d.target_client_id.clone(), d.payload.clone());
+    let msg = Msg {
+        kind: "direct",
+        seq: 0,
+        client_id: cid.clone(),
+        target_client_id: d.target_client_id,
+        payload: d.payload,
+    };
+    match st.rooms.push(&u.uid, &id, msg) {
+        Ok(_) => {
+            // the payload is the browser's text: log a known type only
+            let k = if kind(&payload) == "answer" {
+                "answer"
+            } else {
+                "other"
+            };
+            tracing::info!("screenshare: direct {k} in room {id}");
+            notifications::screenshare_message(&st, &u.uid, &cid, Some(&to), &payload);
+            empty(202)
         }
         Err(429) => err_json(429, "too many messages"),
         Err(_) => no_room(),
