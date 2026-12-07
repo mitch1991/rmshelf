@@ -124,6 +124,8 @@ function parseMessage(data) {
   }
 }
 
+const DISCONNECT_GRACE_MS = 5000;
+
 const STATUS = {
   WAITING: "waiting",
   CONNECTING: "connecting",
@@ -294,15 +296,6 @@ export default function ScreenShare() {
           const buf = new ArrayBuffer(header.length + 2);
           new Uint8Array(buf).set(header);
           dc.send(buf);
-          pc.getStats().then(stats => {
-            stats.forEach(s => {
-              if (s.type === "candidate-pair" && s.state === "succeeded") {
-                const local = stats.get(s.localCandidateId);
-                const remote = stats.get(s.remoteCandidateId);
-                console.log("[screenshare] peer:", remote?.address, s.nominated ? "(active)" : "");
-              }
-            });
-          });
         };
 
         dc.onmessage = (e) => {
@@ -378,18 +371,29 @@ export default function ScreenShare() {
       // The SDP answer already contains our ICE info for LAN connectivity.
       pc.onicecandidate = () => {};
 
-      pc.oniceconnectionstatechange = () =>
+      // "disconnected" is often transient (brief network hiccup), so give it a
+      // grace period to recover before tearing the connection down.
+      let disconnectTimer = null;
+      const teardown = () => {
+        clearTimeout(disconnectTimer);
+        cleanup();
+        if (!disconnectedRef.current) {
+          setStatus(STATUS.WAITING);
+        }
+      };
 
       pc.onconnectionstatechange = () => {
-
-        if (
-          pc.connectionState === "failed" ||
-          pc.connectionState === "disconnected"
-        ) {
-          cleanup();
-          if (!disconnectedRef.current) {
-            setStatus(STATUS.WAITING);
-          }
+        if (pc.connectionState !== "disconnected") {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
+        if (pc.connectionState === "failed") {
+          teardown();
+        } else if (pc.connectionState === "disconnected" && disconnectTimer === null) {
+          disconnectTimer = setTimeout(() => {
+            // Skip if this connection was already replaced or closed.
+            if (pcRef.current === pc && pc.connectionState === "disconnected") teardown();
+          }, DISCONNECT_GRACE_MS);
         }
       };
 
@@ -403,6 +407,11 @@ export default function ScreenShare() {
       setStatus(STATUS.CONNECTING);
 
       const offerRes = await api("offer");
+      if (offerRes.status === 504) {
+        // The tablet didn't answer in time; go back to polling for a session.
+        setStatus(STATUS.WAITING);
+        return;
+      }
       if (!offerRes.ok) throw new Error("Failed to get offer from device");
 
       const data = await offerRes.json();
@@ -455,7 +464,7 @@ export default function ScreenShare() {
         });
       }
 
-      await api(`room/${data.roomId}/answer`, {
+      const answerRes = await api(`room/${data.roomId}/answer`, {
         method: "POST",
         body: JSON.stringify({
           targetClientId: offerMsg.clientId,
@@ -465,7 +474,11 @@ export default function ScreenShare() {
           },
         }),
       });
+      if (!answerRes.ok) {
+        throw new Error(`Failed to send answer to device (HTTP ${answerRes.status})`);
+      }
     } catch (e) {
+      console.error("[screenshare] join failed:", e);
       setErrorMsg(e.message);
       setStatus(STATUS.ERROR);
     }
