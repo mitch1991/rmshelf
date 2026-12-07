@@ -27,6 +27,9 @@ mod notebook;
 mod notifications;
 mod ratelimit;
 mod reports;
+mod screenshare;
+#[cfg(test)]
+mod screenshare_tests;
 mod storage;
 mod sync;
 #[cfg(test)]
@@ -53,6 +56,7 @@ pub struct App {
     /// The running blob backend and the storage config it was built from.
     pub blobs: blobs::Blobs,
     pub hub: notifications::Hub,
+    pub rooms: screenshare::Rooms,
     pub started: std::time::Instant,
 }
 pub type St = Arc<App>;
@@ -124,6 +128,7 @@ async fn serve(args: Vec<String>) {
         db,
         blobs: blobs::Blobs::new(blobs, storage),
         hub: Default::default(),
+        rooms: Default::default(),
         started: std::time::Instant::now(),
     });
     if let Some(job) = resume {
@@ -139,6 +144,7 @@ async fn serve(args: Vec<String>) {
         .merge(integrations::routes())
         .merge(totp::routes())
         .merge(storage::routes())
+        .merge(screenshare::routes())
         .fallback(axum::handler::Handler::layer(
             embed::fallback,
             headers::compression(),
@@ -152,6 +158,7 @@ async fn serve(args: Vec<String>) {
         .with_state(st.clone());
 
     ncsync_sched::spawn(st.clone());
+    screenshare::spawn_expiry(st.clone());
 
     // Fill the doc cache now so the first page load after a restart is not the slow one.
     tokio::spawn(async move {

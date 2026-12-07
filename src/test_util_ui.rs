@@ -24,6 +24,7 @@ pub fn router(st: St) -> Router {
         .merge(integrations::routes())
         .merge(totp::routes())
         .merge(storage::routes())
+        .merge(screenshare::routes())
         .fallback(axum::handler::Handler::layer(
             embed::fallback,
             headers::compression(),
@@ -90,6 +91,7 @@ pub fn ui() -> Ui {
         db,
         blobs: blobs::Blobs::new(blobs, Default::default()),
         hub: Default::default(),
+        rooms: Default::default(),
         started: std::time::Instant::now(),
     });
     Ui {
