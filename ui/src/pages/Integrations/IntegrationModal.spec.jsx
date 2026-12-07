@@ -58,3 +58,45 @@ describe("IntegrationModal (WebDAV)", () => {
     expect(document.querySelector('[aria-label="Connection test"]')).toBeNull();
   });
 });
+
+describe("IntegrationModal (FTP)", () => {
+  beforeEach(async () => {
+    await act(async () => type($("int-provider"), "ftp"));
+    await act(async () => { type($("int-ftp-host"), "ftp.lan"); type($("int-user"), "a"); type($("int-pass"), "p"); });
+  });
+
+  it("defaults to explicit FTPS and moves the port with the mode", async () => {
+    expect($("int-ftp-port").value).toBe("21");
+    await act(async () => type($("int-ftp-mode"), "ftps-implicit"));
+    expect($("int-ftp-port").value).toBe("990");
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenCalledWith(undefined, expect.objectContaining({
+      provider: "ftp", host: "ftp.lan", port: 990, mode: "ftps-implicit", password: "p", allowInsecureFtp: false }));
+  });
+
+  it("asks for the plain FTP opt-in only in plain mode", async () => {
+    expect($("int-ftp-insecure")).toBeNull();
+    await act(async () => type($("int-ftp-mode"), "ftp"));
+    await click($("int-ftp-insecure"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).toHaveBeenCalledWith(undefined, expect.objectContaining({ mode: "ftp", allowInsecureFtp: true }));
+  });
+});
+
+describe("IntegrationModal (FTP edit and checks)", () => {
+  it("blocks plain FTP until the opt-in is ticked", async () => {
+    await act(async () => type($("int-provider"), "ftp"));
+    await act(async () => type($("int-ftp-mode"), "ftp"));
+    await click(button("Test connection"));
+    expect(apiService.testintegration).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]').textContent).toContain("Allow plain FTP");
+  });
+
+  it("promises to keep the saved password of an edited row with no stored port", async () => {
+    document.body.innerHTML = "<div id=r></div>";
+    const integration = { ID: "1", Name: "F", Provider: "ftp", FTP: { host: "h", port: 0, user: "a", mode: "ftps-explicit", secretSet: true } };
+    await act(async () => createRoot($("r")).render(<IntegrationModal integration={integration} onSave={onSave} onClose={() => {}} />));
+    await flush();
+    expect($("int-pass").placeholder).toContain("leave empty");
+  });
+});

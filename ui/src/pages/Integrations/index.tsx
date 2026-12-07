@@ -4,6 +4,7 @@ import EmptyState from "../../components/EmptyState";
 import { EmptyListArt } from "../../components/illustrations";
 import {Button, Modal} from "react-bootstrap";
 import {LuCalendar, LuCloud, LuFolder, LuHardDrive, LuPencil, LuPlug, LuPlus, LuServer, LuTrash2, LuWebhook} from "react-icons/lu";
+import { effPort } from "../../lib/ftp";
 import IntegrationModal from "./IntegrationModal";
 import SyncPanel from "./SyncPanel";
 import apiService from "../../services/api.service";
@@ -24,10 +25,16 @@ const PROVIDERS: Record<string, {label: string, Icon: React.ComponentType<{size?
   ics: {label: "Calendar (ICS)", Icon: LuCalendar},
 };
 
-function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}}) {
+function detail(i: Record<string, string | undefined> & {Nextcloud?: {url?: string}, WebDAV?: {url?: string}, FTP?: {host?: string, port?: number, mode?: string, path?: string}}) {
   if (i.Provider === "localfs") return i.Path || "Whole root";
   if (i.Provider === "nextcloud") return i.Nextcloud?.url || "";
   if (i.Provider === "webdav") return i.WebDAV?.url || "";
+  if (i.Provider === "ftp" && i.FTP) {
+    const {host = "", port, mode, path} = i.FTP;
+    const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const scheme = mode === "ftp" ? "ftp" : mode === "ftps-implicit" ? "ftps" : "ftpes"; // ftpes = explicit TLS
+    return `${scheme}://${h}:${effPort(port, mode)}${path ? `/${path}` : ""}`;
+  }
   return i.Address || i.Path || i.Endpoint || (i.Accesstoken ? "Access token saved" : "");
 }
 

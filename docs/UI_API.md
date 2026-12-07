@@ -401,6 +401,10 @@ once to learn it, and a failed login → `400 {"error":"Nextcloud login failed: 
   uploads go to a hidden `.rmshelf-upload-<uuid>` and are renamed to the first free name (from a listing,
   checked again by MLST; a file created in the instant between check and rename can be replaced). A refused
   write → `502 "FTP server refused access"`, and the hidden file is removed.
+  The UI sends `{name, provider, host, port, mode, user, password, path, allowInsecureFtp}`; port is
+  prefilled by mode (21, or 990 for implicit) and `allowInsecureFtp` is only sent ticked for plain FTP,
+  which shows a warning that the password and files travel unencrypted. The PASV address the server
+  announces is ignored (the data connection goes to the control host). Audit label: never the password.
 - Rate limit: `POST`/`PUT /integrations` and both test endpoints share the credential bucket (`RATE_LIMIT_PER_MIN`, `429` + `Retry-After`), because they sign in to the admin-chosen URL.
 
 ### Nextcloud sync
