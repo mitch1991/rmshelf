@@ -174,7 +174,9 @@ in Settings > Storage (or choose This server's disk) and restart: sign-in and th
 
 Tests: `cargo test`, `scripts/audit-check.sh`, `scripts/totp-check.sh`, `scripts/sync-walk.sh` (against a running server), `BIN=target/debug/rmshelf scripts/conformance.sh`,
 `scripts/s3-test.sh` (S3 backend against a throwaway MinIO container, needs Docker),
-`scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker).
+`scripts/nextcloud-test.sh` (Nextcloud sync against a throwaway Nextcloud container, needs Docker),
+`scripts/remote-fs-test.sh` (WebDAV, FTPS and SFTP folders against throwaway rclone containers, needs Docker, openssl and ssh-keygen; ports `DAV_PORT`, `FTP_PORT`, `SFTP_PORT`, `PORT` can be changed).
+The script makes its own CA and host keys at run time and starts rM Shelf with `SSL_CERT_FILE` pointing at that CA. This is a test-only override: rM Shelf's FTPS and its HTTPS clients (Nextcloud, WebDAV, S3) all load the system roots (`rustls-native-certs`), and that variable replaces them for the whole process, so a real deployment should add the CA to the system store instead. `EXTRA_DOCKER_ARGS` adds arguments (e.g. a label) to the `docker run` of each server. Containers carry the label `rmshelf-test=remote-fs` and are removed when the script ends.
 
 ## WebDAV folders
 
