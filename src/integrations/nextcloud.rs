@@ -2,6 +2,8 @@
 //! mappings pair a Nextcloud folder with an rmshelf folder. The tablet sees each mapping's
 //! `remotePath` as a top-level folder; ids encode the real Nextcloud path, nothing outside the
 //! mapped folders is reachable, and uploads to the top level go to the first mapping's folder.
+use super::dav_remote::{self, bad, base, join, probe, remote_path, run_test, server_url};
+use super::dav_remote::{budget_text, upstream, TestCtx, TEST_BUDGET};
 use super::{candidates, mime, nf, spool, too_many_names, ByteStream, FileMeta, Folder};
 use super::{keep_secret, Provider, TmpFile, UploadStream, R};
 use crate::ncsync::Settings;
@@ -12,10 +14,8 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 /// Stored in `integrations.config`. `appPassword` never leaves the server (see `ui`).
@@ -50,61 +50,6 @@ pub fn ui(c: &Cfg) -> Value {
     v
 }
 
-fn bad(m: impl std::fmt::Display) -> Response {
-    err_json(400, m)
-}
-
-/// Plain http only to this machine or a private network (not link-local: that is where cloud
-/// metadata services live), by the literal host in the URL, never a resolved address, unless the admin opts in: the
-/// app password would cross the internet in clear text.
-fn local_host(u: &Url) -> bool {
-    let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
-    let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private();
-    match h.parse::<IpAddr>() {
-        Ok(IpAddr::V4(a)) => v4(a),
-        Ok(IpAddr::V6(a)) => a
-            .to_ipv4_mapped()
-            .map_or(a.is_loopback() || a.is_unique_local(), v4),
-        Err(_) => h == "localhost",
-    }
-}
-
-/// The server URL as typed → stored form (no trailing `/`); `who` names the server in errors.
-pub(super) fn server_url(raw: &str, insecure_ok: bool, who: &str) -> R<String> {
-    let u = Url::parse(raw.trim()).map_err(|_| {
-        bad(format!(
-            "Enter the {who} URL, e.g. https://cloud.example.com."
-        ))
-    })?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-    {
-        return Err(bad(format!(
-            "The {who} URL must be http(s)://host[/path], without a user name."
-        )));
-    }
-    if u.scheme() == "http" && !insecure_ok && !local_host(&u) {
-        return Err(bad("Use https:// or allow clear-text http explicitly."));
-    }
-    Ok(u.as_str().trim_end_matches('/').into())
-}
-
-pub(super) fn remote_path(p: &str, who: &str) -> Result<String, Response> {
-    let p = p.trim().trim_end_matches('/');
-    let segs_ok = p.split('/').all(|s| !matches!(s, "" | "." | ".."));
-    let segs_ok = segs_ok && !p.chars().any(char::is_control);
-    if p.is_empty() || p.starts_with('/') || p.contains('\\') || !segs_ok {
-        return Err(bad(format!(
-            "{who} folder {p:?}: use a path like Books/Shelf, without .., control characters or a leading /."
-        )));
-    }
-    Ok(p.into())
-}
-
 fn overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
@@ -114,7 +59,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 pub async fn validate(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let mut c = parse(v, old)?;
     let login = Dav::new(&c.url, &c.user, &c.app_password).map_err(bad)?;
-    let id = tokio::time::timeout(Duration::from_secs(10), login.user_id()).await;
+    let id = tokio::time::timeout(TEST_BUDGET, login.user_id()).await;
     let id = id.unwrap_or(Err(DavError::Timeout));
     c.user_id = id.map_err(|e| bad(format!("Nextcloud login failed: {e}")))?;
     // the ID becomes a URL segment: refuse here what the real client would refuse later
@@ -189,20 +134,16 @@ pub fn kept_mappings(old: &Cfg, new: &Cfg) -> Vec<String> {
     kept.map(|m| m.id.clone()).collect()
 }
 
-/// The whole connection test gets this long; what finished before is still reported.
-const TEST_BUDGET: Duration = Duration::from_secs(10);
-
 /// Connection test for the admin form: sign in, trash bin, and per mapping that the folder exists
 /// and takes a write. `{"ok", "checks": [{"name", "ok", "message"}]}`; messages never carry the
 /// app password.
 pub async fn test(c: &Cfg) -> Value {
-    let mut out = vec![];
-    let done = tokio::time::timeout(TEST_BUDGET, checks(c, &mut out)).await;
-    if done.is_err() {
-        out.push(check(c, "Nextcloud", Err(DavError::Timeout)));
-    }
-    let ok = out.iter().all(|x| x["ok"] == true);
-    json!({ "ok": ok, "checks": out })
+    let who = TestCtx {
+        who: "Nextcloud",
+        secret: &c.app_password,
+        hint,
+    };
+    run_test(who, c, |c, out| Box::pin(checks(c, out))).await
 }
 
 async fn checks(c: &Cfg, out: &mut Vec<Value>) {
@@ -237,32 +178,6 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
     }
 }
 
-/// `dir` is a folder and takes a new file: a probe is created and deleted; its path goes to `gone`
-/// so its trash bin entry (matched by original path, the name is unique) can be purged.
-pub(super) async fn probe(
-    dav: &Dav,
-    dir: &str,
-    gone: &mut Vec<String>,
-) -> crate::webdav::Res<String> {
-    let v = dav.list(dir, 0).await?;
-    if !v.iter().any(|e| e.path == dir && e.dir) {
-        return Err(DavError::NotFound);
-    }
-    let p = join(dir, &format!(".rmshelf-probe-{}", uuid()));
-    let w = dav.put(&p, Put::New, 0, Vec::new().into()).await?;
-    // a proxy may rewrite the etag; the name is a fresh UUID, so no one else's file can match
-    let mut r = dav.remove(&p, w.etag.as_deref()).await;
-    if r == Err(DavError::Precondition) {
-        r = dav.remove(&p, None).await;
-    }
-    if let Err(e) = r {
-        tracing::warn!("connection test: removing {p}: {e}");
-        return Ok(format!("Writable, but could not remove {}.", base(&p)));
-    }
-    gone.push(p);
-    Ok("Exists and is writable.".into())
-}
-
 async fn purge(dav: &Dav, gone: &[String]) -> crate::webdav::Res<()> {
     let ours = |e: &&Entry| {
         let o = e.orig.as_deref().map(|o| o.trim_start_matches('/'));
@@ -275,12 +190,7 @@ async fn purge(dav: &Dav, gone: &[String]) -> crate::webdav::Res<()> {
 }
 
 fn check(c: &Cfg, name: &str, r: crate::webdav::Res<String>) -> Value {
-    let (ok, msg) = match r {
-        Ok(m) => (true, m),
-        Err(e) => (false, hint(&e, name)),
-    };
-    let msg = crate::storage::scrub(&msg, &[&c.app_password]);
-    json!({ "name": name, "ok": ok, "message": msg })
+    dav_remote::check(&c.app_password, hint, name, r)
 }
 
 /// Fixed texts, worded for the check `name`. Transport details (hosts, IPs, ports) only go to the
@@ -296,7 +206,7 @@ fn hint(e: &DavError, name: &str) -> String {
         }
         DavError::Forbidden => "Nextcloud denied access.",
         DavError::Tls => "The TLS certificate is not trusted (self-signed, expired, other name).",
-        DavError::Timeout => "Nextcloud did not answer within 10 seconds.",
+        DavError::Timeout => return budget_text("Nextcloud"),
         DavError::NoTrash => "The trash bin app is disabled; rmshelf deletes nothing there.",
         DavError::Redirect(_) => return e.to_string(),
         e => {
@@ -313,26 +223,6 @@ fn up(e: DavError) -> Response {
     upstream("Nextcloud", e)
 }
 
-/// `up` for the server named `who`.
-pub(super) fn upstream(who: &str, e: DavError) -> Response {
-    let (code, msg) = match e {
-        DavError::NotFound => return nf(),
-        DavError::Auth | DavError::Forbidden => (502, format!("{who} refused access")),
-        DavError::Conflict | DavError::Precondition => {
-            (409, format!("the folder changed on {who}"))
-        }
-        DavError::Timeout => (504, format!("{who} did not answer in time")),
-        DavError::Tls => (502, format!("{who} TLS certificate is not trusted")),
-        DavError::Unsupported => (501, format!("not supported by {who}")),
-        DavError::Redirect(_) | DavError::Status(_) | DavError::NoTrash | DavError::Other(_) => {
-            (502, format!("{who} is unreachable"))
-        }
-    };
-    // the variant, not `Display`: those texts are worded for Nextcloud
-    tracing::warn!("{who}: {e:?}");
-    err_json(code, msg)
-}
-
 /// A whole tablet request (a deep browse is many PROPFINDs) gets this long.
 const BUDGET: Duration = Duration::from_secs(30);
 
@@ -343,10 +233,6 @@ const STALE: Duration = Duration::from_secs(24 * 3600);
 fn found(v: Vec<R<Folder>>) -> R<Vec<Folder>> {
     let gone = |r: &R<Folder>| matches!(r, Err(e) if e.status() == 404);
     v.into_iter().filter(|r| !gone(r)).collect()
-}
-
-fn base(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
 }
 
 fn file(e: &Entry) -> FileMeta {
@@ -580,14 +466,6 @@ impl Provider for Nextcloud {
     }
 }
 
-/// `n` in folder `dir` (`""` = the files root).
-fn join(dir: &str, n: &str) -> String {
-    match dir {
-        "" => n.to_string(),
-        _ => format!("{dir}/{n}"),
-    }
-}
-
 /// Uploads to a generic server (If-None-Match ignored) go through a hidden part file and
 /// `MOVE` + `Overwrite: F`: a file created after the listing is skipped, never replaced.
 #[tokio::test]
@@ -620,15 +498,6 @@ async fn generic_upload_never_overwrites() {
     let fs = f.fs.lock().unwrap();
     assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload-")));
     let _ = std::fs::remove_dir_all(tmp);
-}
-
-#[test]
-fn clear_text_only_to_local_hosts() {
-    let local = |u: &str| local_host(&Url::parse(&format!("http://{u}/")).unwrap());
-    let yes = "localhost 127.0.0.1 10.0.0.2 [::1] [fd00::1] [::ffff:192.168.1.2]";
-    assert!(yes.split(' ').all(local), "{yes}");
-    let no = "cloud.example.com 169.254.169.254 [fe80::1] 8.8.8.8 [2001:db8::1] [::ffff:8.8.8.8]";
-    assert!(!no.split(' ').any(local), "{no}");
 }
 
 #[tokio::test]
