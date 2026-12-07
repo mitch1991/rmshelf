@@ -11,6 +11,8 @@ mod encryption;
 mod headers;
 mod integrations;
 #[cfg(test)]
+mod integrations_dav_tests;
+#[cfg(test)]
 mod integrations_nc_tests;
 #[cfg(test)]
 mod integrations_tests;

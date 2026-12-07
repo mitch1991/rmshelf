@@ -102,7 +102,7 @@ async fn crud_admin_only_and_per_user() {
     // validation
     for (body, status, msg) in [
         (
-            json!({"name": "x", "provider": "webdav"}),
+            json!({"name": "x", "provider": "gopher"}),
             501,
             "provider not supported".to_string(),
         ),
@@ -597,14 +597,14 @@ async fn unknown_provider_is_501() {
     // the unsaved form: an unknown provider is 501, localfs keeps its 400
     let test = "/ui/api/integrations/test";
     let r =
-        t.u.req("POST", test, &t.admin, r#"{"provider":"webdav"}"#)
+        t.u.req("POST", test, &t.admin, r#"{"provider":"gopher"}"#)
             .await;
     err(&r, 501);
     let r =
         t.u.req("POST", test, &t.admin, r#"{"provider":"localfs"}"#)
             .await;
     err(&r, 400);
-    let only = "Connection test is only available for Nextcloud.";
+    let only = "Connection test is not available for local folders.";
     assert_eq!(r.json()["error"], only);
     let r = t.u.req("DELETE", &path, &t.admin, "").await;
     assert_eq!(r.status, 202, "{}", r.body);
