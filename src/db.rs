@@ -238,13 +238,13 @@ impl Db {
         for t in ["nc_sync", "nc_sync_runs"] {
             tx.execute(
                 &format!("DELETE FROM {t} WHERE integration_id = ?1 AND ?2 = 1 AND mapping_id NOT IN (SELECT value FROM json_each(?3))"),
-                params![id, n, keep],
+                params![id, n as i64, keep],
             )?;
         }
         // a skipped folder hides what has no row below it: list everything again under new settings
         tx.execute(
             "UPDATE nc_sync SET remote_etag = NULL WHERE integration_id = ?1 AND ?2 = 1 AND kind = 'folder'",
-            params![id, n],
+            params![id, n as i64],
         )?;
         tx.commit()?;
         Ok(n == 1)

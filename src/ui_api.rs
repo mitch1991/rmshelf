@@ -931,15 +931,16 @@ async fn import_rmdoc(
         zip::ZipArchive::new(std::fs::File::open(path).map_err(e500)?).map_err(|e| bad(&e))?;
     let meta_name = z
         .file_names()
+        .filter_map(Result::ok)
         .find(|n| n.ends_with(".metadata"))
-        .map(str::to_string)
+        .map(|n| n.to_string())
         .ok_or_else(|| bad(&"no .metadata file"))?;
     let id = meta_name.trim_end_matches(".metadata").to_string();
     let (mut files, mut name) = (vec![], id.clone());
     for i in 0..z.len() {
         let (n, mut buf) = {
             let mut f = z.by_index(i).map_err(|e| bad(&e))?;
-            let n = f.name().to_string();
+            let n = f.name().map_err(|e| bad(&e))?.to_string();
             if n.ends_with('/') {
                 continue;
             }

@@ -1,0 +1,11 @@
+# Advisories we accept, each with the reason. Revisit when object_store moves off quick-xml 0.38 / chrono.
+[advisories]
+ignore = [
+    # quick-xml 0.38 is pinned by object_store 0.12, which only parses S3 replies from the
+    # operator-configured backup endpoint. Our own quick-xml use is already on 0.41.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    # Unmaintained, not exploitable: chrono (via object_store) and humantime have no patched release to move to.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
+]
