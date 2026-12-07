@@ -57,7 +57,7 @@ fn bad(m: impl std::fmt::Display) -> Response {
 /// Plain http only to this machine or a private network (not link-local: that is where cloud
 /// metadata services live), by the literal host in the URL, never a resolved address, unless the admin opts in: the
 /// app password would cross the internet in clear text.
-fn local_host(u: &Url) -> bool {
+pub(super) fn local_host(u: &Url) -> bool {
     let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
     let v4 = |a: Ipv4Addr| a.is_loopback() || a.is_private();
     match h.parse::<IpAddr>() {
@@ -69,13 +69,13 @@ fn local_host(u: &Url) -> bool {
     }
 }
 
-fn remote_path(p: &str) -> Result<String, Response> {
+pub(super) fn remote_path(p: &str, who: &str) -> Result<String, Response> {
     let p = p.trim().trim_end_matches('/');
     let segs_ok = p.split('/').all(|s| !matches!(s, "" | "." | ".."));
     let segs_ok = segs_ok && !p.chars().any(char::is_control);
     if p.is_empty() || p.starts_with('/') || p.contains('\\') || !segs_ok {
         return Err(bad(format!(
-            "Nextcloud folder {p:?}: use a path like Books/Shelf, without .., control characters or a leading /."
+            "{who} folder {p:?}: use a path like Books/Shelf, without .., control characters or a leading /."
         )));
     }
     Ok(p.into())
@@ -136,7 +136,7 @@ pub fn parse(v: &Value, old: Option<&Cfg>) -> Result<Cfg, Response> {
     let mut ids = vec![];
     for i in 0..c.mappings.len() {
         let m = &mut c.mappings[i];
-        m.remote_path = remote_path(&m.remote_path)?;
+        m.remote_path = remote_path(&m.remote_path, "Nextcloud")?;
         let id_ok =
             |s: &str| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         if !id_ok(&m.rm_folder) {
@@ -231,7 +231,11 @@ async fn checks(c: &Cfg, out: &mut Vec<Value>) {
 
 /// `dir` is a folder and takes a new file: a probe is created and deleted; its path goes to `gone`
 /// so its trash bin entry (matched by original path, the name is unique) can be purged.
-async fn probe(dav: &Dav, dir: &str, gone: &mut Vec<String>) -> crate::webdav::Res<String> {
+pub(super) async fn probe(
+    dav: &Dav,
+    dir: &str,
+    gone: &mut Vec<String>,
+) -> crate::webdav::Res<String> {
     let v = dav.list(dir, 0).await?;
     if !v.iter().any(|e| e.path == dir && e.dir) {
         return Err(DavError::NotFound);
@@ -244,7 +248,7 @@ async fn probe(dav: &Dav, dir: &str, gone: &mut Vec<String>) -> crate::webdav::R
         r = dav.remove(&p, None).await;
     }
     if let Err(e) = r {
-        tracing::warn!("nextcloud test: removing {p}: {e}");
+        tracing::warn!("connection test: removing {p}: {e}");
         return Ok(format!("Writable, but could not remove {}.", base(&p)));
     }
     gone.push(p);
@@ -298,27 +302,31 @@ fn hint(e: &DavError, name: &str) -> String {
 /// One constant text per error, so nothing the server sent (hosts, paths, status lines) can reach
 /// the tablet, also if a variant carries text later. The full error goes to the log.
 fn up(e: DavError) -> Response {
+    upstream("Nextcloud", e)
+}
+
+/// `up` for the server named `who`.
+fn upstream(who: &str, e: DavError) -> Response {
     let (code, msg) = match e {
         DavError::NotFound => return nf(),
-        DavError::Auth | DavError::Forbidden => (502, "Nextcloud refused access"),
-        DavError::Conflict | DavError::Precondition => (409, "the folder changed on Nextcloud"),
-        DavError::Timeout => (504, "Nextcloud did not answer in time"),
-        DavError::Tls => (502, "Nextcloud TLS certificate is not trusted"),
+        DavError::Auth | DavError::Forbidden => (502, format!("{who} refused access")),
+        DavError::Conflict | DavError::Precondition => {
+            (409, format!("the folder changed on {who}"))
+        }
+        DavError::Timeout => (504, format!("{who} did not answer in time")),
+        DavError::Tls => (502, format!("{who} TLS certificate is not trusted")),
+        DavError::Unsupported => (501, format!("not supported by {who}")),
         DavError::Redirect(_) | DavError::Status(_) | DavError::NoTrash | DavError::Other(_) => {
-            (502, "Nextcloud is unreachable")
+            (502, format!("{who} is unreachable"))
         }
     };
-    tracing::warn!("nextcloud: {e}");
+    // the variant, not `Display`: those texts are worded for Nextcloud
+    tracing::warn!("{who}: {e:?}");
     err_json(code, msg)
 }
 
 /// A whole tablet request (a deep browse is many PROPFINDs) gets this long.
 const BUDGET: Duration = Duration::from_secs(30);
-
-async fn timed<T>(f: impl std::future::Future<Output = R<T>>) -> R<T> {
-    let late = |_| Err(err_json(504, "Nextcloud did not answer in time"));
-    tokio::time::timeout(BUDGET, f).await.unwrap_or_else(late)
-}
 
 /// Temp files a crash left behind (`TmpFile` never dropped) are older than any live upload.
 const STALE: Duration = Duration::from_secs(24 * 3600);
@@ -343,9 +351,8 @@ fn file(e: &Entry) -> FileMeta {
 }
 
 pub struct Nextcloud {
-    dav: Dav,
+    r: Remote,
     roots: Vec<String>,
-    tmp: std::path::PathBuf,
 }
 
 impl Nextcloud {
@@ -353,19 +360,50 @@ impl Nextcloud {
         let c: Cfg = serde_json::from_value(cfg.clone()).map_err(e500)?;
         let dav = Dav::new(&c.url, &c.user_id, &c.app_password).map_err(up)?;
         let roots = c.mappings.into_iter().map(|m| m.remote_path).collect();
-        let tmp = st.cfg.datadir.join("tmp");
-        Ok(Nextcloud { dav, roots, tmp })
+        Ok(Nextcloud {
+            r: Remote::new(st, dav, "Nextcloud"),
+            roots,
+        })
     }
 
     fn check(&self, rel: &str) -> Result<(), Response> {
         let inside = |r: &String| rel == r || rel.starts_with(&format!("{r}/"));
         self.roots.iter().any(inside).then_some(()).ok_or_else(nf)
     }
+}
+
+/// Tablet file access over WebDAV, shared with provider `webdav`. Paths are relative to the
+/// `Dav`'s files root and not checked here; `who` names the server in error texts.
+pub(super) struct Remote {
+    dav: Dav,
+    who: &'static str,
+    tmp: std::path::PathBuf,
+}
+
+impl Remote {
+    pub(super) fn new(st: &St, dav: Dav, who: &'static str) -> Self {
+        let tmp = st.cfg.datadir.join("tmp");
+        Remote { dav, who, tmp }
+    }
+
+    fn up(&self, e: DavError) -> Response {
+        upstream(self.who, e)
+    }
+
+    pub(super) async fn timed<T>(&self, f: impl std::future::Future<Output = R<T>>) -> R<T> {
+        let late = |_| {
+            Err(err_json(
+                504,
+                format!("{} did not answer in time", self.who),
+            ))
+        };
+        tokio::time::timeout(BUDGET, f).await.unwrap_or_else(late)
+    }
 
     /// `rel` (its own entry, which must be a folder) and its children. `Dav::list` already
     /// guarantees the requested entry comes first; it is still looked up, never indexed.
     async fn dir(&self, rel: &str, depth: u8) -> R<(Entry, Vec<Entry>)> {
-        let mut v = self.dav.list(rel, depth).await.map_err(up)?;
+        let mut v = self.dav.list(rel, depth).await.map_err(|e| self.up(e))?;
         let me = v.iter().position(|e| e.path == rel).ok_or_else(nf)?;
         let me = v.swap_remove(me);
         me.dir.then_some((me, v)).ok_or_else(nf)
@@ -373,7 +411,7 @@ impl Nextcloud {
 
     /// `rel` and `depth` levels below it, like localfs `visit`; depth 0 only checks it is a folder.
     /// Subfolders are listed a few at a time; one deleted meanwhile is left out, not an error.
-    fn node(&self, rel: String, depth: u32) -> BoxFuture<'_, R<Folder>> {
+    pub(super) fn node(&self, rel: String, depth: u32) -> BoxFuture<'_, R<Folder>> {
         Box::pin(async move {
             let (_, mut kids) = self.dir(&rel, if depth == 0 { 0 } else { 1 }).await?;
             let mut out = Folder::new(&format!("/{rel}"), base(&rel));
@@ -394,7 +432,7 @@ impl Nextcloud {
         })
     }
 
-    /// Names already in folder `dir`; 404 unless it is a folder inside a mapping.
+    /// Names already in folder `dir`; 404 unless it is a folder.
     async fn names(&self, dir: &str) -> R<Vec<String>> {
         let (_, kids) = self.dir(dir, 1).await?;
         Ok(kids.iter().map(|e| base(&e.path).to_string()).collect())
@@ -403,12 +441,95 @@ impl Nextcloud {
     fn sweep(&self) {
         for e in std::fs::read_dir(&self.tmp).into_iter().flatten().flatten() {
             let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+            // the name predates the webdav provider; kept so older leftovers are still swept
             if e.file_name().to_string_lossy().starts_with("nc-upload-")
                 && age.is_ok_and(|a| a.is_ok_and(|a| a > STALE))
             {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+    }
+    pub(super) async fn meta(&self, rel: &str) -> R<FileMeta> {
+        let v = self.timed(async { self.dav.list(rel, 0).await.map_err(|e| self.up(e)) });
+        let v = v.await?;
+        let f = v.iter().find(|e| e.path == rel && !e.dir);
+        f.map(file).ok_or_else(nf)
+    }
+
+    /// The PROPFIND (cheap, Depth 0) refuses folders; the length is the GET's own, and unknown
+    /// (chunked) when it sent none, so a file changed in between cannot get a wrong length.
+    pub(super) async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)> {
+        self.meta(rel).await?;
+        let get = async { self.dav.get(rel).await.map_err(|e| self.up(e)) };
+        let (len, s) = self.timed(get).await?;
+        Ok((len, s.boxed()))
+    }
+
+    /// `stem.ext` (or `stem (2).ext`, ...) in folder `dir` (`""` = the files root), never
+    /// overwriting.
+    pub(super) async fn put_new(
+        &self,
+        dir: &str,
+        stem: &str,
+        ext: &str,
+        body: UploadStream,
+    ) -> R<(String, u64)> {
+        // before spooling: a file id or a missing folder fails without writing the body to disk
+        let mut taken = self.timed(self.names(dir)).await?;
+        // WebDAV needs the length up front (see `Dav::put`), so the body is spooled first
+        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
+        self.sweep();
+        let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
+        let size = spool(&tmp.0, body, false).await?;
+        if !self.dav.is_nextcloud() {
+            return self.put_moved(&tmp.0, size, (dir, stem, ext), &taken).await;
+        }
+        // the free name comes from the listing, so the body is sent once; If-None-Match only
+        // guards against a file created in between, and then the folder is listed again
+        for _ in 0..3 {
+            let name = candidates(stem, ext).find(|n| !taken.contains(n));
+            let path = join(dir, &name.ok_or_else(too_many_names)?);
+            let f = tokio::fs::File::open(&tmp.0).await.map_err(e500)?;
+            match self.dav.put(&path, Put::New, size, f.into()).await {
+                Ok(_) => return Ok((format!("/{path}"), size)),
+                Err(DavError::Precondition) => taken = self.timed(self.names(dir)).await?,
+                Err(e) => return Err(self.up(e)),
+            }
+        }
+        Err(err_json(409, "the folder keeps changing; try again"))
+    }
+
+    /// Upload to a generic server, which may ignore `If-None-Match` on PUT: the body goes to a
+    /// fresh hidden name first and is then renamed with `MOVE` + `Overwrite: F` (RFC 4918), which
+    /// refuses a taken name on the server side, so a file created meanwhile is never replaced.
+    async fn put_moved(
+        &self,
+        tmp: &std::path::Path,
+        size: u64,
+        (dir, stem, ext): (&str, &str, &str),
+        taken: &[String],
+    ) -> R<(String, u64)> {
+        let part = join(dir, &format!(".rmshelf-upload-{}", uuid()));
+        let f = tokio::fs::File::open(tmp).await.map_err(e500)?;
+        let put = self.dav.put(&part, Put::New, size, f.into()).await;
+        put.map_err(|e| self.up(e))?;
+        let mut r = Err(too_many_names());
+        for name in candidates(stem, ext).filter(|n| !taken.contains(n)) {
+            let path = join(dir, &name);
+            match self.dav.mv(&part, &path, None).await {
+                Ok(_) => return Ok((format!("/{path}"), size)),
+                Err(DavError::Precondition) => continue,
+                Err(e) => {
+                    r = Err(self.up(e));
+                    break;
+                }
+            }
+        }
+        // the part file is ours (fresh UUID): no trash bin needed to remove it
+        if let Err(e) = self.dav.remove(&part, None).await {
+            tracing::warn!("{}: removing {part}: {e}", self.who);
+        }
+        r
     }
 }
 
@@ -417,29 +538,24 @@ impl Provider for Nextcloud {
     async fn tree(&self, rel: &str, depth: u32) -> R<Folder> {
         if !rel.is_empty() {
             self.check(rel)?;
-            return timed(self.node(rel.into(), depth.max(1))).await;
+            return self.r.timed(self.r.node(rel.into(), depth.max(1))).await;
         }
         // the mapped folders; one deleted on Nextcloud is left out, at any depth
-        let one = |r: &String| self.node(r.clone(), depth.saturating_sub(1));
+        let one = |r: &String| self.r.node(r.clone(), depth.saturating_sub(1));
         let all = futures::stream::iter(&self.roots).map(one).buffered(4);
         let mut out = Folder::new("/", "");
-        out.folders = found(timed(async { Ok(all.collect().await) }).await?)?;
+        out.folders = found(self.r.timed(async { Ok(all.collect().await) }).await?)?;
         Ok(out)
     }
 
     async fn meta(&self, rel: &str) -> R<FileMeta> {
         self.check(rel)?;
-        let v = timed(async { self.dav.list(rel, 0).await.map_err(up) }).await?;
-        let f = v.iter().find(|e| e.path == rel && !e.dir);
-        f.map(file).ok_or_else(nf)
+        self.r.meta(rel).await
     }
 
-    /// The PROPFIND (cheap, Depth 0) refuses folders; the length is the GET's own, and unknown
-    /// (chunked) when it sent none, so a file changed in between cannot get a wrong length.
     async fn open(&self, rel: &str) -> R<(Option<u64>, ByteStream)> {
-        self.meta(rel).await?;
-        let (len, s) = timed(async { self.dav.get(rel).await.map_err(up) }).await?;
-        Ok((len, s.boxed()))
+        self.check(rel)?;
+        self.r.open(rel).await
     }
 
     async fn put_new(
@@ -452,27 +568,50 @@ impl Provider for Nextcloud {
         let first = self.roots.first().ok_or_else(nf)?;
         let dir = if dir.is_empty() { first } else { dir };
         self.check(dir)?;
-        // before spooling: a file id or a missing folder fails without writing the body to disk
-        let mut taken = timed(self.names(dir)).await?;
-        // WebDAV needs the length up front (see `Dav::put`), so the body is spooled first
-        std::fs::create_dir_all(&self.tmp).map_err(e500)?;
-        self.sweep();
-        let tmp = TmpFile(self.tmp.join(format!("nc-upload-{}.tmp", uuid())));
-        let size = spool(&tmp.0, body, false).await?;
-        // the free name comes from the listing, so the body is sent once; If-None-Match only
-        // guards against a file created in between, and then the folder is listed again
-        for _ in 0..3 {
-            let name = candidates(stem, ext).find(|n| !taken.contains(n));
-            let path = format!("{dir}/{}", name.ok_or_else(too_many_names)?);
-            let f = tokio::fs::File::open(&tmp.0).await.map_err(e500)?;
-            match self.dav.put(&path, Put::New, size, f.into()).await {
-                Ok(_) => return Ok((format!("/{path}"), size)),
-                Err(DavError::Precondition) => taken = timed(self.names(dir)).await?,
-                Err(e) => return Err(up(e)),
-            }
-        }
-        Err(err_json(409, "the folder keeps changing; try again"))
+        self.r.put_new(dir, stem, ext, body).await
     }
+}
+
+/// `n` in folder `dir` (`""` = the files root).
+fn join(dir: &str, n: &str) -> String {
+    match dir {
+        "" => n.to_string(),
+        _ => format!("{dir}/{n}"),
+    }
+}
+
+/// Uploads to a generic server (If-None-Match ignored) go through a hidden part file and
+/// `MOVE` + `Overwrite: F`: a file created after the listing is skipped, never replaced.
+#[tokio::test]
+async fn generic_upload_never_overwrites() {
+    use crate::webdav_fake::{Fake, PASS, PLAIN, USER};
+    let f = Fake::start().await;
+    f.fs.lock().unwrap().put("Books", None);
+    f.fs.lock().unwrap().put("Books/a.pdf", Some(b"old"));
+    let url = format!("{}{PLAIN}", f.url);
+    let dav = Dav::plain(&url, USER, PASS).unwrap();
+    let tmp = std::env::temp_dir().join(format!("rmshelf-dav-{}", uuid()));
+    let r = Remote {
+        dav,
+        who: "WebDAV server",
+        tmp: tmp.clone(),
+    };
+    // someone else's file appears between the listing and the rename
+    f.fs.lock().unwrap().before = Some(("MOVE", |fs| fs.put("Books/a (2).pdf", Some(b"them"))));
+    let body = futures::stream::iter([Ok(bytes::Bytes::from_static(b"new"))]).boxed();
+    let got = r.put_new("Books", "a", "pdf", body).await.unwrap();
+    assert_eq!(got, ("/Books/a (3).pdf".to_string(), 3));
+    for (p, want) in [
+        ("a.pdf", "old"),
+        ("a (2).pdf", "them"),
+        ("a (3).pdf", "new"),
+    ] {
+        let n = f.get(&format!("Books/{p}")).unwrap();
+        assert_eq!(n.data.unwrap(), want.as_bytes(), "{p}");
+    }
+    let fs = f.fs.lock().unwrap();
+    assert!(!fs.nodes.keys().any(|k| k.contains(".rmshelf-upload-")));
+    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[test]
