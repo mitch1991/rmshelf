@@ -19,6 +19,8 @@ mod integrations_ftp_tests;
 #[cfg(test)]
 mod integrations_nc_tests;
 #[cfg(test)]
+mod integrations_sftp_tests;
+#[cfg(test)]
 mod integrations_tests;
 mod ncsync;
 mod ncsync_run;
@@ -36,6 +38,8 @@ mod reports;
 mod screenshare;
 #[cfg(test)]
 mod screenshare_tests;
+#[cfg(test)]
+mod sftp_fake;
 mod storage;
 mod sync;
 #[cfg(test)]

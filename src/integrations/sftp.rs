@@ -376,19 +376,7 @@ async fn close(h: Handle<Pin>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A fresh OpenSSH key of type `t`, protected by `pass` unless empty: none is checked in.
-    fn keygen(t: &str, pass: &str, rounds: &str) -> String {
-        let d = std::env::temp_dir().join(format!("rmshelf-key-{}", crate::util::uuid()));
-        std::fs::create_dir_all(&d).unwrap();
-        let f = format!("{}/k", d.display());
-        let a = ["-q", "-t", t, "-a", rounds, "-N", pass, "-C", "", "-f", &f];
-        let st = std::process::Command::new("ssh-keygen").args(a).status();
-        assert!(st.unwrap().success());
-        let k = std::fs::read_to_string(&f).unwrap();
-        std::fs::remove_dir_all(&d).unwrap();
-        k
-    }
+    use crate::sftp_fake::keygen;
 
     async fn err(r: R<Cfg>) -> String {
         let b = axum::body::to_bytes(r.err().unwrap().into_body(), 1 << 16).await;
