@@ -4,8 +4,9 @@
 # API. Per provider: create, test connection, browse, download a PDF, upload twice (`name (2).pdf`, no
 # overwrite), no secret in the integration list. Also: plain FTP refused without the opt-in, and SFTP
 # refuses a host key that is not the pinned one.
-# FTPS: a CA and a server certificate are made at run time (never stored); rmshelf trusts the CA through
-# SSL_CERT_FILE, which its system-roots loader reads (no rmshelf option involved).
+# FTPS: implicit TLS, the only kind rclone serves once it has a certificate. A CA and a server
+# certificate are made at run time (never stored); rmshelf trusts the CA through SSL_CERT_FILE, which
+# its system-roots loader reads (no rmshelf option involved).
 # Usage: scripts/remote-fs-test.sh   (needs docker, curl, python3, openssl, ssh-keygen, cargo)
 # Ports: DAV_PORT (8091), FTP_PORT (2121, data ports FTP_DATA_FROM..+9 = 30100), SFTP_PORT (2222), PORT (3127).
 # IMAGE: rclone image; the CI job reads the default from here.
@@ -84,7 +85,12 @@ ready() {
   fail "$n server is not ready"
 }
 probe_dav() { [ "$(curl -s -o /dev/null -w '%{http_code}' -u "$USER_NAME:$PW" "http://127.0.0.1:$DAV_PORT/")" = 200 ]; }
-probe_ftp() { exec 3<>"/dev/tcp/127.0.0.1/$FTP_PORT" && read -r -t 2 l <&3 && [[ $l == 220* ]]; }
+# implicit FTPS: the greeting comes after the TLS handshake, which must verify against the test CA
+probe_ftp() {
+  l=$({ sleep 1; echo QUIT; } | timeout 5 openssl s_client -quiet -verify_return_error -CAfile "$T/tls/ca.pem" \
+    -connect "127.0.0.1:$FTP_PORT" 2>/dev/null) || true
+  [[ $l == 220* ]]
+}
 # probe_sftp [FINGERPRINT]: the server shows a host key (this one, if given)
 probe_sftp() { k=$(ssh-keyscan -p "$SFTP_PORT" 127.0.0.1 2>/dev/null | ssh-keygen -lf - 2>/dev/null) && [[ $k == *"${1:-}"* ]]; }
 rc dav -p "127.0.0.1:$DAV_PORT:8080" -v "$T/share/dav:/data" -- \
@@ -130,13 +136,14 @@ check() {
   [ "$(code)" = 200 ] || fail "$name: create $(cat "$T/body")"
   IID=$(J 'd["ID"]' <"$T/body")
   [ "$(tab GET "$IID/folders/root")" = 200 ] || fail "$name: browse $(cat "$T/tbody")"
-  [ "$(J '[f["name"] for f in d["files"]]' <"$T/tbody")" = "['a.pdf']" ] && ok "$name: browse lists a.pdf" || fail "$name: browse $(cat "$T/tbody")"
+  # the tablet API names files by stem; the extension is in fileType
+  [ "$(J '[(f["name"], f["fileType"]) for f in d["files"]]' <"$T/tbody")" = "[('a', 'pdf')]" ] && ok "$name: browse lists a.pdf" || fail "$name: browse $(cat "$T/tbody")"
   id=$(J 'd["files"][0]["id"]' <"$T/tbody")
   [ "$(tab GET "$IID/files/$id")" = 200 ] && cmp -s "$T/tbody" "$T/a.pdf" && ok "$name: download" || fail "$name: download"
   [ "$(tab POST "$IID/files/root?name=up&fileType=pdf" --data-binary one)" = 200 ] || fail "$name: upload $(cat "$T/tbody")"
   [ "$(tab POST "$IID/files/root?name=up&fileType=pdf" --data-binary two)" = 200 ] || fail "$name: upload 2 $(cat "$T/tbody")"
   tab GET "$IID/folders/root" >/dev/null
-  [ "$(J 'sorted(f["name"] for f in d["files"])' <"$T/tbody")" = "['a.pdf', 'up (2).pdf', 'up.pdf']" ] \
+  [ "$(J 'sorted(f["name"] for f in d["files"])' <"$T/tbody")" = "['a', 'up', 'up (2)']" ] \
     && ok "$name: second upload is up (2).pdf" || fail "$name: names $(cat "$T/tbody")"
   [ "$(cat "$T/share/$3/Books/up.pdf")" = one ] && [ "$(cat "$T/share/$3/Books/up (2).pdf")" = two ] && ok "$name: nothing overwritten on the server" || fail "$name: overwritten"
   # the admin list never carries the password
@@ -154,7 +161,7 @@ grep -q 'allow plain FTP' "$T/body" && ok "FTP: the refusal names the opt-in" ||
 # positive control: the same form with the opt-in is not refused for that reason
 web POST /integrations/test -d "{\"provider\":\"ftp\",\"mode\":\"ftp\",\"allowInsecureFtp\":true,\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" >/dev/null
 grep -q 'allow plain FTP' "$T/body" && fail "FTP: the opt-in is not honoured" || ok "FTP: with the opt-in the form passes that check"
-check FTPS "{\"name\":\"ftps\",\"provider\":\"ftp\",\"mode\":\"ftps-explicit\",\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" ftp
+check FTPS "{\"name\":\"ftps\",\"provider\":\"ftp\",\"mode\":\"ftps-implicit\",\"host\":\"127.0.0.1\",\"port\":$FTP_PORT,\"user\":\"$USER_NAME\",\"password\":\"$PW\",\"path\":\"Books\"}" ftp
 
 # --- SFTP: the fingerprint is shown first, then pinned; a changed key is refused
 sf() { printf '{"name":"sftp","provider":"sftp","host":"127.0.0.1","port":%s,"user":"%s","password":"%s","path":"Books"%s}' "$SFTP_PORT" "$USER_NAME" "$PW" "$1"; }
@@ -163,7 +170,7 @@ expect "SFTP: save without a pinned key is 400" "$(code)" 400
 expect "SFTP: the server's fingerprint is shown" "$(J 'd["hostKey"]' <"$T/body")" "$FP1"
 check SFTP "$(sf ",\"hostKey\":\"$FP1\"")" sftp
 sftp_up host2 "$FP2"
-web POST "/integrations/$IID/test" -d '{}' >/dev/null
+web POST "/integrations/$IID/test" -d "$(sf ",\"hostKey\":\"$FP1\"")" >/dev/null
 # the refusal must be about the key, not a dead server: the message carries the new fingerprint
 [ "$(J 'd["ok"]' <"$T/body")" = False ] && grep -qF "$FP2" "$T/body" && ok "SFTP: test refuses a changed host key" || fail "SFTP: changed key not refused as such $(cat "$T/body")"
 expect "SFTP: the tablet gets 502 before sign-in" "$(tab GET "$IID/folders/root")" 502
