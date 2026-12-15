@@ -238,6 +238,12 @@ docin c "" entries && ls_nc Books | grep -qx c.pdf && ok "conflict: both origina
 
 # --- trash bin disabled: deletes are held, never done
 occ $NAME php occ app:disable files_trashbin >/dev/null
+# occ is its own PHP process; Apache may still serve the app from its APCu cache (the image's
+# memcache.local), so restart it, then make sure Nextcloud itself no longer has the trash bin
+docker restart $NAME >/dev/null
+for _ in $(seq 60); do curl -sf "$NC/status.php" | grep -q '"installed":true' && break; sleep 1; done
+c=$(dav PROPFIND trashbin/alice/trash -H 'Depth: 0') || true
+[ "$c" = 404 ] || fail "Nextcloud still serves the trash bin after app:disable (PROPFIND $c)"
 t=$(web POST /integrations/$IID/test -d "@$T/test.json")
 [ "$(J 'd["ok"]' <<<"$t")" = False ] && [ "$(J '[c["ok"] for c in d["checks"] if c["name"] == "Trash bin"][0]' <<<"$t")" = False ] && ok "Test connection reports the disabled trash bin" || fail "test connection: $t"
 mvdoc "$(docid ann)" "" trash
