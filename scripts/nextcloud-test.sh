@@ -162,8 +162,11 @@ printf '{"name":"Cloud","provider":"nextcloud","url":"%s","user":"alice","appPas
 curl -sf -o /dev/null -b "$T/jar" -H "$json" -d "@$T/integration.json" "$U/integrations"
 IID=$(web GET /integrations | J 'd[0]["ID"]')
 S=/integrations/$IID/sync
+# the test endpoint takes the whole form; a blank app password is the saved one (docs/UI_API.md)
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d.pop("appPassword"); print(json.dumps(d))' \
+  "$T/integration.json" >"$T/test.json"
 dav_ok MKCOL files/alice/Books
-expect "Test connection" "$(web POST /integrations/$IID/test -d '{}' | J 'd["ok"]')" True
+expect "Test connection" "$(web POST /integrations/$IID/test -d "@$T/test.json" | J 'd["ok"]')" True
 
 # sync: one run to the end, then it must have left no error
 sync_run() {
@@ -235,7 +238,7 @@ docin c "" entries && ls_nc Books | grep -qx c.pdf && ok "conflict: both origina
 
 # --- trash bin disabled: deletes are held, never done
 occ $NAME php occ app:disable files_trashbin >/dev/null
-t=$(web POST /integrations/$IID/test -d '{}')
+t=$(web POST /integrations/$IID/test -d "@$T/test.json")
 [ "$(J 'd["ok"]' <<<"$t")" = False ] && [ "$(J '[c["ok"] for c in d["checks"] if c["name"] == "Trash bin"][0]' <<<"$t")" = False ] && ok "Test connection reports the disabled trash bin" || fail "test connection: $t"
 mvdoc "$(docid ann)" "" trash
 sync_run
